@@ -1,0 +1,50 @@
+use std::fmt;
+
+/// Every failure `k8r-core` reports. The text is shown to the user as is.
+#[derive(Debug)]
+pub enum Error {
+    Theme(String),
+    Kubeconfig(String),
+    Kube(String),
+    Io(std::io::Error),
+    Command(String),
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Theme(m) => write!(f, "theme: {m}"),
+            Self::Kubeconfig(m) => write!(f, "kubeconfig: {m}"),
+            Self::Kube(m) | Self::Command(m) | Self::Invalid(m) => f.write_str(m),
+            Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<kube::Error> for Error {
+    fn from(e: kube::Error) -> Self {
+        // The `Display` of kube errors leaves the cause out, such as the stderr of an exec plugin.
+        let mut text = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            let cause_text = cause.to_string();
+            if !text.contains(&cause_text) {
+                text.push_str(": ");
+                text.push_str(&cause_text);
+            }
+            source = cause.source();
+        }
+        Self::Kube(text)
+    }
+}

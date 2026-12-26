@@ -1,0 +1,144 @@
+use serde_json::json;
+
+use super::*;
+use crate::model::Tone;
+
+fn row(kind: &str, object: Value) -> (Row, &'static Arc<Kind>) {
+    let kind = KINDS.iter().find(|k| k.api.kind == kind).unwrap();
+    (kind.row(&object), kind)
+}
+
+fn cell(kind: &str, object: Value, column: &str) -> Cell {
+    let (row, kind) = row(kind, object);
+    row.cells[kind.column(column).unwrap()].clone()
+}
+
+/// The number of made cells is the number of columns that need them, also for an object without fields.
+#[test]
+fn every_kind_fills_its_columns() {
+    for kind in KINDS.iter() {
+        let own = kind.columns.iter().filter(|c| !["name", "namespace", "age"].contains(&&*c.id)).count();
+        for object in [json!({}), json!(null), json!({"spec": "x", "status": [1], "metadata": 5})] {
+            let Cells::Built(cells) = &kind.cells else { panic!() };
+            assert_eq!(cells(&object).len(), own, "{kind:?}");
+            assert_eq!(kind.row(&object).cells.len(), kind.columns.len());
+        }
+        let has_namespace = kind.column("namespace").is_some();
+        assert_eq!(has_namespace, kind.namespaced, "{kind:?}");
+        for id in kind.search {
+            assert!(kind.column(id).is_some(), "{kind:?} searches in {id}");
+        }
+    }
+}
+
+#[test]
+fn pod() {
+    let pod = |phase: &str, ready: bool, state: Value| {
+        json!({
+            "metadata": {
+                "name": "web-1", "namespace": "prod", "uid": "u1", "creationTimestamp": "2024-01-01T00:00:00Z",
+                "labels": {"app": "web"},
+                "ownerReferences": [{"kind": "ReplicaSet", "name": "web", "uid": "r1", "apiVersion": "apps/v1"}],
+            },
+            "spec": {
+                "nodeName": "n1",
+                "containers": [{"name": "c", "ports": [{"containerPort": 80}, {"containerPort": 443}]}],
+                "volumes": [{"persistentVolumeClaim": {"claimName": "data"}}, {"emptyDir": {}}],
+            },
+            "status": {
+                "phase": phase,
+                "conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}],
+                "containerStatuses": [{"name": "c", "ready": ready, "restartCount": 3, "state": state}],
+            },
+        })
+    };
+    let running = pod("Running", true, json!({"running": {"startedAt": "2024-01-01T00:00:00Z"}}));
+    let (row, kind) = row("Pod", running.clone());
+    let at = |id| &row.cells[kind.column(id).unwrap()];
+    assert_eq!(at("age"), &Cell::Age(1_704_067_200));
+    assert_eq!(at("restarts"), &Cell::int(3));
+    assert_eq!(at("ports").plain(), "80, 443");
+    assert_eq!(at("owners").plain(), "ReplicaSet");
+    assert_eq!(at("status"), &Cell::Status("Running".into(), Tone::Ok));
+    assert_eq!(at("warning"), &Cell::Bool(false));
+    assert_eq!((&*row.owners[0], &*row.claims[0], &*row.labels[0]), ("r1", "data", "app=web"));
+    assert!(row.matches("web-1") && row.matches("app=web") && row.matches("n1") && !row.matches("nope"));
+
+    let crash = pod("Running", false, json!({"waiting": {"reason": "CrashLoopBackOff"}}));
+    assert_eq!(cell("Pod", crash, "warning"), Cell::Bool(true));
+    let done = pod("Succeeded", false, json!({"terminated": {"exitCode": 0}}));
+    assert_eq!(cell("Pod", done, "warning"), Cell::Bool(false));
+
+    let mut leaving = running;
+    leaving["metadata"]["deletionTimestamp"] = json!("2024-01-01T00:00:00Z");
+    assert_eq!(cell("Pod", leaving, "status"), Cell::Status("Terminating".into(), Tone::Terminated));
+}
+
+#[test]
+fn secret_values_stay_out() {
+    let (row, _) = row("Secret", json!({"metadata": {"name": "s"}, "type": "Opaque", "data": {"password": "aHVudGVyMg=="}}));
+    let text = format!("{row:?}");
+    assert!(text.contains("password") && !text.contains("aHVudGVyMg"));
+}
+
+#[test]
+fn conditions_of_a_deployment() {
+    let d = json!({"status": {"replicas": 3, "availableReplicas": 2, "conditions": [
+        {"type": "Progressing", "status": "True", "lastTransitionTime": "2024-01-01T00:00:00Z"},
+        {"type": "Available", "status": "True", "lastTransitionTime": "2024-01-02T00:00:00Z"},
+        {"type": "ReplicaFailure", "status": "False"},
+    ]}});
+    assert_eq!(cell("Deployment", d.clone(), "replicas").plain(), "2/3");
+    assert_eq!(cell("Deployment", d, "condition").plain(), "Available, Progressing");
+}
+
+#[test]
+fn service_ports() {
+    let s = json!({"spec": {"type": "LoadBalancer", "ports": [
+        {"port": 80, "targetPort": 80, "protocol": "TCP"},
+        {"port": 443, "targetPort": "https", "protocol": "TCP"},
+        {"port": 53, "targetPort": 53, "nodePort": 30053, "protocol": "UDP"},
+    ]}});
+    assert_eq!(cell("Service", s.clone(), "port").plain(), "80/TCP, 443:https/TCP, 53:30053/UDP");
+    assert_eq!(cell("Service", s, "status"), Cell::Status("Pending".into(), Tone::Warning));
+}
+
+#[test]
+fn hpa_metrics() {
+    let h = json!({
+        "spec": {"metrics": [
+            {"type": "Resource", "resource": {"name": "cpu", "target": {"averageUtilization": 80}}},
+            {"type": "Pods", "pods": {"metric": {"name": "rps"}, "target": {"averageValue": "1k"}}},
+        ]},
+        "status": {"currentMetrics": [{"type": "Resource", "resource": {"name": "cpu", "current": {"averageUtilization": 35}}}]},
+    });
+    assert_eq!(cells::hpa_metrics(&h), ["35% / 80%", "unknown / 1k"]);
+    assert_eq!(cell("HorizontalPodAutoscaler", h, "metrics").plain(), "35% / 80% +1 more...");
+}
+
+#[test]
+fn impossible_schedule() {
+    for (schedule, never) in [("0 0 31 2 *", true), ("0 0 29 2 *", false), ("@daily", false), ("* * * * *", false), ("", false), ("0 0 40 99 *", false)] {
+        assert_eq!(cells::never_runs(schedule), never, "{schedule}");
+    }
+}
+
+#[test]
+fn custom_kind() {
+    let crd = json!({"metadata": {"name": "certs.example.io"}, "spec": {
+        "group": "example.io", "scope": "Namespaced", "names": {"kind": "Cert", "plural": "certs"},
+        "versions": [
+            {"name": "v1alpha1", "served": true, "storage": false},
+            {"name": "v1", "served": true, "storage": false, "additionalPrinterColumns": [
+                {"name": "Ready", "jsonPath": ".status.ready"}, {"name": "Age", "jsonPath": ".metadata.creationTimestamp"},
+            ]},
+            {"name": "v2beta1", "served": false, "storage": true},
+        ],
+    }});
+    let kind = Kind::custom(&crd).unwrap();
+    assert_eq!(kind.api.api_version, "example.io/v1");
+    assert_eq!(kind.columns.iter().map(|c| &*c.title).collect::<Vec<_>>(), ["Name", "Namespace", "Ready", "Age"]);
+    let row = kind.row(&json!({"metadata": {"name": "a", "namespace": "b"}, "status": {"ready": true}}));
+    assert_eq!(row.cells[2].plain(), "true");
+    assert!(Kind::custom(&json!({})).is_none());
+}

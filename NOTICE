@@ -1,0 +1,8 @@
+k8r contains files from Freelens (https://github.com/freelensapp/freelens), version 2.2.0:
+the themes in assets/themes, the icons in assets/icons and the resource templates in assets/templates.
+They are under the MIT License. See assets/LICENSE-freelens.
+
+Fonts in assets/fonts:
+- Roboto: Apache License 2.0 (https://github.com/googlefonts/roboto-classic)
+- Material Icons: Apache License 2.0 (https://github.com/google/material-design-icons)
+- Roboto Mono Nerd Font: Apache License 2.0, with icons of the Nerd Fonts project under their own licenses (https://github.com/ryanoasis/nerd-fonts)

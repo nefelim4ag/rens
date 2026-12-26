@@ -1,0 +1,76 @@
+mod bench;
+mod list;
+mod theme;
+mod ui;
+
+use std::borrow::Cow;
+
+use gpui_kit::*;
+use k8r_core::theme::{BUILT_IN, ThemeSource, Variant};
+
+/// The icons of Freelens, then the ones of GPUI Kit.
+struct Assets;
+
+macro_rules! icons {
+    ($($name:literal),* $(,)?) => {
+        fn icon(path: &str) -> Option<&'static [u8]> {
+            match path {
+                $(concat!("icons/", $name, ".svg") => Some(include_bytes!(concat!("../../../assets/icons/", $name, ".svg"))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+icons!(
+    "arrow-spinner", "configuration", "crane", "group", "helm", "install", "kube", "license", "logout", "nodes",
+    "notice", "push_off", "push_pin", "spinner", "ssh", "storage", "terminal", "user", "users", "wheel", "workloads",
+);
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match icon(path) {
+            Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../../../assets/fonts/Roboto-Light.ttf"),
+    include_bytes!("../../../assets/fonts/Roboto-LightItalic.ttf"),
+    include_bytes!("../../../assets/fonts/Roboto-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/Roboto-Bold.ttf"),
+    include_bytes!("../../../assets/fonts/MaterialIcons-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/RobotoMonoNerdFont-Regular.ttf"),
+];
+
+fn main() {
+    gpui_kit::application().with_assets(Assets).run(|cx| {
+        gpui_kit::init(cx);
+        if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
+            eprintln!("k8r: cannot load the fonts: {error}");
+        }
+        match ThemeSource::parse(BUILT_IN[0]).and_then(|t| t.resolve(Variant::Dark, None)) {
+            Ok(theme) => theme::apply(theme, cx),
+            Err(error) => {
+                eprintln!("k8r: {error}");
+                std::process::exit(1);
+            }
+        }
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("k8r".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(13.))),
+            }),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| bench::Bench::new(window, cx))).detach_and_log_err(cx);
+    });
+}

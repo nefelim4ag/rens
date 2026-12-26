@@ -1,0 +1,15 @@
+[package]
+name = "k8r"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["engine-gpui"]
+engine-gpui = ["gpui-kit/gpui-pre"]
+engine-fast = ["gpui-kit/gpui-fast"]
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+k8r-core = { path = "../core" }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "assets", "tree-sitter-yaml"] }

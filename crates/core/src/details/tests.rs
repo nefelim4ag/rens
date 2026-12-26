@@ -1,0 +1,393 @@
+use serde_json::{Value, json};
+
+use super::{Detail, Part, of};
+use crate::kinds::{KINDS, find};
+use crate::model::Tone;
+
+/// The parts of the first item with this name, as text.
+fn shown(details: &[Detail], name: &str) -> String {
+    let parts = details.iter().find_map(|d| matches!(d, Detail::Item(n, _) if n == name).then(|| if let Detail::Item(_, parts) = d { print(parts) } else { String::new() }));
+    parts.unwrap_or_else(|| "<none>".into())
+}
+
+fn print(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Text(t) | Part::Url(t) => t.clone(),
+            Part::Status(t, tone) => format!("{t}<{tone:?}>"),
+            Part::Badge(t, ..) => format!("[{t}]"),
+            Part::Link(t, to) => format!("{t}->{}/{}/{}", to.kind, to.namespace.as_deref().unwrap_or(""), to.name),
+            Part::Time(t) => format!("@{t}"),
+            Part::Bool(b) => b.to_string(),
+            Part::Port(p) => format!("<{}:{}>", p.port, p.label),
+            Part::LineBreak => "|".into(),
+        })
+        .collect()
+}
+
+fn related(details: &[Detail]) -> Vec<&super::Related> {
+    details.iter().filter_map(|d| if let Detail::Related(r) = d { Some(r) } else { None }).collect()
+}
+
+fn tables(details: &[Detail]) -> Vec<Vec<Vec<String>>> {
+    let table = |d: &Detail| if let Detail::Table { rows, .. } = d { Some(rows.iter().map(|r| r.iter().map(|c| print(c)).collect()).collect()) } else { None };
+    details.iter().filter_map(table).collect()
+}
+
+fn pod() -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "web-0", "namespace": "shop", "uid": "u1", "creationTimestamp": "2026-01-01T00:00:00Z", "labels": {"app.io/name": "web"},
+            "annotations": {"kubectl.kubernetes.io/last-applied-configuration": "{\"kind\":\"Pod\"}", "a": "b"},
+            "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "n1"}],
+            "managedFields": [{"manager": "kubelet", "operation": "Update", "subresource": "status", "time": "2026-01-01T00:00:00Z", "fieldsV1": {"f:status": {}}}]},
+        "spec": {
+            "nodeName": "n1", "serviceAccountName": "default", "nodeSelector": {"disk": "ssd"},
+            "tolerations": [{"key": "a", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}],
+            "affinity": {"nodeAffinity": {}},
+            "topologySpreadConstraints": [{"topologyKey": "zone", "maxSkew": 1, "whenUnsatisfiable": "DoNotSchedule", "labelSelector": {}}],
+            "initContainers": [{"name": "proxy", "image": "proxy:1", "restartPolicy": "Always"}],
+            "containers": [{
+                "name": "web", "image": "web:1", "imagePullPolicy": "Always", "command": ["sh", "-c"], "args": ["run"],
+                "ports": [{"name": "http", "containerPort": 8080}, {"containerPort": 53, "protocol": "UDP"}, {"containerPort": 99999}],
+                "env": [
+                    {"name": "Z", "value": "last"},
+                    {"name": "A_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIPs"}}},
+                    {"name": "B_LABEL", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['app.io/name']"}}},
+                    {"name": "C_CPU", "valueFrom": {"resourceFieldRef": {"resource": "limits.cpu", "divisor": "1m"}}},
+                    {"name": "D_MEM", "valueFrom": {"resourceFieldRef": {"resource": "limits.memory", "divisor": "1Mi"}}},
+                    {"name": "E_SECRET", "valueFrom": {"secretKeyRef": {"name": "db", "key": "password"}}},
+                    {"name": "F_CONFIG", "valueFrom": {"configMapKeyRef": {"name": "cm", "key": "k"}}}],
+                "envFrom": [{"prefix": "P_", "secretRef": {"name": "all"}}],
+                "volumeMounts": [{"name": "data", "mountPath": "/data", "readOnly": true}],
+                "livenessProbe": {"httpGet": {"path": "/live", "port": "http"}, "periodSeconds": 10},
+                "readinessProbe": {"grpc": {"port": 9000, "service": "s"}},
+                "lifecycle": {"preStop": {"sleep": {"seconds": 5}}, "stopSignal": "SIGQUIT"},
+                "resources": {"requests": {"cpu": "1", "nvidia.com/gpu": "1"}, "limits": {"cpu": "250m", "memory": "64Mi"}}}],
+            "ephemeralContainers": [{"name": "debug", "image": "busybox", "targetContainerName": "web"}],
+            "volumes": [
+                {"name": "data", "persistentVolumeClaim": {"claimName": "claim"}},
+                {"name": "cert", "secret": {"secretName": "tls", "defaultMode": 256}},
+                {"name": "tmp", "emptyDir": {}},
+                {"name": "token", "projected": {"defaultMode": 420, "sources": [{"serviceAccountToken": {"path": "t"}}, {"configMap": {"name": "ca", "items": [{"key": "a", "path": "b", "mode": 420}]}}]}},
+                {"name": "odd", "new": {}}]},
+        "status": {
+            "phase": "Running", "podIPs": [{"ip": "10.0.0.1"}, {"ip": "fd::1"}],
+            "conditions": [
+                {"type": "Ready", "status": "False", "lastTransitionTime": "2026-01-01T00:00:00Z", "reason": "NotYet"},
+                {"type": "Initialized", "status": "True", "lastTransitionTime": "2026-01-02T00:00:00Z"},
+                {"type": "PodScheduled", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"}],
+            "containerStatuses": [{"name": "web", "ready": true, "restartCount": 2, "imageID": "web@sha256:1", "state": {"running": {}},
+                "lastState": {"terminated": {"reason": "OOMKilled", "exitCode": 137, "startedAt": "2026-01-01T00:00:00Z"}},
+                "allocatedResources": {"cpu": "1000m", "nvidia.com/gpu": "1"},
+                "resources": {"requests": {"cpu": "1", "nvidia.com/gpu": "1"}, "limits": {"cpu": "500m", "memory": "64Mi"}}}],
+            "ephemeralContainerStatuses": [{"name": "debug", "state": {"terminated": {"reason": "Done", "exitCode": 0}}}]},
+    })
+}
+
+fn service() -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Service", "metadata": {"name": "web", "namespace": "shop", "uid": "u2"},
+        "spec": {"type": "LoadBalancer", "selector": {"app": "web"}, "clusterIP": "10.1.1.1", "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": 10800}},
+            "ports": [{"name": "https", "port": 443, "targetPort": "tls", "nodePort": 30443}, {"port": 53, "protocol": "UDP"}]},
+        "status": {"loadBalancer": {"ingress": [{"ip": "1.2.3.4", "ports": [{"port": 443, "error": "x"}]}], "conditions": [{"type": "Ok"}]}},
+    })
+}
+
+fn deployment() -> Value {
+    json!({
+        "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "shop", "uid": "u3"},
+        "spec": {"replicas": 3, "strategy": {"type": "RollingUpdate"},
+            "selector": {"matchLabels": {"app": "web"}, "matchExpressions": [
+                {"key": "tier", "operator": "In", "values": ["a", "b"]}, {"key": "old", "operator": "DoesNotExist"}, {"key": "x", "operator": "Exists"}]}},
+        "status": {"updatedReplicas": 1, "replicas": 3, "availableReplicas": 2, "unavailableReplicas": 1, "terminatingReplicas": 1},
+    })
+}
+
+fn cron_job() -> Value {
+    json!({
+        "apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "sync", "namespace": "shop", "uid": "u4"},
+        "spec": {"schedule": "0  0 31 2 *", "suspend": true, "successfulJobsHistoryLimit": 0, "failedJobsHistoryLimit": 1, "startingDeadlineSeconds": 7260,
+            "jobTemplate": {"spec": {"backoffLimit": 2147483647, "ttlSecondsAfterFinished": 0}}},
+    })
+}
+
+fn role_binding() -> Value {
+    json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": {"name": "rb", "namespace": "shop"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "view"},
+        "subjects": [{"kind": "ServiceAccount", "name": "bot", "namespace": "ci"}, {"kind": "User", "name": "ann"}],
+    })
+}
+
+fn hpa() -> Value {
+    json!({
+        "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "h", "namespace": "shop"},
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "minReplicas": 1, "maxReplicas": 5,
+            "metrics": [
+                {"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 80}}},
+                {"type": "Object", "object": {"metric": {"name": "rps"}, "describedObject": {"apiVersion": "v1", "kind": "Service", "name": "web"}, "target": {"value": "10"}}}],
+            "behavior": {"scaleDown": {"stabilizationWindowSeconds": 60, "policies": [{"type": "Pods", "value": 1, "periodSeconds": 15}]}}},
+        "status": {"currentReplicas": 2, "currentMetrics": [{"type": "Resource", "resource": {"name": "cpu", "current": {"averageUtilization": 40}}}]},
+    })
+}
+
+fn network_policy() -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "np", "namespace": "shop"},
+        "spec": {"podSelector": {}, "ingress": [{
+            "ports": [{"port": 80, "endPort": 90}, {"protocol": "UDP"}],
+            "from": [
+                {"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.1.0.0/16"]}},
+                {"namespaceSelector": {}, "podSelector": {"matchLabels": {"app": "web"}, "matchExpressions": [{"key": "t", "operator": "In", "values": ["a", "b"]}]}}]}]},
+    })
+}
+
+/// Panels that no other test looks at. They take part in the hostile test only.
+fn others() -> Vec<Value> {
+    vec![
+        json!({"apiVersion": "v1", "kind": "Node", "spec": {"taints": [{"key": "a", "value": "b", "effect": "NoSchedule"}]}, "status": {
+            "addresses": [{"type": "InternalIP", "address": "1"}], "capacity": {"memory": "1Ki", "cpu": "2"}, "nodeInfo": {"osImage": "x"},
+            "images": [{"names": ["a@sha256:1", "a:1"], "sizeBytes": 5}]}}),
+        json!({"apiVersion": "v1", "kind": "Event", "type": "Warning", "involvedObject": {"kind": "Pod", "name": "p"}, "source": {"component": "c"}}),
+        json!({"apiVersion": "v1", "kind": "ResourceQuota", "status": {"hard": {"pods": "0", "limits.cpu": "2"}, "used": {"limits.cpu": "500m"}},
+            "spec": {"scopeSelector": {"matchExpressions": [{"operator": "In", "scopeName": "s", "values": ["v"]}]}}}),
+        json!({"apiVersion": "v1", "kind": "LimitRange", "spec": {"limits": [{"type": "Container", "max": {"cpu": "1"}}]}}),
+        json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "spec": {"selector": {"matchExpressions": [{"key": "a", "operator": "Exists"}]}},
+            "status": {"allocatedResourceStatuses": {"storage": "NodeResizeInfeasible"}, "conditions": [{"type": "Unused", "status": "False"}]}}),
+        json!({"apiVersion": "v1", "kind": "PersistentVolume", "spec": {"nfs": {"server": "s"}, "flexVolume": {"options": {"fsType": "x"}}, "claimRef": {"name": "c"}}}),
+        json!({"apiVersion": "storage.k8s.io/v1", "kind": "VolumeAttachment", "spec": {"source": {"inlineVolumeSpec": {"capacity": {"storage": "1"}, "csi": {"driver": "d"}}}},
+            "status": {"attachmentMetadata": {"a": "b"}, "attachError": {"message": "m", "errorCode": 5}}}),
+        json!({"apiVersion": "batch/v1", "kind": "Job", "spec": {"podFailurePolicy": {"rules": [{"action": "Ignore", "onExitCodes": {"values": [1]}, "onPodConditions": [{"type": "a"}]}]},
+            "successPolicy": {"rules": [{"succeededCount": 1}]}}, "status": {"startTime": "2026-01-01T00:00:00Z", "completionTime": "2026-01-01T00:01:00Z"}}),
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "spec": {"tls": [{"secretName": "s"}], "defaultBackend": {"service": {"name": "d", "port": {"number": 1}}},
+            "rules": [{"host": "a.b", "http": {"paths": [{"path": "/x", "backend": {"service": {"name": "s", "port": {"number": 80}}}}]}}]}}),
+        json!({"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "endpoints": [{"addresses": ["1"], "conditions": {"ready": true}, "targetRef": {"kind": "Pod", "name": "p"}}], "ports": [{"port": 1}]}),
+        json!({"apiVersion": "v1", "kind": "Endpoints", "subsets": [{"addresses": [{"ip": "1"}], "ports": [{"port": 1}]}]}),
+        json!({"apiVersion": "autoscaling.k8s.io/v1", "kind": "VerticalPodAutoscaler", "spec": {"resourcePolicy": {"containerPolicies": [{"minAllowed": {"cpu": "1"}}]}},
+            "status": {"recommendation": {"containerRecommendations": [{"target": {"cpu": "1"}}]}}}),
+        json!({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration", "webhooks": [{"rules": [{"apiGroups": [""]}], "clientConfig": {"service": {"name": "s"}}}]}),
+        json!({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "spec": {"variables": [{"name": "a", "expression": "b"}], "validations": [{"expression": "e"}],
+            "matchConstraints": {"namespaceSelector": {}, "resourceRules": [{"apiGroups": ["apps"]}]}}}),
+        json!({"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "spec": {"group": "g", "names": {"plural": "things", "kind": "Thing"},
+            "versions": [{"name": "v1", "served": true, "storage": true, "schema": {}, "additionalPrinterColumns": [{"name": "A", "jsonPath": ".a"}]}]}}),
+        json!({"apiVersion": "policy/v1beta1", "kind": "PodSecurityPolicy", "spec": {"hostPorts": [{"min": 1, "max": 2}], "allowedHostPaths": [{}], "fsGroup": {"ranges": [{"min": 1}]}, "runtimeClass": {}, "seLinux": {"seLinuxOptions": {}}}}),
+        json!({"apiVersion": "certificates.k8s.io/v1", "kind": "CertificateSigningRequest", "spec": {"expirationSeconds": 60, "groups": ["g"], "extra": {"k": ["v"]}}}),
+    ]
+}
+
+/// All the paths of a value, except those that choose the panel.
+fn paths(value: &Value, at: String, out: &mut Vec<String>) {
+    let children: Vec<_> = match value {
+        Value::Object(map) => map.iter().map(|(k, v)| (k.replace('~', "~0").replace('/', "~1"), v)).collect(),
+        Value::Array(list) => list.iter().enumerate().map(|(i, v)| (i.to_string(), v)).collect(),
+        _ => Vec::new(),
+    };
+    for (key, child) in children {
+        paths(child, format!("{at}/{key}"), out);
+    }
+    if !matches!(at.as_str(), "/kind" | "/apiVersion") {
+        out.push(at);
+    }
+}
+
+/// The app looks these columns up by their ids.
+fn check_columns(details: &[Detail]) {
+    for r in related(details) {
+        let kind = find(r.group, r.kind).unwrap_or_else(|| panic!("no kind {}/{}", r.group, r.kind));
+        for column in r.columns.iter().chain(r.cell.iter().map(|(column, _)| column)) {
+            assert!(kind.column(column).is_some(), "{} has no column {column}", r.kind);
+        }
+    }
+}
+
+#[test]
+fn hostile_objects_do_not_panic() {
+    let hostile = [json!(null), json!(true), json!(-1), json!(1.5e300), json!(i64::MIN), json!("x"), json!(""), json!([]), json!({}), json!([null, 1, "x", [], {}]), json!({"a/b": [{}], "": null})];
+    for value in &hostile {
+        of(value);
+    }
+    for kind in KINDS.iter() {
+        for value in &hostile {
+            let mut object = json!({"apiVersion": kind.api.api_version, "kind": kind.api.kind});
+            check_columns(&of(&object));
+            for key in ["metadata", "spec", "status", "data", "webhooks", "rules", "subjects", "roleRef", "endpoints", "ports", "subsets", "parameters", "scheduling", "overhead"] {
+                object[key] = value.clone();
+            }
+            of(&object);
+        }
+    }
+    let mut full = vec![pod(), service(), deployment(), cron_job(), role_binding(), hpa(), network_policy()];
+    full.extend(others());
+    for object in &full {
+        let kind = object["kind"].as_str().unwrap();
+        assert!(of(object).len() > 1, "{kind} has no panel");
+        check_columns(&of(object));
+        let mut all = Vec::new();
+        paths(object, String::new(), &mut all);
+        for path in all {
+            for value in &hostile {
+                let mut broken = object.clone();
+                *broken.pointer_mut(&path).unwrap() = value.clone();
+                of(&broken);
+            }
+        }
+    }
+}
+
+#[test]
+fn pod_panel() {
+    let details = of(&pod());
+    let at = |name: &str| shown(&details, name);
+    assert_eq!(at("Controlled By"), "Noden1->Node//n1");
+    assert_eq!(at("Status"), "Running<Ok>");
+    assert_eq!(at("Pod IPs"), "[10.0.0.1][fd::1]");
+    assert_eq!(at("Service Account"), "default->ServiceAccount/shop/default");
+    assert_eq!(at("Node Selector"), "[disk: ssd]");
+    assert_eq!(at("Termination Grace Period"), "30s");
+    assert_eq!(at("Conditions"), "[Initialized][Ready][PodScheduled]");
+    let folds: Vec<_> = details.iter().filter_map(|d| if let Detail::Fold(name, _) = d { Some(name.as_str()) } else { None }).collect();
+    assert_eq!(
+        folds,
+        ["Last Applied Configuration", "Managed Fields of kubelet: Update (status)", "Tolerations (1)", "Affinities (1)", "Topology Spread Constraints (1)"]
+    );
+    let Some(Detail::Item(_, conditions)) = details.iter().find(|d| matches!(d, Detail::Item(name, _) if name == "Conditions")) else { panic!() };
+    assert!(matches!(&conditions[1], Part::Badge(_, Tone::Error, tip) if tip == "LastTransitionTime: 2026-01-01T00:00:00Z\nReason: NotYet\nStatus: False\nType: Ready"));
+
+    let start = |name: &str| details.iter().position(|d| matches!(d, Detail::Subtitle(n, _) if n == name)).unwrap();
+    let titles: Vec<_> = details.iter().filter_map(|d| if let Detail::Title(t) = d { Some(&**t) } else { None }).collect();
+    assert_eq!(titles, ["Init Containers", "Containers", "Ephemeral Containers", "Volumes"]);
+    let web = &details[start("web (default)")..start("debug")];
+    let at = |name: &str| shown(web, name);
+    assert_eq!(at("Status"), "running, restarted, ready<Ok>");
+    assert_eq!(at("Last Status"), "terminated|Reason: OOMKilled - exit code: 137|Started: @1767225600");
+    assert_eq!(at("ImagePullPolicy"), "Always");
+    assert_eq!(at("Ports"), "<8080:http: 8080/TCP>|53/UDP|99999/TCP");
+    assert_eq!(
+        at("Environment"),
+        "A_IP : 10.0.0.1,fd::1|B_LABEL : web|C_CPU : 250|D_MEM : 64|E_SECRET : secret(db)[password]->Secret/shop/db\
+         |F_CONFIG : configMapKeyRef(cm)[k]->ConfigMap/shop/cm|Z : last|P_* : Secret(all)->Secret/shop/all"
+    );
+    assert_eq!(at("Mounts"), "/data from data (ro)");
+    assert_eq!(at("Liveness"), "[http-get][http://:8080/live][delay=0s][timeout=0s][period=10s][#success=0][#failure=0]");
+    assert_eq!(at("Readiness"), "[grpc :9000][service=s][delay=0s][timeout=0s][period=0s][#success=0][#failure=0]");
+    assert_eq!((at("Pre Stop").as_str(), at("Stop Signal").as_str(), at("Command").as_str()), ("[sleep 5s]", "SIGQUIT", "sh -c"));
+    assert_eq!(at("Requests"), "[cpu=1][nvidia.com/gpu=1]");
+    assert_eq!((at("Allocated Requests").as_str(), at("Applied Requests").as_str()), ("<none>", "<none>"));
+    assert_eq!(at("Applied Limits"), "[cpu=500m][memory=64Mi]");
+    assert_eq!(shown(&details[start("debug")..], "Status"), "terminated, ephemeral - Done (exit code: 0)<Terminated>");
+    assert_eq!(shown(&details[start("debug")..], "Target Container"), "web");
+
+    assert_eq!(shown(&details[start("data")..], "Name"), "claim->PersistentVolumeClaim/shop/claim");
+    assert_eq!(shown(&details[start("cert")..], "Default File Mode"), "0o400");
+    assert_eq!(shown(&details[start("tmp")..], "Medium"), "<node's default medium>");
+    assert_eq!(shown(&details[start("token")..], "Expiration"), "3600s");
+    assert_eq!(shown(&details[start("token")..], "Items"), "a⇢b (0o644)");
+    assert_eq!(shown(&details[start("odd")..], ""), "Error! Unknown pod volume kind");
+}
+
+#[test]
+fn secret_values_stay_encoded() {
+    let secret = json!({
+        "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+        "metadata": {"name": "db", "annotations": {"kubectl.kubernetes.io/last-applied-configuration": r#"{"kind":"Secret","stringData":{"password":"hunter2"}}"#}},
+        "data": {"password": "aHVudGVyMg=="},
+    });
+    let details = of(&secret);
+    assert!(details.contains(&Detail::SecretValue { key: "password".into(), base64: "aHVudGVyMg==".into() }));
+    assert!(!format!("{details:?}").contains("hunter2"));
+    // Items of a list can come without their kind.
+    let mut bare = secret;
+    bare["kind"] = json!(null);
+    assert!(!format!("{:?}", of(&bare)).contains("hunter2"));
+}
+
+#[test]
+fn service_panel() {
+    let mut object = service();
+    let details = of(&object);
+    assert_eq!(shown(&details, "Ports"), "<443:https: 30443 → 443 → tls/TCP>|53 → 53/UDP");
+    assert_eq!(shown(&details, "External IPs"), "https://1.2.3.4");
+    assert_eq!(shown(&details, "Client IP Timeout"), "3h");
+    assert_eq!(related(&details)[0].owner.as_deref(), Some("u2"));
+    // Without a selector there are no pods to forward to.
+    object["spec"]["selector"] = json!(null);
+    assert_eq!(shown(&of(&object), "Ports"), "https: 30443 → 443 → tls/TCP|53 → 53/UDP");
+}
+
+#[test]
+fn deployment_panel() {
+    let mut object = deployment();
+    let details = of(&object);
+    assert_eq!(shown(&details, "Replicas"), "3 desired, 1 updated, 3 total, 2 available, 1 unavailable, 1 terminating");
+    let lists = related(&details);
+    let found: Vec<_> = lists.iter().map(|r| (r.kind, r.labels.as_str(), r.owner.as_deref())).collect();
+    let selector = "app=web,tier in (a, b),!old,x";
+    assert_eq!(found, [("ReplicaSet", selector, Some("u3")), ("Pod", selector, None)]);
+    object["spec"]["selector"] = json!({});
+    assert!(related(&of(&object)).is_empty());
+}
+
+#[test]
+fn cron_job_panel() {
+    let details = of(&cron_job());
+    let at = |name: &str| shown(&details, name);
+    assert_eq!((at("Schedule").as_str(), at("Resumed").as_str()), ("0 0 31 2 * (never ran)", "false"));
+    assert_eq!(at("Starting Deadline Seconds"), "121m");
+    assert_eq!((at("Successful Jobs History Limit").as_str(), at("Failed Jobs History Limit").as_str()), ("<none>", "1"));
+    assert_eq!((at("Backoff Limit").as_str(), at("TTL Seconds After Finished").as_str()), ("unlimited", "0s"));
+    assert_eq!(related(&details)[0].owner.as_deref(), Some("u4"));
+}
+
+#[test]
+fn role_binding_panel() {
+    let details = of(&role_binding());
+    let rows = tables(&details);
+    assert_eq!(rows[0], [["ClusterRole", "view->ClusterRole//view", "rbac.authorization.k8s.io"]]);
+    assert_eq!(rows[1], [["ServiceAccount", "bot->ServiceAccount/ci/bot", "ci->Namespace//ci"], ["User", "ann", ""]]);
+}
+
+#[test]
+fn hpa_panel() {
+    let details = of(&hpa());
+    assert_eq!(shown(&details, "Reference"), "Deployment/web->Deployment/shop/web");
+    assert_eq!(shown(&details, "Stabilization Window"), "60s");
+    let rows = tables(&details);
+    assert_eq!(rows[0], [["Resource cpu on Pods", "40% / 80%"], ["rps on Service/web->Service/shop/web", "unknown / 10"]]);
+    assert_eq!(rows[1], [["Pods", "1", "15s"]]);
+}
+
+#[test]
+fn network_policy_panel() {
+    let details = of(&network_policy());
+    assert_eq!(shown(&details, "Pod Selector"), "(empty) (Allowing the specific traffic to all pods in this namespace)");
+    assert_eq!(shown(&details, "Ports"), "TCP:80:90|UDP:<all>");
+    assert_eq!(shown(&details, "ipBlock"), "cidr: 10.0.0.0/8, except: 10.1.0.0/16");
+    assert_eq!(shown(&details, "namespaceSelector"), "(empty)");
+    assert_eq!(shown(&details, "podSelector"), "app: web|t (In): a, b");
+    assert_eq!(details.iter().filter(|d| matches!(d, Detail::Subtitle(name, _) if name == "From")).count(), 2);
+}
+
+#[test]
+fn a_foreign_kind_with_a_known_name_has_no_panel() {
+    let mut object = service();
+    object["apiVersion"] = json!("serving.knative.dev/v1");
+    object["status"] = json!({"conditions": [{"type": "Ready", "status": "True"}]});
+    let details = of(&object);
+    assert_eq!((shown(&details, "Type").as_str(), shown(&details, "Conditions").as_str()), ("<none>", "[Ready]"));
+}
+
+#[test]
+fn a_healthy_node_has_no_error_badge() {
+    let node = |pressure: &str| {
+        json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n"},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": pressure}]}})
+    };
+    let tones = |object: &Value| -> Vec<Tone> {
+        let parts = of(object).into_iter().find_map(|d| if let Detail::Item(name, parts) = d { (name == "Conditions").then_some(parts) } else { None });
+        parts.unwrap_or_default().into_iter().filter_map(|p| if let Part::Badge(_, tone, _) = p { Some(tone) } else { None }).collect()
+    };
+    assert_eq!(tones(&node("False")), [Tone::Success, Tone::Plain]);
+    assert!(!tones(&node("True")).contains(&Tone::Plain));
+}

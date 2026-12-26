@@ -1,6 +1,6 @@
 # Соответствие Freelens 2.2.0
 
-Список получен из исходников тега `v2.2.0`. Статусы: `[x]` готово и проверено, `[ ]` не сделано, `[-]` исключено.
+Список получен из исходников тега `v2.2.0`. Статусы: `[x]` готово и проверено на экране или живым тестом, `[~]` готово, но проверено только unit-тестами или не полностью, `[ ]` не сделано, `[-]` исключено.
 
 ## Исключено по решению пользователя
 
@@ -11,121 +11,140 @@
 
 ## Списки ресурсов
 
-- [ ] Horizontal Pod Autoscalers (`configuration_hpa`): Name, Namespace, Metrics, Min Pods, Max Pods, Replicas, Age, Conditions
-- [ ] Leases (`configuration_leases`): Name, Namespace, Holder, Age
-- [ ] Limit Ranges (`configuration_limitranges`): Name, Namespace, Age
-- [ ] Config Maps (`configuration_configmaps`): Name, Namespace, Keys, Age
-- [ ] Mutating Admission Policies (`config_mutating_admission_policies`): Name, Mutations, Age
-- [ ] Mutating Admission Policy Bindings (`config_mutating_admission_policy_bindings`): Name, Policy, Age
-- [ ] Mutating Webhook Configs (`config_mutating_webhook_configurations`): Name, Webhooks, Age
-- [ ] Pod Disruption Budgets (`configuration_distribution_budgets`): Name, Namespace, Min Available, Max Unavailable, Current Healthy, Desired Healthy, Age
-- [ ] Priority Classes (`configuration_priority_classes`): Name, Value, Global Default, Age
-- [ ] Resource Quotas (`configuration_quotas`): Name, Namespace, Age
-- [ ] Runtime Classes (`configuration_runtime_classes`): Name, Handler, Age
-- [ ] Secrets (`configuration_secrets`): Name, Namespace, Keys, Type, Age
-- [ ] Validating Admission Policies (`config_validating_admission_policies`): Name, Validations, Age
-- [ ] Validating Admission Policy Bindings (`config_validating_admission_policy_bindings`): Name, Policy, Actions, Age
-- [ ] Validating Webhook Configs (`config_validating_webhook_configurations`): Name, Webhooks, Age
-- [ ] Vertical Pod Autoscalers (`configuration_vpa`): Name, Namespace, Mode, Age, Conditions
-- [ ] Custom Resources (`crd`): Resource, Group, Version, Short Names, Scope, Age
-- [ ] view.tsx (`custom`): Name, Namespace, Age
-- [ ] Events (`events`): Type, Reason, Message, Namespace, Involved Object, Source, Count, Last Seen
-- [ ] Namespaces (`namespaces`): Name, Labels, Age, Status
-- [ ] Endpoint Slices (`network_endpoint_slices`): Name, Namespace, Address Type, Ports, Endpoints, Age
-- [ ] Endpoints (`network_endpoints`): Name, Namespace, Endpoints, Age
-- [ ] Ingress Classes (`network_ingress_classess`): Name, Controller, API Group, Scope, Kind, Age
-- [ ] Ingresses (`network_ingresses`): Name, Namespace, Class, LoadBalancers, Rules, Age
-- [ ] Network Policies (`network_policies`): Name, Namespace, Policy Types, Age
-- [ ] Services (`network_services`): Name, Namespace, Type, Cluster IP, External IP, Ports, Age, Status
-- [ ] Nodes (`nodes`): Name, CPU, Memory, Disk, Pods, Instance Type, Node Group, Capacity, Roles, Taints, Version, Kernel Version, Internal IP, Age, Schedulable, Conditions
-- [ ] Pod Security Policies (`access_pod_security_policies`): Name, Privileged, Volumes, Age
-- [ ] Storage Classes (`storage_classes`): Name, Provisioner, Reclaim Policy, Default, Age
-- [ ] Volume Attachments (`storage_volume_attachments`): Name, Attacher, Node, Persistent Volume, Attached, Age
-- [ ] Persistent Volume Claims (`storage_volume_claims`): Name, Namespace, Storage class, Size, Pods, Age, Status
-- [ ] Persistent Volumes (`storage_volumes`): Name, Storage Class, Capacity, Claim, Age, Status
-- [ ] Certificate Signing Requests (`access_certificate_signing_requests`): Name, Signer, Requestor, Requested Duration, State, Age
-- [ ] Cluster Role Bindings (`access_cluster_role_bindings`): Name, Cluster Role, Types, Bindings, Age
-- [ ] Cluster Roles (`access_cluster_roles`): Name, Age
-- [ ] Role Bindings (`access_role_bindings`): Name, Namespace, Role, Types, Bindings, Age
-- [ ] Roles (`access_roles`): Name, Namespace, Age
-- [ ] Service Accounts (`access_service_accounts`): Name, Namespace, Age
-- [ ] Cron Jobs (`workload_cronjobs`): Name, Namespace, Schedule, Timezone, Resumed, Active, Last schedule, Age
-- [ ] Daemon Sets (`workload_daemonsets`): Name, Namespace, Desired, Current, Ready, Updated, Available, Node Selector, Age
-- [ ] Deployments (`workload_deployments`): Name, Namespace, Replicas, Ready, Desired, Updated, Available, Age, Conditions
-- [ ] Jobs (`workload_jobs`): Name, Namespace, Resumed, Status, Succeeded, Completions, Parallelism, Duration, Age
-- [ ] Pods (`workloads_pods`): Name, (warning), Namespace, Containers, CPU, Memory, Restarts, Controlled By, Node, IP, Ports, QoS, Age, Status, (logs)
-- [ ] Replica Sets (`workload_replicasets`): Name, Namespace, Desired, Current, Ready, Age
-- [ ] Replication Controllers (`workload_replication_controllers`): Name, Namespace, Desired, Current, Ready, Selector
-- [ ] Stateful Sets (`workload_statefulsets`): Name, Namespace, Ready, Desired, Age
+- [x] Horizontal Pod Autoscalers (`configuration_hpa`): Name, Namespace, Metrics, Min Pods, Max Pods, Replicas, Age, Conditions
+- [x] Leases (`configuration_leases`): Name, Namespace, Holder, Age
+- [x] Limit Ranges (`configuration_limitranges`): Name, Namespace, Age
+- [x] Config Maps (`configuration_configmaps`): Name, Namespace, Keys, Age
+- [x] Mutating Admission Policies (`config_mutating_admission_policies`): Name, Mutations, Age
+- [x] Mutating Admission Policy Bindings (`config_mutating_admission_policy_bindings`): Name, Policy, Age
+- [x] Mutating Webhook Configs (`config_mutating_webhook_configurations`): Name, Webhooks, Age
+- [x] Pod Disruption Budgets (`configuration_distribution_budgets`): Name, Namespace, Min Available, Max Unavailable, Current Healthy, Desired Healthy, Age
+- [x] Priority Classes (`configuration_priority_classes`): Name, Value, Global Default, Age
+- [x] Resource Quotas (`configuration_quotas`): Name, Namespace, Age
+- [x] Runtime Classes (`configuration_runtime_classes`): Name, Handler, Age
+- [x] Secrets (`configuration_secrets`): Name, Namespace, Keys, Type, Age
+- [x] Validating Admission Policies (`config_validating_admission_policies`): Name, Validations, Age
+- [x] Validating Admission Policy Bindings (`config_validating_admission_policy_bindings`): Name, Policy, Actions, Age
+- [x] Validating Webhook Configs (`config_validating_webhook_configurations`): Name, Webhooks, Age
+- [~] Vertical Pod Autoscalers (`configuration_vpa`): Name, Namespace, Mode, Age, Conditions. В kind нет этого CRD
+- [x] Custom Resources (`crd`): Resource, Group, Version, Short Names, Scope, Age
+- [x] view.tsx (`custom`): Name, Namespace, Age
+- [x] Events (`events`): Type, Reason, Message, Namespace, Involved Object, Source, Count, Last Seen
+- [x] Namespaces (`namespaces`): Name, Labels, Age, Status
+- [x] Endpoint Slices (`network_endpoint_slices`): Name, Namespace, Address Type, Ports, Endpoints, Age
+- [x] Endpoints (`network_endpoints`): Name, Namespace, Endpoints, Age
+- [x] Ingress Classes (`network_ingress_classess`): Name, Controller, API Group, Scope, Kind, Age
+- [x] Ingresses (`network_ingresses`): Name, Namespace, Class, LoadBalancers, Rules, Age
+- [x] Network Policies (`network_policies`): Name, Namespace, Policy Types, Age
+- [x] Services (`network_services`): Name, Namespace, Type, Cluster IP, External IP, Ports, Age, Status
+- [~] Nodes (`nodes`): Name, CPU, Memory, Disk, Pods, Instance Type, Node Group, Capacity, Roles, Taints, Version, Kernel Version, Internal IP, Age, Schedulable, Conditions. CPU, Memory и Disk пусты до M3
+- [~] Pod Security Policies (`access_pod_security_policies`): Name, Privileged, Volumes, Age. В новых версиях Kubernetes этого вида нет
+- [x] Storage Classes (`storage_classes`): Name, Provisioner, Reclaim Policy, Default, Age
+- [x] Volume Attachments (`storage_volume_attachments`): Name, Attacher, Node, Persistent Volume, Attached, Age
+- [~] Persistent Volume Claims (`storage_volume_claims`): Name, Namespace, Storage class, Size, Pods, Age, Status. Колонка Pods пуста до M3
+- [x] Persistent Volumes (`storage_volumes`): Name, Storage Class, Capacity, Claim, Age, Status
+- [x] Certificate Signing Requests (`access_certificate_signing_requests`): Name, Signer, Requestor, Requested Duration, State, Age
+- [x] Cluster Role Bindings (`access_cluster_role_bindings`): Name, Cluster Role, Types, Bindings, Age
+- [x] Cluster Roles (`access_cluster_roles`): Name, Age
+- [x] Role Bindings (`access_role_bindings`): Name, Namespace, Role, Types, Bindings, Age
+- [x] Roles (`access_roles`): Name, Namespace, Age
+- [x] Service Accounts (`access_service_accounts`): Name, Namespace, Age
+- [x] Cron Jobs (`workload_cronjobs`): Name, Namespace, Schedule, Timezone, Resumed, Active, Last schedule, Age
+- [x] Daemon Sets (`workload_daemonsets`): Name, Namespace, Desired, Current, Ready, Updated, Available, Node Selector, Age
+- [x] Deployments (`workload_deployments`): Name, Namespace, Replicas, Ready, Desired, Updated, Available, Age, Conditions
+- [x] Jobs (`workload_jobs`): Name, Namespace, Resumed, Status, Succeeded, Completions, Parallelism, Duration, Age
+- [~] Pods (`workloads_pods`): Name, (warning), Namespace, Containers, CPU, Memory, Restarts, Controlled By, Node, IP, Ports, QoS, Age, Status, (logs). CPU и Memory пусты до M3, логи в M2
+- [x] Replica Sets (`workload_replicasets`): Name, Namespace, Desired, Current, Ready, Age
+- [x] Replication Controllers (`workload_replication_controllers`): Name, Namespace, Desired, Current, Ready, Selector
+- [x] Stateful Sets (`workload_statefulsets`): Name, Namespace, Ready, Desired, Age
+
+Отличия:
+
+- Freelens меняет местами колонки Desired и Current у Replication Controllers. Здесь порядок верный.
+- Массовый выбор работает, но действий для него пока нет. Они появятся в M2.
 
 ## Панель подробностей
 
-- [ ] certificate-signing-request-details
-- [ ] config-map-details
-- [ ] cronjob-details
-- [ ] daemonset-details
-- [ ] deployment-details
-- [ ] details
-- [ ] details-images
-- [ ] details-resources
-- [ ] endpoint-details
-- [ ] endpoint-slice-details
-- [ ] event-details
-- [ ] extension-details
+- [~] certificate-signing-request-details
+- [~] config-map-details
+- [~] cronjob-details
+- [~] daemonset-details
+- [x] deployment-details
+- [~] details
+- [~] details-images
+- [~] details-resources
+- [~] endpoint-details
+- [~] endpoint-slice-details
+- [~] event-details
+- [-] extension-details
 - [ ] helm-chart-details
-- [ ] ingress-class-details
-- [ ] ingress-details
-- [ ] job-details
-- [ ] kube-event-details
-- [ ] kube-object-details
+- [~] ingress-class-details
+- [~] ingress-details
+- [~] job-details
+- [x] kube-event-details
+- [x] kube-object-details
 - [ ] kubernetes-cluster-details.injectable
-- [ ] lease-details
-- [ ] limit-range-details
-- [ ] mutating-admission-policies-details
-- [ ] mutating-admission-policy-bindings-details
-- [ ] mutating-webhook-configurations-details
-- [ ] namespace-details
-- [ ] network-policy-details
-- [ ] pod-details
-- [ ] pod-details-affinities
-- [ ] pod-details-container
-- [ ] pod-details-containers
-- [ ] pod-details-ephemeral-containers
-- [ ] pod-details-init-containers
-- [ ] pod-details-list
-- [ ] pod-details-resources
-- [ ] pod-details-secrets
-- [ ] pod-details-statuses
-- [ ] pod-details-tolerations
-- [ ] pod-details-topology-spread-constraints
-- [ ] pod-disruption-budgets-details
-- [ ] pod-security-policy-details
+- [~] lease-details
+- [~] limit-range-details
+- [~] mutating-admission-policies-details
+- [~] mutating-admission-policy-bindings-details
+- [~] mutating-webhook-configurations-details
+- [~] namespace-details
+- [~] network-policy-details
+- [x] pod-details
+- [~] pod-details-affinities
+- [x] pod-details-container
+- [x] pod-details-containers
+- [~] pod-details-ephemeral-containers
+- [~] pod-details-init-containers
+- [~] pod-details-list
+- [~] pod-details-resources
+- [~] pod-details-secrets
+- [~] pod-details-statuses
+- [x] pod-details-tolerations
+- [~] pod-details-topology-spread-constraints
+- [~] pod-disruption-budgets-details
+- [~] pod-security-policy-details
 - [ ] port-forward-details
-- [ ] priority-classes-details
+- [~] priority-classes-details
 - [ ] release-details
 - [ ] release-details-content
 - [ ] release-details-drawer
 - [ ] release-details-drawer-toolbar
 - [ ] release-details-model.injectable
-- [ ] replicaset-details
-- [ ] replication-controller-details
-- [ ] resource-quota-details
-- [ ] runtime-classes-details
-- [ ] runtime-classes-details-tolerations
-- [ ] secret-details
-- [ ] service-details
-- [ ] service-details-endpoint-slices
-- [ ] statefulset-details
-- [ ] storage-class-details
-- [ ] validating-admission-policies-details
-- [ ] validating-admission-policy-bindings-details
-- [ ] validating-webhook-configurations-details
-- [ ] volume-attachment-details
-- [ ] volume-claim-details
-- [ ] volume-details
-- [ ] volume-details-list
-- [ ] vpa-details
+- [~] replicaset-details
+- [~] replication-controller-details
+- [~] resource-quota-details
+- [~] runtime-classes-details
+- [~] runtime-classes-details-tolerations
+- [x] secret-details
+- [~] service-details
+- [~] service-details-endpoint-slices
+- [~] statefulset-details
+- [x] storage-class-details
+- [~] validating-admission-policies-details
+- [~] validating-admission-policy-bindings-details
+- [~] validating-webhook-configurations-details
+- [~] volume-attachment-details
+- [x] volume-claim-details
+- [~] volume-details
+- [x] volume-details-list
+- [~] vpa-details
 - [ ] weblink-details.injectable
+
+Не сделано в панелях:
+
+- Содержимое сертификатов X.509 в TLS Secret и CSR.
+- Расписание CronJob словами.
+- Токены ServiceAccount.
+- Значения ConfigMap в переменных окружения и ключи `envFrom`. Панель показывает ссылку.
+- Графики метрик (M3) и элементы управления: ползунок реплик, правка привязок, debug-контейнеры (M2).
+
+Отличия:
+
+- `MemoryPressure`, `DiskPressure`, `PIDPressure` и `NetworkUnavailable` со статусом `False` имеют нейтральный бейдж. Freelens красит их как ошибку.
+- Secret не показывает Last Applied Configuration, потому что там могут быть открытые значения.
+- `resourceFieldRef` учитывает делитель так же, как kubelet.
 
 ## Действия над объектами
 
@@ -228,17 +247,17 @@
 
 ## Настройки кластера
 
-- [ ] Accessible Namespaces
+- [x] Accessible Namespaces
 - [ ] Path to kubectl binary
 - [ ] Path to helm binary
 - [ ] Label
 - [ ] Icon Color
 - [ ] Accent Color
-- [ ] Kubeconfig
+- [x] Kubeconfig
 - [ ] Working Directory
 - [ ] Default Namespace
 - [ ] Hide metrics from the UI
-- [ ] Cluster Name
+- [x] Cluster Name
 - [ ] Performance
 - [ ] Node shell image for Linux
 - [ ] Node shell image for Windows
@@ -252,25 +271,25 @@
 - [ ] Bearer token
 - [ ] Prometheus request method
 - [ ] Filesystem mountpoints
-- [ ] HTTP Proxy
+- [~] HTTP Proxy
 
 ## Каркас
 
-- [ ] Каталог: категории, поиск, меню сущности, добавление в хотбар
+- [~] Каталог: категории, поиск, меню сущности, добавление в хотбар. Есть только категория Clusters
 - [ ] Weblinks
-- [ ] Добавление кластера из текста и файлов
-- [ ] Синхронизация kubeconfig
-- [ ] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие
+- [~] Добавление кластера из текста и файлов
+- [x] Синхронизация kubeconfig
+- [~] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие. Нет автоскрытия
 - [ ] Welcome
-- [ ] Избранное и Favorites Overview
-- [ ] Поиск по сайдбару и порядок пунктов
-- [ ] Фильтр namespace
-- [ ] История вперёд/назад
-- [ ] Уведомления
+- [~] Избранное и Favorites Overview. Нет Favorites Overview
+- [~] Поиск по сайдбару и порядок пунктов. Порядок берётся из импорта, поиска нет
+- [x] Фильтр namespace
+- [x] История вперёд/назад
+- [~] Уведомления
 - [ ] Обзор кластера
 - [ ] Обзор workloads
 - [ ] Port Forwarding
 - [ ] Helm: Charts, Releases
 - [ ] Автономный терминал
 - [ ] Трей
-- [ ] Импорт данных Freelens
+- [x] Импорт данных Freelens

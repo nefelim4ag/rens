@@ -1,0 +1,448 @@
+//! The panel with the details of one object. It draws `k8r_core::details` and knows no kinds.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use futures::StreamExt;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use k8r_core::cluster::{ApiResource, Cluster};
+use k8r_core::details::{self, Detail, Part, Related};
+use k8r_core::kinds::Kind;
+use k8r_core::model::{ObjectRef, Row, Tone};
+use k8r_core::watch::{self, Query, Update};
+use k8r_core::{format, json::Json};
+use serde_json::Value;
+
+use crate::list::{ListEvent, brick, now, render_cell};
+use crate::theme::{pal, tone};
+use crate::ui;
+
+/// shortcut: a related list shows 200 rows, use the virtual list here if users have more.
+const RELATED_ROWS: usize = 200;
+/// A longer text would make each frame slow.
+const TEXT_LIMIT: usize = 50_000;
+
+pub struct Drawer {
+    pub target: ObjectRef,
+    cluster: Arc<Cluster>,
+    uid: String,
+    details: Rc<Vec<Detail>>,
+    /// Open folds and secrets, by their place in the panel.
+    open: HashSet<String>,
+    /// Lists of related objects, in the order of the panel. The last one has the events.
+    related: Vec<RelatedList>,
+    note: Option<SharedString>,
+    scroll: ScrollHandle,
+    _watch: Task<()>,
+}
+
+struct RelatedList {
+    query: Related,
+    kind: Arc<Kind>,
+    rows: HashMap<Arc<str>, Arc<Row>>,
+    error: Option<SharedString>,
+    _watch: Task<()>,
+}
+
+impl EventEmitter<ListEvent> for Drawer {}
+
+impl Drawer {
+    /// `resource` is the API of the target.
+    pub fn new(cluster: Arc<Cluster>, target: ObjectRef, resource: ApiResource, cx: &mut Context<Self>) -> Self {
+        let mut object = watch::object(cluster.client.clone(), resource, target.namespace.as_deref().map(Into::into), target.name.to_string());
+        let _watch = cx.spawn(async move |this, cx| {
+            while let Some(update) = object.updates.next().await {
+                if this.update(cx, |this, cx| this.show(update, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            target,
+            cluster,
+            uid: String::new(),
+            details: Rc::default(),
+            open: HashSet::new(),
+            related: Vec::new(),
+            note: Some("Loading ...".into()),
+            scroll: ScrollHandle::new(),
+            _watch,
+        }
+    }
+
+    fn show(&mut self, update: Result<Option<Value>, String>, cx: &mut Context<Self>) {
+        match update {
+            Ok(Some(object)) => {
+                self.uid = object.str("/metadata/uid").to_owned();
+                self.details = Rc::new(details::of(&object));
+                self.note = None;
+                self.follow_related(cx);
+            }
+            // The last known state stays on the screen.
+            Ok(None) => self.note = Some(format!("{} {} does not exist now.", self.target.kind, self.target.name).into()),
+            Err(error) => self.note = Some(error.into()),
+        }
+        cx.notify();
+    }
+
+    /// Starts a watcher for each new list. A change of the object keeps the lists that stay the same.
+    fn follow_related(&mut self, cx: &mut Context<Self>) {
+        let mut wanted: Vec<_> = self.details.iter().filter_map(|d| if let Detail::Related(r) = d { Some(r.clone()) } else { None }).collect();
+        if &*self.target.kind != "Event" {
+            wanted.push(self.events());
+        }
+        let mut old = std::mem::take(&mut self.related);
+        for query in wanted {
+            if let Some(ix) = old.iter().position(|r| r.query == query) {
+                self.related.push(old.swap_remove(ix));
+                continue;
+            }
+            // The cluster does not have this kind, or the user may not list it.
+            let Some(kind) = self.cluster.kind(query.group, query.kind).cloned() else { continue };
+            let list = Query {
+                namespaces: query.namespace.iter().cloned().collect(),
+                fallback: self.cluster.namespaces.clone(),
+                labels: query.labels.clone(),
+                fields: query.fields.clone(),
+            };
+            let mut updates = watch::list(self.cluster.client.clone(), kind.clone(), list);
+            let id = query.clone();
+            let _watch = cx.spawn(async move |this, cx| {
+                while let Some(update) = updates.updates.next().await {
+                    let shown = this.update(cx, |this: &mut Self, cx| {
+                        if let Some(list) = this.related.iter_mut().find(|r| r.query == id) {
+                            list.apply(update);
+                            cx.notify();
+                        }
+                    });
+                    if shown.is_err() {
+                        return;
+                    }
+                }
+            });
+            self.related.push(RelatedList { query, kind, rows: HashMap::new(), error: None, _watch });
+        }
+    }
+
+    fn events(&self) -> Related {
+        let fields = if &*self.target.kind == "Node" {
+            // The kubelet puts the name of a node where the uid should be.
+            format!("involvedObject.kind=Node,involvedObject.name={}", self.target.name)
+        } else {
+            format!("involvedObject.uid={}", self.uid)
+        };
+        Related {
+            title: "Events".into(),
+            kind: "Event",
+            namespace: self.target.namespace.as_deref().map(Into::into),
+            fields,
+            columns: &["reason", "message", "source", "count", "last-seen"],
+            ..Default::default()
+        }
+    }
+
+    fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.open.remove(id) {
+            self.open.insert(id.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn render_details(&self, list: &[Detail], path: &str, now: i64, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        list.iter().enumerate().map(|(ix, detail)| self.render_detail(detail, format!("{path}/{ix}"), now, cx)).collect()
+    }
+
+    fn render_detail(&self, detail: &Detail, id: String, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        match detail {
+            Detail::Item(name, parts) => div()
+                .flex()
+                .py(px(8.))
+                .border_b_1()
+                .border_color(p.border_faint_color)
+                .child(div().w(relative(0.3)).flex_none().pr(px(8.)).text_color(p.drawer_item_name_color).child(SharedString::from(name.to_string())))
+                .child(div().flex_1().min_w_0().text_color(p.drawer_item_value_color).child(self.render_parts(parts, &id, now, cx)))
+                .into_any_element(),
+            Detail::Title(title) => self.render_title(title.to_string().into(), cx).into_any_element(),
+            Detail::Subtitle(title, state) => div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .pt(px(16.))
+                .pb(px(8.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_color_accent)
+                .children(state.as_ref().map(|b| brick(b, cx)))
+                .child(title.clone())
+                .into_any_element(),
+            Detail::Table { head, rows } => {
+                let cells = |cells: Vec<AnyElement>| {
+                    div().flex().children(cells.into_iter().map(|c| div().flex_1().min_w_0().p(px(8.)).child(c)))
+                };
+                let titles = head.iter().map(|t| SharedString::from(t.to_string()).into_any_element()).collect();
+                let mut table = div().flex().flex_col().child(cells(titles).text_color(p.table_header_color).border_b_1().border_color(p.border_faint_color));
+                for (r, row) in rows.iter().enumerate() {
+                    let row = row.iter().enumerate().map(|(c, parts)| self.render_parts(parts, &format!("{id}/{r}/{c}"), now, cx)).collect();
+                    table = table.child(cells(row));
+                }
+                table.into_any_element()
+            }
+            Detail::Code(name, text, _) | Detail::ConfigValue { key: name, value: text } => {
+                div().py(px(8.)).child(div().pb(px(4.)).child(name.clone())).child(text_block(text, cx)).into_any_element()
+            }
+            Detail::SecretValue { key, base64 } => {
+                let shown = self.open.contains(&id);
+                let decoded = if shown { details::decode(base64) } else { None };
+                let text = if shown { decoded.unwrap_or_else(|| base64.clone()) } else { "•".repeat(12) };
+                let (icon, tip) = if shown { ("visibility_off", "Hide") } else { ("visibility", "Show") };
+                div()
+                    .py(px(8.))
+                    .child(div().pb(px(4.)).child(key.clone()))
+                    .child(
+                        div().flex().items_start().gap(px(8.)).child(div().flex_1().min_w_0().child(text_block(&text, cx))).child(
+                            ui::icon_button(SharedString::from(id.clone()), icon, tip, ui::ICON_SMALL, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+                                .test_support(),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            Detail::Related(query) => self.render_related(query, now, cx),
+            Detail::Fold(title, inner) => {
+                let shown = self.open.contains(&id);
+                let key = id.clone();
+                div()
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .child(div().flex_1().min_w_0().child(title.clone()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(id.clone()))
+                                    .flex()
+                                    .cursor_pointer()
+                                    .role(Role::Button)
+                                    .aria_label(SharedString::from(format!("{} {title}", if shown { "Hide" } else { "Show" })))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&key, cx)))
+                                    .child(div().underline().text_color(p.blue).child(if shown { "Hide" } else { "Show" }))
+                                    .child(ui::material(if shown { "arrow_drop_up" } else { "arrow_drop_down" }, ui::ICON_SMALL))
+                                    .test_support(),
+                            ),
+                    )
+                    .when(shown, |el| el.children(self.render_details(inner, &id, now, cx)))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_title(&self, title: SharedString, cx: &App) -> impl IntoElement {
+        let p = pal(cx);
+        div().mx(px(-24.)).my(px(24.)).px(px(24.)).py(px(12.)).bg(p.drawer_subtitle_background).text_color(p.text_color_accent).child(title)
+    }
+
+    fn render_parts(&self, parts: &[Part], id: &str, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let one = |(ix, part): (usize, &Part)| {
+            let key = SharedString::from(format!("{id}#{ix}"));
+            match part {
+                Part::Text(text) => div().max_w_full().child(text.clone()).into_any_element(),
+                Part::Status(text, t) => div().text_color(tone(*t, cx)).child(text.clone()).into_any_element(),
+                Part::Bool(value) => {
+                    let color = if *value { p.color_success } else { p.color_error };
+                    div().text_color(color).child(if *value { "True" } else { "False" }).into_any_element()
+                }
+                Part::Badge(text, t, tip) => {
+                    let tip = SharedString::from(tip.clone());
+                    div()
+                        .id(key)
+                        .max_w_full()
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(3.))
+                        .map(|el| if *t == Tone::Plain { el.bg(p.color_vague) } else { el.bg(tone(*t, cx)).text_color(white()) })
+                        .when(!tip.is_empty(), |el| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
+                        .child(text.clone())
+                        .into_any_element()
+                }
+                Part::Link(text, target) => {
+                    let target = target.clone();
+                    link(key, text.clone(), p.primary)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(ListEvent::Follow(target.clone()))))
+                        .test_support()
+                        .into_any_element()
+                }
+                Part::Url(url) => {
+                    let target = url.clone();
+                    link(key, url.clone(), p.primary).on_click(move |_, _, cx| cx.open_url(&target)).into_any_element()
+                }
+                Part::Time(at) => div().child(format!("{} ago ({})", format::age(now - at), format::local_time(*at))).into_any_element(),
+                Part::Port(port) => div().child(port.label.clone()).into_any_element(),
+                Part::LineBreak => div().w_full().into_any_element(),
+            }
+        };
+        let children: Vec<_> = parts.iter().enumerate().map(one).collect();
+        if children.is_empty() {
+            return div().child("—").into_any_element();
+        }
+        div().flex().flex_wrap().gap_x(px(8.)).gap_y(px(4.)).children(children).into_any_element()
+    }
+
+    fn render_related(&self, query: &Related, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let Some(list) = self.related.iter().find(|r| r.query == *query) else { return Empty.into_any_element() };
+        if list.rows.is_empty() && list.error.is_none() && query.kind != "Event" {
+            return Empty.into_any_element();
+        }
+        let columns: Vec<_> = query.columns.iter().filter_map(|id| list.kind.column(id)).collect();
+        let mut rows: Vec<_> = list.rows.values().cloned().collect();
+        if query.kind == "Event" {
+            // The newest event is the first one.
+            let seen = list.kind.column("last-seen");
+            let cell = |r: &Row| seen.and_then(|ix| r.cells.get(ix)).cloned().unwrap_or_default();
+            rows.sort_by(|a, b| cell(a).compare(&cell(b)).then_with(|| a.uid.cmp(&b.uid)));
+        } else {
+            rows.sort_by(|a, b| k8r_core::model::natural(&a.name, &b.name).then_with(|| a.uid.cmp(&b.uid)));
+        }
+        let hidden = rows.len().saturating_sub(RELATED_ROWS);
+        let cell = |ix: usize| {
+            let grow = list.kind.columns.get(ix).map_or(1., |c| c.grow.max(0.6));
+            div().flex_basis(px(0.)).flex_grow(grow).min_w_0().overflow_hidden().p(px(8.))
+        };
+        let head = columns.iter().map(|ix| cell(*ix).child(div().truncate().child(SharedString::from(list.kind.columns.get(*ix).map_or(String::new(), |c| c.title.to_string())))));
+        let head = div().flex().text_color(p.table_header_color).border_b_1().border_color(p.border_faint_color).children(head);
+        let is_event = query.kind == "Event";
+        let mut body = Vec::new();
+        for (n, row) in rows.iter().take(RELATED_ROWS).enumerate() {
+            let target = ObjectRef {
+                api_version: list.kind.api.api_version.as_str().into(),
+                kind: list.kind.api.kind.as_str().into(),
+                namespace: row.namespace.clone(),
+                name: row.name.clone(),
+            };
+            let hover = p.table_bgc_selected;
+            let cells: Vec<_> = columns
+                .iter()
+                .filter_map(|ix| {
+                    let value = row.cells.get(*ix)?;
+                    // The text of an event is what the user came to read, so it is not cut.
+                    let content = match value {
+                        k8r_core::model::Cell::Text(text) if is_event => div().child(SharedString::from(text.clone())).into_any_element(),
+                        _ => render_cell(*ix, value, now, cx),
+                    };
+                    Some(cell(*ix).child(content))
+                })
+                .collect();
+            body.push(
+                div()
+                    .id(SharedString::from(row.uid.to_string()))
+                    .flex()
+                    .cursor_pointer()
+                    .when(n.is_multiple_of(2), |el| el.bg(p.table_bgc_stripe))
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ListEvent::Follow(target.clone()))))
+                    .children(cells),
+            );
+        }
+        let note = match &list.error {
+            Some(error) => Some(div().text_color(p.color_error).child(error.clone())),
+            None if rows.is_empty() => Some(div().text_color(p.text_color_secondary).child("No items found")),
+            None if hidden > 0 => Some(div().text_color(p.text_color_secondary).child(format!("{hidden} more are not shown"))),
+            None => None,
+        };
+        div()
+            .child(self.render_title(query.title.to_string().into(), cx))
+            .when(!rows.is_empty(), |el| el.child(head))
+            .children(body)
+            .children(note.map(|n| n.p(px(8.))))
+            .into_any_element()
+    }
+}
+
+impl RelatedList {
+    fn apply(&mut self, update: Update) {
+        let wanted = |row: &Arc<Row>| {
+            let has = |list: &[Arc<str>], item: &Option<String>| item.as_ref().is_none_or(|i| list.iter().any(|x| **x == **i));
+            // A column that the kind does not have matches nothing, or the list would show the whole cluster.
+            let same = |(id, text): &(&str, String)| self.kind.column(id).and_then(|ix| row.cells.get(ix)).is_some_and(|c| c.plain() == *text);
+            has(&row.owners, &self.query.owner) && has(&row.claims, &self.query.claim) && self.query.cell.as_ref().is_none_or(same)
+        };
+        let (rows, deleted) = match update {
+            Update::Reset(scope, rows) => {
+                self.rows.retain(|_, row| scope.is_some() && row.namespace != scope);
+                (rows, Vec::new())
+            }
+            Update::Change(rows, deleted) => (rows, deleted),
+            Update::Failed(error) => return self.error = Some(error.into()),
+        };
+        self.error = None;
+        let (keep, drop): (Vec<_>, Vec<_>) = rows.into_iter().partition(wanted);
+        for uid in deleted.into_iter().chain(drop.into_iter().map(|r| r.uid.clone())) {
+            self.rows.remove(&uid);
+        }
+        self.rows.extend(keep.into_iter().map(|r| (r.uid.clone(), r)));
+    }
+}
+
+fn link(id: SharedString, text: String, color: Hsla) -> Stateful<Div> {
+    let text = SharedString::from(text);
+    div().id(id).cursor_pointer().role(Role::Link).aria_label(text.clone()).text_color(color).hover(|s| s.underline()).child(text)
+}
+
+fn text_block(text: &str, cx: &App) -> Div {
+    let p = pal(cx);
+    let cut = text.char_indices().nth(TEXT_LIMIT).map(|(at, _)| at);
+    let shown = cut.and_then(|at| text.get(..at)).unwrap_or(text);
+    div()
+        .p(px(8.))
+        .bg(p.input_control_background)
+        .border_1()
+        .border_color(p.input_control_border)
+        .rounded(px(3.))
+        .font_family("RobotoMono Nerd Font")
+        .text_size(px(12.))
+        .child(SharedString::from(shown.to_owned()))
+        .when(cut.is_some(), |el| el.child(div().pt(px(8.)).text_color(p.color_warning).child("The text is too long to show all of it.")))
+}
+
+impl Render for Drawer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let (now, details) = (now(), self.details.clone());
+        let mut content = self.render_details(&details, "", now, cx);
+        if !details.is_empty() && &*self.target.kind != "Event" {
+            content.push(self.render_related(&self.events(), now, cx));
+        }
+        let title = format!("{}: {}", self.target.kind, self.target.name);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .occlude()
+            .bg(p.content_color)
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_h(px(54.))
+                    .px(px(20.))
+                    .py(px(8.))
+                    .bg(p.blue)
+                    .text_color(p.drawer_title_text)
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(title))
+                    .child(
+                        ui::icon_button("close-drawer", "close", "Close", ui::ICON, cx)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::Close)))
+                            .test_support(),
+                    ),
+            )
+            .children(self.note.clone().map(|n| div().flex_none().px(px(24.)).pt(px(16.)).text_color(p.color_warning).child(n)))
+            .child(div().id("drawer-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).p(px(24.)).children(content))
+    }
+}

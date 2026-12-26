@@ -1,0 +1,171 @@
+//! What all windows share: the saved state, the clusters of the kubeconfig files and the environment of the shell.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::FutureExt as _;
+use futures::future::Shared;
+use gpui_kit::*;
+use k8r_core::cluster::RUNTIME;
+use k8r_core::kubeconfig::{self, Entry};
+use k8r_core::shell_env::{self, Env};
+use k8r_core::state::{self, ClusterSettings, ClusterView, State};
+use k8r_core::{Error, Result, files};
+
+/// Ready when the login shell has finished. Every connection waits for it.
+pub type ShellEnv = Shared<Task<std::result::Result<Arc<Env>, Arc<str>>>>;
+
+pub struct Store {
+    pub state: State,
+    path: PathBuf,
+    /// The contexts of all kubeconfig files, in the order of the files.
+    pub entries: Vec<Entry>,
+    /// What went wrong at start or in a kubeconfig file. The catalog shows it.
+    pub notes: Vec<String>,
+    env: ShellEnv,
+    save: Option<Task<()>>,
+    _sync: Task<()>,
+}
+
+struct Handle(Entity<Store>);
+
+impl Global for Handle {}
+
+pub fn store(cx: &App) -> Entity<Store> {
+    cx.global::<Handle>().0.clone()
+}
+
+/// Reads the saved state. An error means that the file is damaged, and the app must not write over it.
+pub fn init(cx: &mut App) -> Result<()> {
+    let path = std::env::var_os("K8R_STATE").map_or_else(|| state::app_folder("k8r").join("state.json"), PathBuf::from);
+    let (state, notes) = State::load(&path, &state::app_folder("Freelens"))?;
+    let store = cx.new(|cx| Store::new(state, path, notes, cx));
+    cx.on_app_quit({
+        let store = store.clone();
+        move |cx| {
+            store.update(cx, |store, _| {
+                if store.save.take().is_some() {
+                    report(store.state.save(&store.path));
+                }
+            });
+            async {}
+        }
+    })
+    .detach();
+    cx.set_global(Handle(store));
+    Ok(())
+}
+
+fn report(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("k8r: {error}");
+    }
+}
+
+impl Store {
+    fn new(state: State, path: PathBuf, notes: Vec<String>, cx: &mut Context<Self>) -> Self {
+        let shell = Some(state.preferences.shell.clone()).filter(|s| !s.is_empty());
+        let env = cx
+            .background_spawn(async move {
+                let load = RUNTIME.spawn(async move { shell_env::load(shell.as_deref()).await });
+                match load.await {
+                    Ok(env) => env.map(Arc::new).map_err(|e| e.to_string().into()),
+                    Err(e) => Err(e.to_string().into()),
+                }
+            })
+            .shared();
+        // shortcut: the files are checked every 3 s, use FSEvents if this shows up in a power report.
+        let _sync = cx.spawn(async move |this, cx| {
+            let mut last = Vec::new();
+            loop {
+                let Ok(sources) = this.read_with(cx, |this, _| this.sources()) else { return };
+                let (stamps, found) = cx
+                    .background_spawn(async move {
+                        let stamps: Vec<_> = sources.iter().flat_map(|s| kubeconfig::stamp(s)).collect();
+                        let found = (stamps != last || last.is_empty()).then(|| scan(&sources));
+                        (stamps, found)
+                    })
+                    .await;
+                last = stamps;
+                if let Some((entries, problems)) = found {
+                    let updated = this.update(cx, |this, cx| {
+                        if this.entries != entries || !problems.is_empty() {
+                            this.entries = entries;
+                            this.notes = problems;
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
+                }
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+            }
+        });
+        for note in &notes {
+            eprintln!("k8r: import: {note}");
+        }
+        Self { state, path, entries: Vec::new(), notes, env, save: None, _sync }
+    }
+
+    /// The synced files and folders, then the files that were added by hand.
+    fn sources(&self) -> Vec<PathBuf> {
+        let synced = self.state.preferences.sync_kubeconfig_entries.iter().map(|e| files::expand(&e.file_path));
+        let own = self.state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| is_own(p));
+        let mut seen = HashSet::new();
+        synced.chain(own).filter(|p| seen.insert(p.clone())).collect()
+    }
+
+    pub fn env(&self) -> ShellEnv {
+        self.env.clone()
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn settings(&self, id: &str) -> ClusterSettings {
+        self.state.settings(id).cloned().unwrap_or_default()
+    }
+
+    pub fn view(&self, id: &str) -> ClusterView {
+        self.state.views.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Changes the state and writes it soon. Several changes in a short time make one write.
+    pub fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut State)) {
+        change(&mut self.state);
+        cx.notify();
+        self.save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let Ok((state, path)) = this.read_with(cx, |this, _| (this.state.clone(), this.path.clone())) else { return };
+            report(cx.background_spawn(async move { state.save(&path) }).await);
+            _ = this.update(cx, |this, _| this.save = None);
+        }));
+    }
+
+    pub fn change_view(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterView)) {
+        self.change(cx, |state| change(state.views.entry(id.to_owned()).or_default()));
+    }
+}
+
+/// A file in the folder where Freelens or k8r keeps pasted kubeconfigs.
+fn is_own(path: &Path) -> bool {
+    ["Freelens", "k8r"].iter().any(|app| path.starts_with(state::app_folder(app).join("kubeconfigs")))
+}
+
+fn scan(sources: &[PathBuf]) -> (Vec<Entry>, Vec<String>) {
+    let (mut entries, mut problems, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+    for source in sources {
+        match kubeconfig::scan(source) {
+            Ok(found) => entries.extend(found.into_iter().filter(|e| seen.insert(e.id.clone()))),
+            Err(error) => problems.push(match error {
+                Error::Invalid(text) => text,
+                other => format!("{}: {other}", source.display()),
+            }),
+        }
+    }
+    (entries, problems)
+}

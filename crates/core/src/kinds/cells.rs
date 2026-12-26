@@ -73,15 +73,15 @@ pub(crate) const CONTAINERS: [(&str, &str); 3] = [
     ("/spec/ephemeralContainers", "/status/ephemeralContainerStatuses"),
 ];
 
-fn container_statuses(pod: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn container_statuses(pod: &Value) -> impl Iterator<Item = &Value> {
     CONTAINERS.iter().flat_map(|(_, statuses)| pod.list(statuses))
 }
 
-fn state_name(state: &Value) -> &str {
+pub(crate) fn state_name(state: &Value) -> &str {
     state.as_object().and_then(|s| s.keys().next()).map_or("", String::as_str)
 }
 
-fn brick(container: &Value, status: &Value, group: usize) -> Brick {
+pub(crate) fn brick(container: &Value, status: &Value, group: usize) -> Brick {
     let (state, last) = (state_name(status.at("/state")), state_name(status.at("/lastState")));
     let (ready, restarts) = (status.flag("/ready"), status.int("/restartCount"));
     let (tone, filled) = if state == "terminated" || group == 2 && last == "terminated" {

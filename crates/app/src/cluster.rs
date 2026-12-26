@@ -1,0 +1,779 @@
+//! The screen of one cluster: the connection, the sidebar and the open list.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use k8r_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
+use k8r_core::kinds::{Kind, Menu, group_of};
+use k8r_core::kubeconfig::Entry;
+use k8r_core::model::ObjectRef;
+use k8r_core::state::Favorite;
+use k8r_core::watch::{self, Query};
+
+use crate::drawer::Drawer;
+use crate::list::{Layout, ListEvent, ListView};
+use crate::store::store;
+use crate::theme::pal;
+use crate::ui;
+
+const SIDEBAR_WIDTH: f32 = 200.;
+const FAVORITES: &str = "sidebar-item-favorites";
+const DRAWER_WIDTH: f32 = 725.;
+
+enum Status {
+    Connecting,
+    Failed(SharedString),
+    Ready(Arc<Cluster>),
+}
+
+pub struct ClusterPane {
+    pub entry: Entry,
+    status: Status,
+    log: Vec<SharedString>,
+    /// `group/Kind` of the open list.
+    page: String,
+    list: Option<Entity<ListView>>,
+    drawer: Option<(Entity<Drawer>, Subscription)>,
+    drawer_width: f32,
+    namespaces: Entity<NamespaceFilter>,
+    expanded: BTreeMap<String, bool>,
+    sidebar_width: f32,
+    _connect: Task<()>,
+    _watch: Task<()>,
+    _subscriptions: Vec<Subscription>,
+    _list_events: Option<Subscription>,
+}
+
+struct ResizeSidebar;
+struct ResizeDrawer;
+
+/// A line under a group of the sidebar.
+struct Child {
+    /// The page it opens, or the id of the group that it opens and closes.
+    id: String,
+    title: SharedString,
+    is_group: bool,
+    deep: bool,
+}
+
+impl Child {
+    fn page(id: String, title: impl Into<SharedString>) -> Self {
+        Self { id, title: title.into(), is_group: false, deep: false }
+    }
+}
+
+fn key(group: &str, kind: &str) -> String {
+    format!("{group}/{kind}")
+}
+
+/// The page of the cluster that the user leaves for another page of the same cluster.
+pub struct PageLeft(pub String);
+
+impl EventEmitter<PageLeft> for ClusterPane {}
+
+impl ClusterPane {
+    pub fn new(entry: Entry, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let view = store(cx).read(cx).view(&entry.id);
+        let namespaces = cx.new(|cx| NamespaceFilter::new(view.namespaces, window, cx));
+        let changed = cx.subscribe_in(&namespaces, window, |this, filter, _: &NamespacesChanged, window, cx| {
+            let selected = filter.read(cx).selected.clone();
+            store(cx).update(cx, |store, cx| store.change_view(&this.entry.id, cx, |view| view.namespaces = selected));
+            this.reopen(window, cx);
+        });
+        let mut this = Self {
+            entry,
+            status: Status::Connecting,
+            log: Vec::new(),
+            page: if view.last_page.is_empty() { key("", "Pod") } else { view.last_page },
+            list: None,
+            drawer: None,
+            drawer_width: DRAWER_WIDTH,
+            namespaces,
+            expanded: view.expanded,
+            sidebar_width: if view.sidebar_width < 100. { SIDEBAR_WIDTH } else { view.sidebar_width.min(600.) },
+            _connect: Task::ready(()),
+            _watch: Task::ready(()),
+            _subscriptions: vec![changed],
+            _list_events: None,
+        };
+        this.connect(window, cx);
+        this
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self.status, Status::Ready(_))
+    }
+
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status = Status::Connecting;
+        self.log.clear();
+        self.list = None;
+        self.drawer = None;
+        self._watch = Task::ready(());
+        let store = store(cx).read(cx);
+        let (settings, env, entry) = (store.settings(&self.entry.id), store.env(), self.entry.clone());
+        let (progress, mut texts) = mpsc::unbounded::<String>();
+        self._connect = cx.spawn_in(window, async move |this, cx| {
+            let work = async move {
+                let env = env.await.map_err(|e| e.to_string())?;
+                let task = RUNTIME.spawn(async move {
+                    connect(&entry.path, &entry.context, &settings, &env, |text| {
+                        // The screen can be closed before the connection is ready.
+                        _ = progress.unbounded_send(text.to_owned());
+                    })
+                    .await
+                });
+                // Without this a closed screen would leave the request running.
+                let _stop = StopOnDrop(task.abort_handle());
+                task.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+            };
+            let show = async {
+                while let Some(text) = texts.next().await {
+                    _ = this.update(cx, |this, cx| {
+                        this.log.push(text.into());
+                        cx.notify();
+                    });
+                }
+            };
+            let (result, ()) = futures::join!(work, show);
+            _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(cluster) => {
+                        this.namespaces.update(cx, |filter, _| filter.all.clone_from(&cluster.namespaces));
+                        this.status = Status::Ready(Arc::new(cluster));
+                        this.reopen(window, cx);
+                    }
+                    Err(error) => this.status = Status::Failed(error.into()),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_page(self.page.clone(), window, cx);
+    }
+
+    /// Opens the list of a built-in or a custom kind.
+    pub fn page(&self) -> &str {
+        &self.page
+    }
+
+    /// Opens a page because the user asks for it, so `Back` can return to the page before it.
+    fn navigate(&mut self, page: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page {
+            cx.emit(PageLeft(self.page.clone()));
+        }
+        self.open_page(page, window, cx);
+    }
+
+    /// The ages on the screen run also when the cluster sends no change.
+    pub fn tick(&self, cx: &mut Context<Self>) {
+        if let Some(list) = &self.list {
+            list.update(cx, |_, cx| cx.notify());
+        }
+        if let Some((drawer, _)) = &self.drawer {
+            drawer.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    pub fn open_page(&mut self, page: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Status::Ready(cluster) = &self.status else { return };
+        let cluster = cluster.clone();
+        let (group, name) = page.split_once('/').unwrap_or(("", &page));
+        if let Some(kind) = cluster.kind(group, name).cloned() {
+            self.open_kind(&cluster, kind, window, cx);
+        } else if let Some(custom) = cluster.custom.iter().find(|c| c.api.group == group && c.api.kind == name).cloned() {
+            self._watch = cx.spawn_in(window, async move |this, cx| {
+                let work = RUNTIME.spawn({
+                    let cluster = cluster.clone();
+                    async move { cluster.custom_kind(&custom).await }
+                });
+                let kind = work.await.map_err(|e| e.to_string()).and_then(|k| k.map_err(|e| e.to_string()));
+                _ = this.update_in(cx, |this, window, cx| match kind {
+                    Ok(kind) => this.open_kind(&cluster, Arc::new(kind), window, cx),
+                    Err(error) => {
+                        this.list = None;
+                        this.log = vec![error.into()];
+                        cx.notify();
+                    }
+                });
+            });
+        } else if let Some(first) = cluster.kinds.first().map(|k| key(&k.api.group, &k.api.kind)).filter(|first| *first != page) {
+            // The saved page is of a kind that this cluster does not have now.
+            return self.open_page(first, window, cx);
+        }
+        if self.page != page {
+            self.drawer = None;
+            store(cx).update(cx, |store, cx| store.change_view(&self.entry.id, cx, |view| view.last_page.clone_from(&page)));
+            self.page = page;
+        }
+        cx.notify();
+    }
+
+    fn open_kind(&mut self, cluster: &Cluster, kind: Arc<Kind>, window: &mut Window, cx: &mut Context<Self>) {
+        let store = store(cx).read(cx);
+        let (view, table) = (store.view(&self.entry.id), kind.table.to_string());
+        let toggled = store.state.preferences.hidden_table_columns.iter().find(|(t, _)| *t == table).map(|(_, c)| c.clone());
+        let layout = Layout {
+            sort: view.sort.get(&table).cloned(),
+            widths: view.widths.get(&table).cloned().unwrap_or_default(),
+            toggled: toggled.unwrap_or_default(),
+        };
+        let filters = kind.namespaced.then(|| self.namespaces.clone().into());
+        let list = cx.new(|cx| {
+            let mut list = ListView::new(kind.title.to_string(), kind.columns.to_vec().into(), layout, window, cx);
+            list.filters = filters;
+            list
+        });
+        let selected = self.namespaces.read(cx).selected.clone();
+        let query = Query {
+            // Without the right to list namespaces, `all` means the ones that are known.
+            namespaces: if selected.is_empty() && cluster.namespaces_are_fixed { cluster.namespaces.clone() } else { selected },
+            fallback: cluster.namespaces.clone(),
+            ..Default::default()
+        };
+        let api = kind.api.clone();
+        let mut rows = watch::list(cluster.client.clone(), kind, query);
+        self._watch = cx.spawn({
+            let list = list.downgrade();
+            async move |_, cx| {
+                while let Some(update) = rows.updates.next().await {
+                    if list.update(cx, |list, cx| list.update_rows(update, cx)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        self._list_events = Some(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
+            this.on_list_event(&table, &api, list, event, window, cx);
+        }));
+        self.list = Some(list);
+        cx.notify();
+    }
+
+    fn on_list_event(&mut self, table: &str, api: &ApiResource, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ListEvent::Open(row) => {
+                list.update(cx, |list, cx| list.set_open(Some(row.uid.clone()), cx));
+                let target = ObjectRef {
+                    api_version: api.api_version.as_str().into(),
+                    kind: api.kind.as_str().into(),
+                    namespace: row.namespace.clone(),
+                    name: row.name.clone(),
+                };
+                self.follow(&target, window, cx);
+            }
+            ListEvent::Close => self.close_drawer(cx),
+            ListEvent::Follow(target) => self.follow(target, window, cx),
+            ListEvent::Namespace(name) => {
+                self.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
+            }
+            ListEvent::Layout => {
+                let layout = list.read(cx).layout.clone();
+                store(cx).update(cx, |store, cx| {
+                    store.change(cx, |state| {
+                        let view = state.views.entry(self.entry.id.clone()).or_default();
+                        if let Some(sort) = layout.sort {
+                            view.sort.insert(table.to_owned(), sort);
+                        }
+                        view.widths.insert(table.to_owned(), layout.widths);
+                        let hidden = &mut state.preferences.hidden_table_columns;
+                        hidden.retain(|(t, _)| t != table);
+                        if !layout.toggled.is_empty() {
+                            hidden.push((table.to_owned(), layout.toggled));
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    /// Opens the details of an object, or the list of a kind when the target has no name.
+    fn follow(&mut self, target: &ObjectRef, window: &mut Window, cx: &mut Context<Self>) {
+        let Status::Ready(cluster) = &self.status else { return };
+        let group = group_of(&target.api_version);
+        if target.name.is_empty() {
+            return self.navigate(key(group, &target.kind), window, cx);
+        }
+        let custom = || cluster.custom.iter().map(|c| &c.api).find(|a| a.group == group && a.kind == *target.kind);
+        let Some(api) = cluster.kind(group, &target.kind).map(|k| &k.api).or_else(custom).cloned() else {
+            return window.push_notification(Notification::error(format!("You may not list {} in this cluster, or it does not have this kind.", target.kind)), cx);
+        };
+        let drawer = cx.new(|cx| Drawer::new(cluster.clone(), target.clone(), api, cx));
+        let events = cx.subscribe_in(&drawer, window, |this, _, event, window, cx| match event {
+            ListEvent::Close => this.close_drawer(cx),
+            ListEvent::Follow(target) => this.follow(target, window, cx),
+            ListEvent::Namespace(name) => {
+                this.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
+            }
+            ListEvent::Open(_) | ListEvent::Layout => {}
+        });
+        self.drawer = Some((drawer, events));
+        cx.notify();
+    }
+
+    fn close_drawer(&mut self, cx: &mut Context<Self>) {
+        self.drawer = None;
+        if let Some(list) = &self.list {
+            list.update(cx, |list, cx| list.set_open(None, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        let open = !self.expanded.get(id).copied().unwrap_or_default();
+        self.expanded.insert(id.to_owned(), open);
+        let expanded = self.expanded.clone();
+        store(cx).update(cx, |store, cx| store.change_view(&self.entry.id, cx, |view| view.expanded = expanded));
+        cx.notify();
+    }
+
+    fn render_sidebar(&self, cluster: &Cluster, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let settings = store(cx).read(cx).settings(&self.entry.id).preferences;
+        let name = display_name(&settings.cluster_name, &self.entry);
+        let of = |menu: Menu| -> Vec<Child> {
+            let kinds = cluster.kinds.iter().filter(|k| k.menu == menu);
+            kinds.map(|k| Child::page(key(&k.api.group, &k.api.kind), k.title.to_string())).collect()
+        };
+        let (blue, primary) = (p.blue, p.primary);
+        let own_order = store(cx).read(cx).state.preferences.cluster_page_menu_order.clone();
+        let place = |id: &str, order: i64| own_order.get(id).copied().unwrap_or(order);
+        let mut items = Vec::new();
+        let favorites = self.favorites(cluster, cx);
+        if !favorites.is_empty() {
+            let icon = ui::material("star", ui::ICON_SMALL).into_any_element();
+            items.push((place("sidebar-item-favorites", 0), self.render_item(FAVORITES.into(), icon, "Favorites".into(), None, favorites, cx)));
+        }
+        for Child { id: page, title, .. } in of(Menu::Top) {
+            let (id, order, icon) = match &*title {
+                "Nodes" => ("sidebar-item-nodes", 20, ui::svg_icon("nodes", ui::ICON_SMALL).text_color(if page == self.page { p.sidebar_active_color } else { p.text_color_secondary }).into_any_element()),
+                "Namespaces" => ("sidebar-item-namespaces", 70, ui::material("layers", ui::ICON_SMALL).into_any_element()),
+                _ => ("sidebar-item-events", 80, ui::material("access_time", ui::ICON_SMALL).into_any_element()),
+            };
+            items.push((place(id, order), self.render_item(page.clone(), icon, title, Some(page), Vec::new(), cx)));
+        }
+        let groups = [
+            (30, Menu::Workloads, "sidebar-item-workloads", "Workloads", "workloads"),
+            (40, Menu::Config, "sidebar-item-config", "Config", "list"),
+            (50, Menu::Network, "sidebar-item-network", "Network", "device_hub"),
+            (60, Menu::Storage, "sidebar-item-storage", "Storage", "storage"),
+            (100, Menu::Access, "sidebar-item-user-management", "Access Control", "security"),
+            (110, Menu::Custom, "sidebar-item-custom-resources", "Custom Resources", "extension"),
+        ];
+        for (order, menu, id, title, icon) in groups {
+            let mut children = of(menu);
+            if menu == Menu::Custom {
+                let mut last = "";
+                for custom in &cluster.custom {
+                    let group = custom.api.group.as_str();
+                    let id = format!("group:{group}");
+                    let page = key(group, &custom.api.kind);
+                    // A closed group that has the open page would hide where the user is.
+                    let open = self.expanded.get(&id).copied().unwrap_or_else(|| self.page.starts_with(&format!("{group}/")));
+                    if group != last {
+                        children.push(Child { id, title: group.to_owned().into(), is_group: true, deep: false });
+                        last = group;
+                    }
+                    if open || page == self.page {
+                        children.push(Child { deep: true, ..Child::page(page, custom.api.kind.clone()) });
+                    }
+                }
+            }
+            if children.is_empty() {
+                continue;
+            }
+            let icon = if menu == Menu::Workloads {
+                ui::svg_icon(icon, ui::ICON_SMALL).text_color(if children.iter().any(|c| c.id == self.page) { p.sidebar_active_color } else { p.text_color_secondary }).into_any_element()
+            } else {
+                ui::material(icon, ui::ICON_SMALL).into_any_element()
+            };
+            items.push((place(id, order), self.render_item(id.into(), icon, title.into(), None, children, cx)));
+        }
+        items.sort_by_key(|(order, _)| *order);
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(self.sidebar_width))
+            .h_full()
+            .bg(p.sidebar_background)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.))
+                    .p(px(9.6))
+                    .child(ui::avatar(&name, settings.icon_short_name.as_deref(), 40.))
+                    .child(div().flex_1().truncate().font_weight(FontWeight::BOLD).text_color(p.text_color_accent).child(name)),
+            )
+            .child(div().id("menu").flex_1().min_h_0().overflow_y_scroll().pb(px(24.)).children(items.into_iter().map(|(_, el)| el)))
+            .child(
+                div()
+                    .id("sidebar-edge")
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(px(4.))
+                    .cursor_col_resize()
+                    .hover(move |s| s.bg(blue))
+                    .on_drag(ResizeSidebar, |_, _, _, cx| cx.new(|_| Empty)),
+            )
+            .border_color(primary)
+    }
+
+    /// The kinds of the open group, above the list. A page without a group has no tabs.
+    fn render_tabs(&self, cluster: &Cluster, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let page_of = |k: &Arc<Kind>| key(&k.api.group, &k.api.kind);
+        let menu = cluster.kinds.iter().find(|k| page_of(k) == self.page)?.menu;
+        if matches!(menu, Menu::Top | Menu::Custom) {
+            return None;
+        }
+        let p = pal(cx);
+        let (active, line) = (p.layout_tabs_active_color, p.primary);
+        let tabs: Vec<_> = cluster
+            .kinds
+            .iter()
+            .filter(|k| k.menu == menu)
+            .map(|kind| {
+                let page = page_of(kind);
+                let current = page == self.page;
+                div()
+                    .id(SharedString::from(format!("tab:{page}")))
+                    .flex_none()
+                    .px(px(16.))
+                    .py(px(5.))
+                    .border_b_3()
+                    .border_color(if current { line } else { transparent_black() })
+                    .cursor_pointer()
+                    .role(Role::Tab)
+                    .when(current, |el| el.text_color(active))
+                    .hover(move |s| s.text_color(active).border_color(line))
+                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(page.clone(), window, cx)))
+                    .child(SharedString::from(kind.title.to_string()))
+            })
+            .collect();
+        Some(div().id("tabs").flex().flex_none().h(px(34.)).overflow_x_scroll().bg(p.layout_tabs_background).children(tabs))
+    }
+
+    fn render_item(
+        &self,
+        id: String,
+        icon: AnyElement,
+        title: SharedString,
+        page: Option<String>,
+        children: Vec<Child>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = pal(cx);
+        let is_favorites = id == FAVORITES;
+        // A page has two places when it is a favorite. The one in its own group is the active one.
+        let active = page.as_ref() == Some(&self.page) || !is_favorites && children.iter().any(|c| c.id == self.page);
+        let open = self.expanded.get(&id).copied().unwrap_or_default();
+        let (primary, bright) = (p.primary, p.sidebar_active_color);
+        let has_children = !children.is_empty();
+        let target = page.clone();
+        let head = div()
+            .id(SharedString::from(id.clone()))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(10.))
+            .pr(px(8.))
+            .py(px(6.))
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .when(active, |el| el.bg(primary).text_color(bright))
+            .hover(move |s| s.bg(primary).text_color(bright))
+            .on_click(cx.listener(move |this, _, window, cx| match &target {
+                Some(page) => this.navigate(page.clone(), window, cx),
+                None => this.toggle_group(&id, cx),
+            }))
+            .child(icon)
+            .child(div().flex_1().truncate().child(title))
+            .when(has_children, |el| el.child(ui::material(if open { "keyboard_arrow_up" } else { "keyboard_arrow_down" }, ui::ICON_SMALL)))
+            .test_support();
+        let list = (open && has_children).then(|| {
+            let lines: Vec<_> = children.into_iter().map(|child| self.render_child(child, is_favorites, cx)).collect();
+            div().border_l_4().border_color(if active { primary } else { transparent_black() }).children(lines)
+        });
+        div().text_color(p.text_color_secondary).child(head).children(list).into_any_element()
+    }
+
+    fn render_child(&self, child: Child, in_favorites: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let bright = p.sidebar_submenu_active_color;
+        let Child { id, title, is_group, deep } = child;
+        let (target, starred) = (id.clone(), id.clone());
+        let is_favorite = !is_group && (in_favorites || store(cx).read(cx).state.favorites.items.iter().any(|f| f.id == id));
+        let place = if in_favorites { format!("favorite:{id}") } else { id.clone() };
+        div()
+            .id(SharedString::from(place.clone()))
+            .group(SharedString::from(place.clone()))
+            .flex()
+            .items_center()
+            .pl(px(if deep { 37. } else { 25. }))
+            .pr(px(8.))
+            .py(px(4.))
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .when(id == self.page, |el| el.text_color(bright))
+            .hover(move |s| s.text_color(bright))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if is_group { this.toggle_group(&target, cx) } else { this.navigate(target.clone(), window, cx) }
+            }))
+            .child(div().flex_1().min_w_0().child(title.clone()))
+            .when(!is_group, |el| {
+                let tip = if is_favorite { "Remove from Favorites" } else { "Add to Favorites" };
+                el.child(
+                    ui::icon_button("star", if is_favorite { "star" } else { "star_border" }, tip, ui::ICON_SMALLEST, cx)
+                        .invisible()
+                        .group_hover(SharedString::from(place), |s| s.visible())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_favorite(&starred, &title, cx);
+                        }))
+                        .test_support(),
+                )
+            })
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The favorite pages this cluster has. An entry from Freelens has an id of its own, so its title finds the page.
+    fn favorites(&self, cluster: &Cluster, cx: &App) -> Vec<Child> {
+        let mut items = store(cx).read(cx).state.favorites.items.clone();
+        items.sort_by_key(|f| f.order);
+        let find = |f: Favorite| {
+            let built_in = cluster.kinds.iter().find(|k| key(&k.api.group, &k.api.kind) == f.id || k.title == f.title);
+            let custom = || cluster.custom.iter().find(|c| key(&c.api.group, &c.api.kind) == f.id);
+            let api = built_in.map(|k| &k.api).or_else(|| custom().map(|c| &c.api))?;
+            Some(Child::page(key(&api.group, &api.kind), f.title))
+        };
+        items.into_iter().filter_map(find).collect()
+    }
+
+    fn toggle_favorite(&self, page: &str, title: &str, cx: &mut Context<Self>) {
+        store(cx).update(cx, |store, cx| {
+            store.change(cx, |state| {
+                let items = &mut state.favorites.items;
+                let before = items.len();
+                items.retain(|f| f.id != page && f.title != title);
+                if items.len() == before {
+                    let order = items.iter().map(|f| f.order).max().map_or(0, |o| o.saturating_add(1));
+                    items.push(Favorite { id: page.to_owned(), kind: "page".into(), title: title.to_owned(), order });
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    fn render_status(&self, error: Option<&SharedString>, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .child(match error {
+                Some(_) => div().text_color(p.color_error).child(ui::material("cloud_off", 70.)).into_any_element(),
+                None => Spinner::new().into_any_element(),
+            })
+            .child(div().text_size(px(16.)).text_color(p.text_color_accent).child(SharedString::from(self.entry.context.clone())))
+            .child(div().flex().flex_col().items_center().text_color(p.text_color_secondary).children(self.log.iter().cloned()))
+            .children(error.map(|e| div().max_w(px(700.)).text_color(p.color_error).child(e.clone())))
+            .when(error.is_some(), |el| {
+                el.child(Button::new("reconnect").primary().label("Reconnect").on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))))
+            })
+    }
+}
+
+/// The name the user gave to the cluster, or its context.
+pub fn display_name(own: &str, entry: &Entry) -> String {
+    if own.is_empty() { entry.context.clone() } else { own.to_owned() }
+}
+
+struct StopOnDrop(tokio::task::AbortHandle);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Render for ClusterPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main = pal(cx).main_background;
+        let content = match &self.status {
+            Status::Connecting => self.render_status(None, cx).into_any_element(),
+            Status::Failed(error) => self.render_status(Some(error), cx).into_any_element(),
+            Status::Ready(cluster) => {
+                let cluster = cluster.clone();
+                let blue = pal(cx).blue;
+                let drawer = self.drawer.as_ref().map(|(drawer, _)| {
+                    div().absolute().top_0().right_0().h_full().max_w(relative(0.95)).w(px(self.drawer_width)).child(drawer.clone()).child(
+                        div()
+                            .id("drawer-edge")
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h_full()
+                            .w(px(4.))
+                            .cursor_col_resize()
+                            .hover(move |s| s.bg(blue))
+                            .on_drag(ResizeDrawer, |_, _, _, cx| cx.new(|_| Empty)),
+                    )
+                });
+                div()
+                    .size_full()
+                    .relative()
+                    .flex()
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrawer>, _, cx| {
+                        this.drawer_width = f32::from(event.bounds.right() - event.event.position.x).max(300.);
+                        cx.notify();
+                    }))
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeSidebar>, _, cx| {
+                        this.sidebar_width = f32::from(event.event.position.x - event.bounds.left()).clamp(120., 600.);
+                        cx.notify();
+                    }))
+                    .on_drop(cx.listener(|this, _: &ResizeSidebar, _, cx| {
+                        let width = this.sidebar_width;
+                        store(cx).update(cx, |store, cx| store.change_view(&this.entry.id, cx, |view| view.sidebar_width = width));
+                    }))
+                    .child(self.render_sidebar(&cluster, cx))
+                    .child(
+                        div().flex_1().min_w_0().h_full().flex().flex_col().children(self.render_tabs(&cluster, cx)).child(match &self.list {
+                            Some(list) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()),
+                            None => div().flex_1().p(px(16.)).children(self.log.last().cloned()),
+                        }),
+                    )
+                    .children(drawer)
+                    .into_any_element()
+            }
+        };
+        div().size_full().bg(main).child(content)
+    }
+}
+
+/// The namespaces all lists of a cluster show. An empty selection shows all.
+pub struct NamespaceFilter {
+    all: Vec<String>,
+    selected: Vec<String>,
+    menu: Entity<NamespaceMenu>,
+}
+
+pub struct NamespacesChanged;
+
+impl EventEmitter<NamespacesChanged> for NamespaceFilter {}
+
+impl NamespaceFilter {
+    fn new(selected: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter = cx.entity();
+        let menu = cx.new(|cx| {
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search namespaces...").clean_on_escape());
+            let _subscriptions = vec![cx.observe(&search, |_, _, cx| cx.notify()), cx.observe(&filter, |_, _, cx| cx.notify())];
+            NamespaceMenu { filter: filter.downgrade(), search, _subscriptions }
+        });
+        Self { all: Vec::new(), selected, menu }
+    }
+
+    fn select(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.selected = names;
+        cx.emit(NamespacesChanged);
+        cx.notify();
+    }
+
+    fn toggle(&mut self, name: &str, cx: &mut Context<Self>) {
+        let mut names = self.selected.clone();
+        names.retain(|n| n != name);
+        if names.len() == self.selected.len() {
+            names.push(name.to_owned());
+            names.sort();
+        }
+        self.select(names, cx);
+    }
+}
+
+impl Render for NamespaceFilter {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let label = if self.selected.is_empty() { "All namespaces".into() } else { format!("Namespaces: {}", self.selected.join(", ")) };
+        let menu = self.menu.clone();
+        div()
+            .max_w(px(300.))
+            .child(Popover::new("namespace-filter").trigger(Button::new("namespaces").outline().label(label).dropdown_caret(true)).content(move |_, _, _| menu.clone()))
+    }
+}
+
+/// The open list of the filter. It is a view of its own, because the popover draws it while the filter is drawn.
+struct NamespaceMenu {
+    filter: WeakEntity<NamespaceFilter>,
+    search: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Render for NamespaceMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(filter) = self.filter.upgrade() else { return div() };
+        let p = pal(cx);
+        let needle = self.search.read(cx).value().trim().to_lowercase();
+        let (names, selected) = {
+            let filter = filter.read(cx);
+            // A selected namespace can be deleted. It stays in the list, so the user can clear it.
+            let mut names: Vec<_> = filter.selected.iter().filter(|n| !filter.all.contains(n)).chain(&filter.all).cloned().collect();
+            names.retain(|n| n.contains(&needle));
+            (names, filter.selected.clone())
+        };
+        let hover = p.table_bgc_selected;
+        let line = |id: SharedString, title: String, icon: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(4.))
+                .cursor_pointer()
+                .role(Role::Button)
+                .aria_label(SharedString::from(title.clone()))
+                .hover(move |s| s.bg(hover))
+                .child(ui::material(icon, ui::ICON_SMALLEST))
+                .child(div().flex_1().truncate().child(title))
+        };
+        let all = filter.clone();
+        div()
+            .w(px(280.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(Input::new(&self.search).cleanable(true))
+            .child(
+                line("all".into(), "All Namespaces".into(), if selected.is_empty() { "check" } else { "layers" })
+                    .on_click(move |_, _, cx| all.update(cx, |filter, cx| filter.select(Vec::new(), cx)))
+                    .test_support(),
+            )
+            .child(div().id("names").max_h(px(320.)).overflow_y_scroll().children(names.into_iter().map(|name| {
+                let (filter, own) = (filter.clone(), name.clone());
+                let icon = if selected.contains(&name) { "check_box" } else { "check_box_outline_blank" };
+                line(format!("namespace:{name}").into(), name, icon).on_click(move |_, _, cx| filter.update(cx, |filter, cx| filter.toggle(&own, cx))).test_support()
+            })))
+    }
+}

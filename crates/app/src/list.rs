@@ -1,62 +1,134 @@
 //! The virtual list all resource pages use.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::model::{Brick, Cell, Row};
+use k8r_core::kinds::Column;
+use k8r_core::model::{Brick, Cell, ObjectRef, Row};
+use k8r_core::watch::Update;
 
 use crate::theme::{pal, tone};
 use crate::ui;
 
 pub const ROW_HEIGHT: f32 = 33.;
+const MIN_WIDTH: f32 = 40.;
 
-#[derive(Clone, Debug)]
-pub struct Column {
-    pub id: &'static str,
-    pub title: &'static str,
-    /// Share of the width that is left.
-    pub grow: f32,
+/// How the user arranged a list. The page stores it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    pub sort: Option<(String, bool)>,
+    pub widths: BTreeMap<String, f32>,
+    /// The columns whose visibility is not the default.
+    pub toggled: Vec<String>,
 }
+
+pub enum ListEvent {
+    Open(Arc<Row>),
+    Close,
+    Follow(ObjectRef),
+    Namespace(Arc<str>),
+    Layout,
+}
+
+/// The column whose edge is dragged.
+struct Resize(usize);
 
 pub struct ListView {
     title: SharedString,
     columns: Arc<[Column]>,
-    rows: Vec<Arc<Row>>,
+    rows: HashMap<Arc<str>, Arc<Row>>,
     visible: Vec<Arc<Row>>,
     filter: String,
-    sort: (usize, bool),
+    search: Entity<InputState>,
+    /// Sits between the count and the search field.
+    pub filters: Option<AnyView>,
+    pub layout: Layout,
     selected: HashSet<Arc<str>>,
     open: Option<Arc<str>>,
+    loaded: bool,
+    error: Option<SharedString>,
+    /// Left edges and widths of the head cells in the last frame.
+    edges: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub scroll: UniformListScrollHandle,
+    _search: Subscription,
 }
 
+impl EventEmitter<ListEvent> for ListView {}
+
 impl ListView {
-    pub fn new(title: impl Into<SharedString>, columns: Arc<[Column]>) -> Self {
+    pub fn new(title: impl Into<SharedString>, columns: Arc<[Column]>, layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let title = title.into();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(format!("Search {title}...")).clean_on_escape());
+        let _search = cx.subscribe(&search, |this, search, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter = search.read(cx).value().trim().to_lowercase();
+                this.refresh(cx);
+            }
+        });
         Self {
-            title: title.into(),
+            title,
             columns,
-            rows: Vec::new(),
+            rows: HashMap::new(),
             visible: Vec::new(),
             filter: String::new(),
-            sort: (0, true),
+            search,
+            filters: None,
+            layout,
             selected: HashSet::new(),
             open: None,
+            loaded: false,
+            error: None,
+            edges: Rc::default(),
             scroll: UniformListScrollHandle::new(),
+            _search,
         }
     }
 
-    pub fn set_rows(&mut self, rows: Vec<Arc<Row>>, cx: &mut Context<Self>) {
-        self.rows = rows;
+    pub fn update_rows(&mut self, update: Update, cx: &mut Context<Self>) {
+        match update {
+            Update::Reset(scope, rows) => {
+                self.rows.retain(|_, row| scope.is_some() && row.namespace != scope);
+                self.rows.extend(rows.into_iter().map(|r| (r.uid.clone(), r)));
+                (self.loaded, self.error) = (true, None);
+            }
+            Update::Change(rows, deleted) => {
+                for uid in deleted {
+                    self.rows.remove(&uid);
+                }
+                self.rows.extend(rows.into_iter().map(|r| (r.uid.clone(), r)));
+                self.error = None;
+            }
+            Update::Failed(text) => {
+                (self.loaded, self.error) = (true, Some(text.into()));
+            }
+        }
+        self.selected.retain(|uid| self.rows.contains_key(uid));
         self.refresh(cx);
     }
 
+    pub fn set_open(&mut self, uid: Option<Arc<str>>, cx: &mut Context<Self>) {
+        self.open = uid;
+        cx.notify();
+    }
+
+    fn sorted(&self) -> (usize, bool) {
+        let by = |(id, ascending): &(String, bool)| Some((self.columns.iter().position(|c| c.id == *id)?, *ascending));
+        self.layout.sort.as_ref().and_then(by).unwrap_or((0, true))
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (column, ascending) = self.sort;
-        self.visible = self.rows.iter().filter(|r| self.filter.is_empty() || r.matches(&self.filter)).cloned().collect();
-        self.visible.sort_by(|a, b| {
+        let (column, ascending) = self.sorted();
+        self.visible = self.rows.values().filter(|r| self.filter.is_empty() || r.matches(&self.filter)).cloned().collect();
+        self.visible.sort_unstable_by(|a, b| {
             let order = match (a.cells.get(column), b.cells.get(column)) {
                 (Some(a), Some(b)) => a.compare(b),
                 _ => std::cmp::Ordering::Equal,
@@ -68,23 +140,85 @@ impl ListView {
     }
 
     fn sort_by(&mut self, column: usize, cx: &mut Context<Self>) {
-        self.sort = if self.sort.0 == column { (column, !self.sort.1) } else { (column, true) };
+        let Some(id) = self.columns.get(column).filter(|c| c.sortable).map(|c| c.id.to_string()) else { return };
+        let (current, ascending) = self.sorted();
+        self.layout.sort = Some((id, current != column || !ascending));
+        cx.emit(ListEvent::Layout);
         self.refresh(cx);
     }
 
+    /// The first column has the name of the object and cannot be hidden.
+    fn is_shown(&self, ix: usize) -> bool {
+        self.columns.get(ix).is_some_and(|c| ix == 0 || c.hidden == self.layout.toggled.iter().any(|id| *id == c.id))
+    }
+
+    fn toggle_column(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.layout.toggled.len();
+        self.layout.toggled.retain(|t| t != id);
+        if self.layout.toggled.len() == before {
+            self.layout.toggled.push(id.to_owned());
+        }
+        cx.emit(ListEvent::Layout);
+        cx.notify();
+    }
+
+    fn resize(&mut self, column: usize, x: Pixels, cx: &mut Context<Self>) {
+        let left = self.edges.borrow().get(&column).map(|b| b.left());
+        if let (Some(left), Some(column)) = (left, self.columns.get(column)) {
+            self.layout.widths.insert(column.id.to_string(), f32::from(x - left).max(MIN_WIDTH));
+            cx.notify();
+        }
+    }
+
     fn toggle_all(&mut self, cx: &mut Context<Self>) {
-        if self.selected.len() == self.visible.len() {
-            self.selected.clear();
+        // Rows that the search hides keep their mark.
+        if self.all_selected() {
+            for row in &self.visible {
+                self.selected.remove(&row.uid);
+            }
         } else {
-            self.selected = self.visible.iter().map(|r| r.uid.clone()).collect();
+            self.selected.extend(self.visible.iter().map(|r| r.uid.clone()));
         }
         cx.notify();
+    }
+
+    fn all_selected(&self) -> bool {
+        !self.visible.is_empty() && self.visible.iter().all(|r| self.selected.contains(&r.uid))
+    }
+
+    fn cell_box(&self, column: &Column) -> Div {
+        let cell = div().flex().items_center().min_w_0().overflow_hidden().p(px(8.)).when(column.right, |el| el.justify_end());
+        match self.layout.widths.get(&*column.id) {
+            Some(width) => cell.flex_none().w(px(*width)),
+            None if column.grow == 0. => cell.flex_none().w(px(34.)),
+            None => cell.flex_basis(px(0.)).flex_grow(column.grow).flex_shrink(1.),
+        }
+    }
+
+    fn render_columns_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        Button::new("columns").ghost().compact().accessibility_label("Columns").child(ui::material("more_vert", ui::ICON_SMALL)).dropdown_menu_with_anchor(
+            Anchor::TopRight,
+            move |mut menu, _, cx| {
+                let Some(list) = this.upgrade() else { return menu };
+                let list = list.read(cx);
+                for (ix, column) in list.columns.iter().enumerate().skip(1) {
+                    let (this, id) = (this.clone(), column.id.to_string());
+                    let title = if column.title.is_empty() { column.id.to_string() } else { column.title.to_string() };
+                    menu = menu.item(PopupMenuItem::new(title).checked(list.is_shown(ix)).on_click(move |_, _, cx| {
+                        // The list can be closed while its menu is open.
+                        _ = this.update(cx, |list, cx| list.toggle_column(&id, cx));
+                    }));
+                }
+                menu
+            },
+        )
     }
 
     fn render_head(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let color = p.table_header_color;
-        let all = !self.visible.is_empty() && self.selected.len() == self.visible.len();
+        let (blue, sorted) = (p.blue, self.sorted());
         div()
             .flex()
             .flex_none()
@@ -104,30 +238,43 @@ impl ListView {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
-                    .child(ui::checkbox(all, color)),
+                    .child(ui::checkbox(self.all_selected(), color)),
             )
-            .children(self.columns.iter().enumerate().map(|(ix, column)| {
-                let sorted = self.sort.0 == ix;
-                cell_box(column)
+            .children(self.columns.iter().enumerate().filter(|(ix, _)| self.is_shown(*ix)).map(|(ix, column)| {
+                let edges = self.edges.clone();
+                self.cell_box(column)
                     .id(("head", ix))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.sort_by(ix, cx)))
-                    .child(div().flex_1().truncate().child(column.title))
-                    .when(sorted, |el| {
-                        el.child(ui::material(
-                            if self.sort.1 { "arrow_drop_up" } else { "arrow_drop_down" },
-                            ui::ICON_SMALL,
-                        ))
+                    .relative()
+                    .when(column.sortable, |el| el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.sort_by(ix, cx))))
+                    .child(div().flex_1().truncate().child(SharedString::from(column.title.to_string())))
+                    .when(column.sortable && sorted.0 == ix, |el| {
+                        el.child(ui::material(if sorted.1 { "arrow_drop_up" } else { "arrow_drop_down" }, ui::ICON_SMALL))
                     })
+                    .child(canvas(move |bounds, _, _| _ = edges.borrow_mut().insert(ix, bounds), |_, _, _, _| ()).absolute().inset_0())
+                    .child(
+                        div()
+                            .id(("resize", ix))
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .w(px(4.))
+                            .cursor_col_resize()
+                            .hover(move |s| s.bg(blue))
+                            // A click on the edge must not sort.
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_drag(Resize(ix), |_, _, _, cx| cx.new(|_| Empty)),
+                    )
             }))
+            .child(div().flex_none().flex().items_center().child(self.render_columns_menu(cx)))
     }
 
-    fn render_row(&self, ix: usize, now: i64, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn render_row(&self, ix: usize, now: i64, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let row = self.visible.get(ix)?;
         let p = pal(cx);
         let open = self.open.as_ref() == Some(&row.uid);
         let checked = self.selected.contains(&row.uid);
-        let (select_id, open_id) = (row.uid.clone(), row.uid.clone());
+        let (select_id, clicked) = (row.uid.clone(), row.clone());
         let hover = p.table_bgc_selected;
         Some(
             div()
@@ -139,12 +286,14 @@ impl ListView {
                 .px(px(8.))
                 .cursor_pointer()
                 .text_color(if open { p.table_selected_row_color } else { p.text_color_primary })
-                .when(ix % 2 == 0, |el| el.bg(p.table_bgc_stripe))
+                .when(ix.is_multiple_of(2), |el| el.bg(p.table_bgc_stripe))
                 .when(open || checked, |el| el.bg(p.table_bgc_selected))
                 .hover(move |s| s.bg(hover))
+                .role(Role::Row)
+                .aria_label(SharedString::from(row.name.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open = if this.open.as_ref() == Some(&open_id) { None } else { Some(open_id.clone()) };
-                    cx.notify();
+                    let event = if this.open.as_ref() == Some(&clicked.uid) { ListEvent::Close } else { ListEvent::Open(clicked.clone()) };
+                    cx.emit(event);
                 }))
                 .when(open, |el| el.child(div().absolute().left_0().top_0().w(px(4.)).h_full().bg(p.primary)))
                 .child(
@@ -163,29 +312,56 @@ impl ListView {
                         }))
                         .child(ui::checkbox(checked, p.text_color_primary)),
                 )
-                .children(self.columns.iter().zip(row.cells.iter()).map(|(c, cell)| cell_box(c).child(render_cell(cell, now, cx)))),
+                .children(
+                    self.columns
+                        .iter()
+                        .zip(row.cells.iter())
+                        .enumerate()
+                        .filter(|(ix, _)| self.is_shown(*ix))
+                        .map(|(ix, (column, cell))| {
+                            let content = match (&*column.id, cell) {
+                                ("warning", Cell::Bool(true)) => div().text_color(p.color_warning).child(ui::material("warning_amber", ui::ICON_SMALLEST)).into_any_element(),
+                                ("warning", _) => Empty.into_any_element(),
+                                _ => render_cell(ix, cell, now, cx),
+                            };
+                            self.cell_box(column).child(content)
+                        }),
+                )
+                // The place of the menu of the head.
+                .child(div().flex_none().w(px(28.)))
+                .test_support(),
         )
+    }
+
+    fn render_info(&self) -> String {
+        let (shown, all) = (self.visible.len(), self.rows.len());
+        match (self.filter.is_empty(), all) {
+            (false, _) => format!("Filtered: {shown} / {all}"),
+            (true, 1) => "1 item".into(),
+            (true, _) => format!("{all} items"),
+        }
     }
 }
 
-fn cell_box(column: &Column) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .flex_basis(px(0.))
-        .flex_grow(column.grow)
-        .flex_shrink(1.)
-        .min_w_0()
-        .overflow_hidden()
-        .p(px(8.))
+/// Seconds since the epoch.
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or_default()
 }
 
-fn render_cell(cell: &Cell, now: i64, cx: &App) -> AnyElement {
+pub fn render_cell<V: EventEmitter<ListEvent>>(ix: usize, cell: &Cell, now: i64, cx: &mut Context<V>) -> AnyElement {
     let p = pal(cx);
     match cell {
         Cell::Empty => Empty.into_any_element(),
         Cell::Text(text) | Cell::Number(_, text) => div().truncate().child(SharedString::from(text.clone())).into_any_element(),
-        Cell::Namespace(name) => div().truncate().underline().text_color(p.primary).child(SharedString::from(name.clone())).into_any_element(),
+        Cell::Namespace(name) => {
+            let target = name.clone();
+            link(ix, name, p.primary)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(ListEvent::Namespace(target.clone()));
+                }))
+                .into_any_element()
+        }
         Cell::Bool(value) => div()
             .text_color(if *value { p.color_success } else { p.color_error })
             .child(if *value { "True" } else { "False" })
@@ -194,12 +370,15 @@ fn render_cell(cell: &Cell, now: i64, cx: &App) -> AnyElement {
         Cell::Status(text, t) => {
             div().truncate().text_color(tone(*t, cx)).child(SharedString::from(text.clone())).into_any_element()
         }
-        Cell::Link(text, _) => div()
-            .truncate()
-            .underline()
-            .text_color(p.primary)
-            .child(SharedString::from(text.clone()))
-            .into_any_element(),
+        Cell::Link(text, target) => {
+            let target = (**target).clone();
+            link(ix, text, p.primary)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(ListEvent::Follow(target.clone()));
+                }))
+                .into_any_element()
+        }
         Cell::Tags(tags) => div()
             .flex()
             .gap(px(6.))
@@ -209,31 +388,51 @@ fn render_cell(cell: &Cell, now: i64, cx: &App) -> AnyElement {
     }
 }
 
-fn brick(brick: &Brick, cx: &App) -> Div {
+pub fn brick(brick: &Brick, cx: &App) -> Div {
     let color = tone(brick.tone, cx);
     div().size(px(8.)).rounded(px(2.)).map(|el| if brick.filled { el.bg(color) } else { el.border_1().border_color(color) })
 }
 
+fn link(ix: usize, text: &Arc<str>, color: Hsla) -> Stateful<Div> {
+    div().id(("link", ix)).truncate().underline().text_color(color).child(SharedString::from(text.clone()))
+}
+
 impl Render for ListView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let now = now();
         let p = pal(cx);
         let count = self.visible.len();
+        let note = match &self.error {
+            Some(error) => Some((error.clone(), p.color_error)),
+            None if !self.loaded => Some(("Loading ...".into(), p.text_color_secondary)),
+            None if count == 0 => Some(("Item list is empty".into(), p.text_color_secondary)),
+            None => None,
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(p.content_color)
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Resize>, _, cx| {
+                let column = event.drag(cx).0;
+                this.resize(column, event.event.position.x, cx);
+            }))
+            .on_drop(cx.listener(|_, _: &Resize, _, cx| cx.emit(ListEvent::Layout)))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
+                    .gap(px(16.))
                     .p(px(16.))
                     .child(div().text_size(px(16.)).text_color(p.text_color_tertiary).child(self.title.clone()))
-                    .child(div().flex_1().text_center().child(format!("{count} items"))),
+                    .child(div().flex_1().text_center().child(self.render_info()))
+                    .children(self.filters.clone())
+                    .child(div().w(px(220.)).child(Input::new(&self.search).cleanable(true).suffix(ui::material("search", ui::ICON_SMALLEST)))),
             )
             .child(self.render_head(cx))
+            // An error does not hide the rows that are already here.
+            .children(note.map(|(text, color)| div().flex_none().p(px(16.)).text_center().text_color(color).child(text)))
             .child(
                 uniform_list(
                     "rows",

@@ -1,0 +1,514 @@
+//! The main window: the top bar, the hotbar, the catalog and the open clusters.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use k8r_core::kubeconfig::Entry;
+use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem};
+
+use crate::cluster::{ClusterPane, PageLeft, display_name};
+use crate::forms::{AddCluster, ClusterForm, Done};
+use crate::store::store;
+use crate::theme::pal;
+use crate::ui;
+
+const CATALOG: &str = "catalog-entity";
+const HOTBAR_WIDTH: f32 = 75.;
+
+/// The cell that the user drags.
+struct HotbarDrag(usize);
+
+/// The name of the cluster, next to the pointer during a drag.
+struct DragName(String);
+
+impl Render for DragName {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div().px(px(8.)).py(px(4.)).rounded(px(3.)).bg(p.primary).text_color(white()).child(self.0.clone())
+    }
+}
+
+type Act = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
+
+#[derive(Clone, PartialEq)]
+enum Page {
+    Catalog,
+    AddCluster,
+    Cluster(String),
+    Settings(String),
+}
+
+/// A page, and for a cluster the page inside it.
+type Place = (Page, Option<String>);
+
+pub struct Shell {
+    page: Page,
+    back: Vec<Place>,
+    forward: Vec<Place>,
+    clusters: HashMap<String, Entity<ClusterPane>>,
+    search: Entity<InputState>,
+    /// The page with fields that is open, so its text stays while it is drawn again.
+    form: Option<AnyView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Shell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search Clusters...").clean_on_escape());
+        let _subscriptions = vec![
+            cx.observe(&store(cx), |_, _, cx| cx.notify()),
+            cx.observe_window_appearance(window, |_, _, cx| {
+                let preferences = store(cx).read(cx).state.preferences.clone();
+                if let Err(error) = crate::theme::load(&preferences, cx) {
+                    eprintln!("k8r: {error}");
+                }
+                cx.notify();
+            }),
+            cx.subscribe(&search, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ticked = this.update(cx, |this: &mut Self, cx| {
+                    if let Page::Cluster(id) = &this.page
+                        && let Some(pane) = this.clusters.get(id)
+                    {
+                        pane.update(cx, |pane, cx| pane.tick(cx));
+                    }
+                });
+                if ticked.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, _subscriptions }
+    }
+
+    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page && self.show(page.clone(), window, cx) {
+            let left = self.leave(page, cx);
+            self.back.push(left);
+            self.forward.clear();
+            cx.notify();
+        }
+    }
+
+    /// Connects to the cluster of the page if that is needed. `false` means that the cluster is gone.
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.form = None;
+        let id = match page {
+            Page::Catalog => return true,
+            Page::AddCluster => {
+                let form = cx.new(|cx| AddCluster::new(window, cx));
+                self._subscriptions.push(cx.subscribe_in(&form, window, |this, _, _: &Done, window, cx| this.go(Page::Catalog, window, cx)));
+                self.form = Some(form.into());
+                return true;
+            }
+            Page::Settings(id) => {
+                let Some(entry) = store(cx).read(cx).entry(&id).cloned() else { return false };
+                self.form = Some(cx.new(|cx| ClusterForm::new(entry, window, cx)).into());
+                return true;
+            }
+            Page::Cluster(id) => id,
+        };
+        if !self.clusters.contains_key(&id) {
+            let Some(entry) = store(cx).read(cx).entry(&id).cloned() else { return false };
+            let pane = cx.new(|cx| ClusterPane::new(entry, window, cx));
+            // The hotbar shows whether the cluster is connected.
+            self._subscriptions.push(cx.observe(&pane, |_, _, cx| cx.notify()));
+            let own = id.clone();
+            self._subscriptions.push(cx.subscribe(&pane, move |this, _, PageLeft(page), cx| {
+                this.back.push((Page::Cluster(own.clone()), Some(page.clone())));
+                this.forward.clear();
+                cx.notify();
+            }));
+            self.clusters.insert(id, pane);
+        }
+        true
+    }
+
+    /// Sets the page and returns the place where the user was.
+    fn leave(&mut self, page: Page, cx: &App) -> Place {
+        let inner = if let Page::Cluster(id) = &self.page { self.clusters.get(id).map(|c| c.read(cx).page().to_owned()) } else { None };
+        (std::mem::replace(&mut self.page, page), inner)
+    }
+
+    fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some((page, inner)) = if back { self.back.pop() } else { self.forward.pop() } {
+            if self.show(page.clone(), window, cx) {
+                let left = self.leave(page.clone(), cx);
+                if back { self.forward.push(left) } else { self.back.push(left) }
+                if let (Page::Cluster(id), Some(inner)) = (page, inner)
+                    && let Some(pane) = self.clusters.get(&id)
+                    && pane.read(cx).page() != inner
+                {
+                    pane.update(cx, |pane, cx| pane.open_page(inner, window, cx));
+                }
+                return cx.notify();
+            }
+        }
+    }
+
+    fn toggle_pin(&self, id: &str, cx: &mut Context<Self>) {
+        let name = store(cx).read(cx).entry(id).map(|e| e.context.clone());
+        store(cx).update(cx, |store, cx| {
+            store.change(cx, |state| {
+                let Some(hotbar) = state.active_hotbar() else { return };
+                let pinned = |i: &Option<HotbarItem>| i.as_ref().is_some_and(|i| i.entity.uid == id);
+                if let Some(item) = hotbar.items.iter_mut().find(|i| pinned(i)) {
+                    *item = None;
+                    return;
+                }
+                let Some(name) = name else { return };
+                let entity = HotbarEntity { uid: id.to_owned(), name, source: Some("local".into()) };
+                let item = Some(HotbarItem { entity });
+                match hotbar.items.iter_mut().find(|i| i.is_none()) {
+                    Some(cell) => *cell = item,
+                    None => hotbar.items.push(item),
+                }
+            });
+        });
+    }
+
+    fn disconnect(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.clusters.remove(id);
+        if self.page == Page::Cluster(id.to_owned()) {
+            self.go(Page::Catalog, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The menu of a cluster in the hotbar and in the catalog.
+    fn cluster_menu(&self, id: &str, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let (this, id) = (cx.entity().downgrade(), id.to_owned());
+        move |menu, _, cx| {
+            let Some(shell) = this.upgrade() else { return menu };
+            let connected = shell.read(cx).clusters.contains_key(&id);
+            let store = store(cx).read(cx);
+            let entry = store.entry(&id).cloned();
+            let pinned = store.state.hotbars.iter().find(|h| h.id == store.state.active_hotbar_id).is_some_and(|h| h.items.iter().flatten().any(|i| i.entity.uid == id));
+            let item = |title: &'static str, act: Act| {
+                let this = this.clone();
+                PopupMenuItem::new(title).on_click(move |_, window, cx| _ = this.update(cx, |shell, cx| act(shell, window, cx)))
+            };
+            let (settings, own) = (id.clone(), id.clone());
+            menu.when(entry.is_some(), |menu| menu.item(item("Settings", Box::new(move |shell, window, cx| shell.go(Page::Settings(settings.clone()), window, cx)))))
+                .when(connected, |menu| menu.item(item("Disconnect", Box::new(move |shell, window, cx| shell.disconnect(&own, window, cx)))))
+                .item({
+                    let id = id.clone();
+                    item(if pinned { "Remove from Hotbar" } else { "Add to Hotbar" }, Box::new(move |shell, _, cx| shell.toggle_pin(&id, cx)))
+                })
+        }
+    }
+
+    fn move_pin(&self, from: usize, to: usize, cx: &mut Context<Self>) {
+        store(cx).update(cx, |store, cx| {
+            store.change(cx, |state| {
+                if let Some(hotbar) = state.hotbars.iter_mut().find(|h| h.id == state.active_hotbar_id) {
+                    hotbar.move_item(from, to);
+                }
+            });
+        });
+    }
+
+    fn step_hotbar(&self, forward: bool, cx: &mut Context<Self>) {
+        store(cx).update(cx, |store, cx| {
+            store.change(cx, |state| {
+                let count = state.hotbars.len().max(1);
+                let at = state.hotbars.iter().position(|h| h.id == state.active_hotbar_id).unwrap_or_default();
+                let next = (at + if forward { 1 } else { count - 1 }) % count;
+                if let Some(hotbar) = state.hotbars.get(next) {
+                    state.active_hotbar_id.clone_from(&hotbar.id);
+                }
+            });
+        });
+    }
+
+    fn add_hotbar(&self, cx: &mut Context<Self>) {
+        store(cx).update(cx, |store, cx| {
+            store.change(cx, |state| {
+                // The first number that is free, so the id is new after a removal too.
+                let Some(n) = (1..).find(|n| !state.hotbars.iter().any(|h| h.id == format!("k8r-{n}"))) else { return };
+                let id = format!("k8r-{n}");
+                state.hotbars.push(Hotbar { id: id.clone(), name: format!("Hotbar {n}"), items: vec![None; HOTBAR_CELLS] });
+                state.active_hotbar_id = id;
+            });
+        });
+    }
+
+    fn rename_hotbar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &store(cx).read(cx).state;
+        let Some(hotbar) = state.hotbars.iter().find(|h| h.id == state.active_hotbar_id).cloned() else { return };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(hotbar.name));
+        input.update(cx, |input, cx| input.focus(window, cx));
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (field, id) = (input.clone(), hotbar.id.clone());
+            dialog.title("Rename hotbar").width(px(360.)).child(Input::new(&input)).button_props(DialogButtonProps::default().ok_text("Rename").show_cancel(true)).on_ok(move |_, _, cx| {
+                let name = field.read(cx).value().trim().to_owned();
+                if name.is_empty() {
+                    return false;
+                }
+                store(cx).update(cx, |store, cx| {
+                    store.change(cx, |state| {
+                        if let Some(hotbar) = state.hotbars.iter_mut().find(|h| h.id == id) {
+                            hotbar.name = name;
+                        }
+                    });
+                });
+                true
+            })
+        });
+    }
+
+    fn remove_hotbar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &store(cx).read(cx).state;
+        let Some(hotbar) = state.hotbars.iter().find(|h| h.id == state.active_hotbar_id).cloned() else { return };
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let id = hotbar.id.clone();
+            dialog
+                .title(format!("Remove the hotbar {}?", hotbar.name))
+                .description("The clusters stay in the catalog.")
+                .button_props(DialogButtonProps::default().ok_text("Remove").show_cancel(true))
+                .on_ok(move |_, _, cx| {
+                    store(cx).update(cx, |store, cx| {
+                        store.change(cx, |state| {
+                            if state.hotbars.len() > 1 {
+                                state.hotbars.retain(|h| h.id != id);
+                                state.active_hotbar_id = state.hotbars.first().map(|h| h.id.clone()).unwrap_or_default();
+                            }
+                        });
+                    });
+                    true
+                })
+        });
+    }
+
+    fn render_hotbar_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let state = &store(cx).read(cx).state;
+        let at = state.hotbars.iter().position(|h| h.id == state.active_hotbar_id).unwrap_or_default();
+        let (only, name) = (state.hotbars.len() < 2, state.hotbars.get(at).map(|h| h.name.clone()).unwrap_or_default());
+        let this = cx.entity().downgrade();
+        let menu = Button::new("hotbar-menu").ghost().compact().tooltip(name).label((at + 1).to_string()).dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            let item = |title: &'static str, act: fn(&Shell, &mut Window, &mut Context<Shell>)| {
+                let this = this.clone();
+                PopupMenuItem::new(title).on_click(move |_, window, cx| _ = this.update(cx, |shell, cx| act(shell, window, cx)))
+            };
+            menu.item(item("Add hotbar", |shell, _, cx| shell.add_hotbar(cx)))
+                .item(item("Rename hotbar", |shell, window, cx| shell.rename_hotbar(window, cx)))
+                .item(item("Remove hotbar", |shell, window, cx| shell.remove_hotbar(window, cx)).disabled(only))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(25.))
+            .bg(p.layout_background)
+            .text_size(px(12.))
+            .child(ui::icon_button("previous-hotbar", "arrow_left", "Previous hotbar", ui::ICON, cx).on_click(cx.listener(|this, _, _, cx| this.step_hotbar(false, cx))).test_support())
+            .child(menu)
+            .child(ui::icon_button("next-hotbar", "arrow_right", "Next hotbar", ui::ICON, cx).on_click(cx.listener(|this, _, _, cx| this.step_hotbar(true, cx))).test_support())
+    }
+
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let dim = p.text_color_dimmed;
+        let (can_back, can_forward) = (!self.back.is_empty(), !self.forward.is_empty());
+        div()
+            .id("top-bar")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(16.))
+            .h(px(40.))
+            .pl(px(HOTBAR_WIDTH + 16.))
+            .pr(px(16.))
+            .bg(p.layout_background)
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+            })
+            .child(ui::icon_button("home", "home", "Catalog", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Catalog, window, cx))).test_support())
+            .child(
+                ui::icon_button("back", "arrow_back", "Back", ui::ICON, cx)
+                    .when(!can_back, |el| el.text_color(dim))
+                    .on_click(cx.listener(|this, _, window, cx| this.step(true, window, cx)))
+                    .test_support(),
+            )
+            .child(
+                ui::icon_button("forward", "arrow_forward", "Forward", ui::ICON, cx)
+                    .when(!can_forward, |el| el.text_color(dim))
+                    .on_click(cx.listener(|this, _, window, cx| this.step(false, window, cx)))
+                    .test_support(),
+            )
+    }
+
+    fn render_hotbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let state = &store(cx).read(cx).state;
+        let hotbar = state.hotbars.iter().find(|h| h.id == state.active_hotbar_id);
+        let items = hotbar.map(|h| h.items.clone()).unwrap_or_else(|| vec![None; HOTBAR_CELLS]);
+        let cells: Vec<_> = items.into_iter().enumerate().map(|(ix, item)| self.render_hotbar_cell(ix, item, cx)).collect();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(HOTBAR_WIDTH))
+            .h_full()
+            .bg(p.main_background)
+            .child(div().id("hotbar").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().items_center().pt(px(4.)).children(cells))
+            .child(self.render_hotbar_selector(cx))
+    }
+
+    fn render_hotbar_cell(&self, ix: usize, item: Option<HotbarItem>, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let over = p.primary;
+        let cell = div()
+            .id(("cell", ix))
+            .flex_none()
+            .my(px(12.))
+            .size(px(40.))
+            .rounded(px(6.))
+            .drag_over::<HotbarDrag>(move |s, _, _, _| s.border_2().border_color(over))
+            .on_drop(cx.listener(move |this, from: &HotbarDrag, _, cx| this.move_pin(from.0, ix, cx)));
+        let Some(item) = item else { return cell.bg(p.layout_background).into_any_element() };
+        let uid = item.entity.uid;
+        let store = store(cx).read(cx);
+        let page = if uid == CATALOG { Some(Page::Catalog) } else { store.entry(&uid).map(|_| Page::Cluster(uid.clone())) };
+        let active = page.as_ref() == Some(&self.page);
+        let settings = store.settings(&uid).preferences;
+        let name = if settings.cluster_name.is_empty() { item.entity.name } else { settings.cluster_name };
+        let online = self.clusters.get(&uid).is_some_and(|c| c.read(cx).is_ready());
+        let (accent, primary) = (p.text_color_accent, p.primary);
+        let face = if uid == CATALOG {
+            div().size_full().rounded(px(6.)).bg(primary).text_color(white()).flex().items_center().justify_center().child(ui::material("view_list", ui::ICON))
+        } else {
+            ui::avatar(&name, settings.icon_short_name.as_deref(), 40.)
+        };
+        let tip = SharedString::from(name.clone());
+        cell.relative()
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            // The context of this item is not in a kubeconfig file now.
+            .when(page.is_none(), |el| el.opacity(0.4))
+            .on_drag(HotbarDrag(ix), move |_, _, _, cx| cx.new(|_| DragName(name.clone())))
+            .child(face)
+            .when(active, |el| el.child(div().absolute().inset(px(-5.)).rounded(px(9.)).border_3().border_color(accent)))
+            .when(uid != CATALOG, |el| {
+                el.child(div().absolute().left(px(3.)).top(px(3.)).size(px(8.)).rounded_full().bg(if online { primary } else { black().opacity(0.4) }))
+            })
+            .when_some(page, |el, page| el.on_click(cx.listener(move |this, _, window, cx| this.go(page.clone(), window, cx))))
+            .test_support()
+            .map(|el| if uid == CATALOG { el.into_any_element() } else { div().flex_none().child(el).context_menu(self.cluster_menu(&uid, cx)).into_any_element() })
+    }
+
+    fn render_catalog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let store = store(cx).read(cx);
+        let needle = self.search.read(cx).value().trim().to_lowercase();
+        let named = store.entries.iter().map(|e| (display_name(&store.settings(&e.id).preferences.cluster_name, e), e.clone()));
+        let mut shown: Vec<_> = named.filter(|(name, e)| name.to_lowercase().contains(&needle) || e.server.contains(&needle)).collect();
+        shown.sort_by(|a, b| k8r_core::model::natural(&a.0, &b.0));
+        let hotbar = store.state.hotbars.iter().find(|h| h.id == store.state.active_hotbar_id);
+        let pinned: Vec<_> = hotbar.iter().flat_map(|h| h.items.iter().flatten()).map(|i| i.entity.uid.clone()).collect();
+        let (notes, count) = (store.notes.clone(), shown.len());
+        let home = k8r_core::files::home().display().to_string();
+        let row = |cx: &mut Context<Self>, (name, entry): (String, Entry)| {
+            let online = self.clusters.get(&entry.id).is_some_and(|c| c.read(cx).is_ready());
+            let is_pinned = pinned.contains(&entry.id);
+            let (id, pin, file) = (entry.id.clone(), entry.id.clone(), entry.path.display().to_string().replacen(&home, "~", 1));
+            let p = pal(cx);
+            let hover = p.table_bgc_selected;
+            div()
+                .id(SharedString::from(entry.id.clone()))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(16.))
+                .py(px(6.))
+                .cursor_pointer()
+                .role(Role::Button)
+                .aria_label(SharedString::from(name.clone()))
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| this.go(Page::Cluster(id.clone()), window, cx)))
+                .child(ui::avatar(&name, None, 24.))
+                .child(div().flex_1().truncate().child(name))
+                .child(div().flex_1().truncate().text_color(p.text_color_secondary).child(format!("file={file}")))
+                .child(
+                    div()
+                        .w(px(100.))
+                        .text_color(if online { p.color_success } else { p.half_gray })
+                        .child(if online { "connected" } else { "disconnected" }),
+                )
+                .child(
+                    ui::icon_button("pin", "push_pin", if is_pinned { "Remove from Hotbar" } else { "Add to Hotbar" }, ui::ICON_SMALLEST, cx)
+                        .when(is_pinned, |el| el.text_color(p.primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_pin(&pin, cx);
+                        })),
+                )
+                .test_support()
+                .map(|el| div().child(el).context_menu(self.cluster_menu(&entry.id, cx)))
+        };
+        let error = p.color_error;
+        div().size_full().bg(p.main_background).p(px(16.)).child(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(p.content_color)
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(16.))
+                        .p(px(16.))
+                        .child(div().text_size(px(16.)).text_color(p.text_color_tertiary).child("Clusters"))
+                        .child(div().flex_1().text_center().child(if count == 1 { "1 item".to_owned() } else { format!("{count} items") }))
+                        .child(Button::new("add-cluster").outline().label("Add cluster").on_click(cx.listener(|this, _, window, cx| this.go(Page::AddCluster, window, cx))))
+                        .child(div().w(px(220.)).child(Input::new(&self.search).cleanable(true).suffix(ui::material("search", ui::ICON_SMALLEST)))),
+                )
+                .children(notes.into_iter().map(|n| div().flex_none().px(px(16.)).pb(px(8.)).text_color(error).child(n)))
+                .child(div().id("clusters").flex_1().min_h_0().overflow_y_scroll().children(shown.into_iter().map(|e| row(cx, e)).collect::<Vec<_>>())),
+        )
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.page {
+            Page::Cluster(id) => self.clusters.get(id).map(|c| c.clone().into_any_element()),
+            Page::AddCluster | Page::Settings(_) => self.form.clone().map(IntoElement::into_any_element),
+            Page::Catalog => None,
+        };
+        let content = content.unwrap_or_else(|| self.render_catalog(cx).into_any_element());
+        let p = pal(cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.main_background)
+            .text_color(p.text_color_primary)
+            .text_size(px(14.))
+            .child(self.render_top_bar(cx))
+            .child(div().flex().flex_1().min_h_0().child(self.render_hotbar(cx)).child(div().flex_1().min_w_0().h_full().child(content)))
+            .child(div().flex_none().h(px(21.)).bg(p.primary))
+    }
+}

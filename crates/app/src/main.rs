@@ -1,12 +1,16 @@
 mod bench;
+mod cluster;
+mod drawer;
+mod forms;
 mod list;
+mod shell;
+mod store;
 mod theme;
 mod ui;
 
 use std::borrow::Cow;
 
 use gpui_kit::*;
-use k8r_core::theme::{BUILT_IN, ThemeSource, Variant};
 
 /// The icons of Freelens, then the ones of GPUI Kit.
 struct Assets;
@@ -55,12 +59,10 @@ fn main() {
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             eprintln!("k8r: cannot load the fonts: {error}");
         }
-        match ThemeSource::parse(BUILT_IN[0]).and_then(|t| t.resolve(Variant::Dark, None)) {
-            Ok(theme) => theme::apply(theme, cx),
-            Err(error) => {
-                eprintln!("k8r: {error}");
-                std::process::exit(1);
-            }
+        let started = store::init(cx).and_then(|()| theme::load(&store::store(cx).read(cx).state.preferences.clone(), cx));
+        if let Err(error) = started {
+            eprintln!("k8r: {error}");
+            std::process::exit(1);
         }
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
@@ -71,6 +73,10 @@ fn main() {
             }),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| bench::Bench::new(window, cx))).detach_and_log_err(cx);
+        if std::env::args().any(|a| a == "--bench") {
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| bench::Bench::new(window, cx))).detach_and_log_err(cx);
+        } else {
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx))).detach_and_log_err(cx);
+        }
     });
 }

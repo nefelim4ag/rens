@@ -1,12 +1,16 @@
 //! The active Freelens theme as GPUI colours, and its projection onto GPUI Kit components.
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 use gpui_kit::*;
 use k8r_core::model::Tone;
-use k8r_core::theme::{Color, Palette, TerminalPalette, Theme, Variant};
+use k8r_core::state::Preferences;
+use k8r_core::theme::{BUILT_IN, Color, Palette, TerminalPalette, Theme, ThemeSource, Variant};
 
 pub struct ActiveTheme {
-    pub colors: Palette<Hsla>,
+    colors: Rc<Palette<Hsla>>,
     pub terminal: TerminalPalette<Hsla>,
 }
 
@@ -17,8 +21,8 @@ pub fn hsla(color: Color) -> Hsla {
 }
 
 /// The palette of the active theme.
-pub fn pal(cx: &App) -> &Palette<Hsla> {
-    &cx.global::<ActiveTheme>().colors
+pub fn pal(cx: &App) -> Rc<Palette<Hsla>> {
+    cx.global::<ActiveTheme>().colors.clone()
 }
 
 pub fn tone(tone: Tone, cx: &App) -> Hsla {
@@ -37,7 +41,24 @@ pub fn tone(tone: Tone, cx: &App) -> Hsla {
     }
 }
 
-pub fn apply(theme: Theme, cx: &mut App) {
+/// Applies the theme of the preferences. A name that is not known gives the default theme.
+pub fn load(preferences: &Preferences, cx: &mut App) -> k8r_core::Result<()> {
+    let dark = match preferences.theme_variant.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
+    };
+    let (variant, accent) =
+        if dark { (Variant::Dark, &preferences.accent_color_dark) } else { (Variant::Light, &preferences.accent_color_light) };
+    let sources = BUILT_IN.iter().map(|yaml| ThemeSource::parse(yaml)).collect::<k8r_core::Result<Vec<_>>>()?;
+    let source = sources.iter().find(|s| s.name == preferences.theme).or(sources.first());
+    if let Some(source) = source {
+        apply(source.resolve(variant, Color::parse(accent))?, cx);
+    }
+    Ok(())
+}
+
+fn apply(theme: Theme, cx: &mut App) {
     let mode = if theme.variant == Variant::Dark { ThemeMode::Dark } else { ThemeMode::Light };
     KitTheme::change(mode, None, cx);
     let (editor_bg, editor_fg) = (hsla(theme.editor_background), hsla(theme.editor_foreground));
@@ -80,7 +101,9 @@ pub fn apply(theme: Theme, cx: &mut App) {
         c.scrollbar_thumb_hover = p.scroll_bar_color;
         c.selection = p.primary.opacity(0.35);
         c.tab_bar = p.layout_tabs_background;
-        let _ = (editor_bg, editor_fg);
+        let style = &mut Arc::make_mut(&mut kit.highlight_theme).style;
+        style.editor_background = Some(editor_bg);
+        style.editor_foreground = Some(editor_fg);
     });
-    cx.set_global(ActiveTheme { colors: p, terminal: theme.terminal.map(hsla) });
+    cx.set_global(ActiveTheme { colors: Rc::new(p), terminal: theme.terminal.map(hsla) });
 }

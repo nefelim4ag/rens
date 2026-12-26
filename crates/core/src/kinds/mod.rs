@@ -1,6 +1,6 @@
 //! One description for each kind of resource: where it is, which columns it has and how a row is made of an object.
 
-mod cells;
+pub(crate) mod cells;
 mod columns;
 
 use std::borrow::Cow;
@@ -57,12 +57,14 @@ pub enum Menu {
     Custom,
 }
 
+#[derive(Clone)]
 enum Cells {
     Built(fn(&Value) -> Vec<Cell>),
     /// JSON paths of the printer columns of a CRD.
     Printer(Vec<String>),
 }
 
+#[derive(Clone)]
 pub struct Kind {
     pub api: ApiResource,
     pub namespaced: bool,
@@ -128,6 +130,11 @@ impl Kind {
             cells: Cells::Printer(printer.iter().map(|c| c.str("/jsonPath").to_owned()).collect()),
             search: &[],
         })
+    }
+
+    /// The same kind at the version that a cluster serves.
+    pub fn with_api(&self, api: ApiResource) -> Self {
+        Self { api, ..self.clone() }
     }
 
     pub fn row(&self, object: &Value) -> Row {

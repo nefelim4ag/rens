@@ -4166,8 +4166,11 @@ dependencies = [
 name = "k8r"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui-kit",
  "k8r-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

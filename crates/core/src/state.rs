@@ -1,0 +1,451 @@
+//! Everything k8r remembers. The fields have the names of the Freelens stores, so an import is a plain read.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::json::Json;
+use crate::{Error, Result, files};
+
+const LIMIT: u64 = 64 << 20;
+pub const HOTBAR_CELLS: usize = 12;
+
+macro_rules! stored {
+    ($($(#[$doc:meta])* struct $name:ident { $($(#[$meta:meta])* $field:ident: $type:ty,)* })*) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+        #[serde(default, rename_all = "camelCase")]
+        pub struct $name { $($(#[$meta])* pub $field: $type,)* }
+    )*};
+}
+
+stored! {
+    struct State {
+        clusters: Vec<ClusterSettings>,
+        hotbars: Vec<Hotbar>,
+        active_hotbar_id: String,
+        favorites: Favorites,
+        #[serde(rename = "weblinks")]
+        web_links: Vec<WebLink>,
+        preferences: Preferences,
+        /// By the id of the cluster.
+        views: BTreeMap<String, ClusterView>,
+    }
+
+    /// What the user set for a cluster. A cluster without settings is not here.
+    struct ClusterSettings {
+        id: String,
+        kube_config_path: PathBuf,
+        context_name: String,
+        accessible_namespaces: Vec<String>,
+        labels: BTreeMap<String, String>,
+        preferences: ClusterPreferences,
+    }
+
+    struct ClusterPreferences {
+        cluster_name: String,
+        icon: Option<String>,
+        icon_short_name: Option<String>,
+        accent_color: String,
+        https_proxy: String,
+        #[serde(rename = "terminalCWD")]
+        terminal_cwd: String,
+        default_namespace: String,
+        hidden_metrics: Vec<String>,
+        node_shell_image: String,
+        image_pull_secret: String,
+        debug_container_image: String,
+        skip_namespace_authorization_check: bool,
+        kubectl_path: String,
+        helm_path: String,
+        prometheus_request_method: String,
+        prometheus: Option<PrometheusService>,
+        prometheus_provider: Option<PrometheusProvider>,
+        filesystem_mountpoints: String,
+    }
+
+    struct PrometheusService {
+        namespace: String,
+        service: String,
+        port: u16,
+        prefix: String,
+        https: bool,
+    }
+
+    struct PrometheusProvider {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    struct Hotbar {
+        id: String,
+        name: String,
+        items: Vec<Option<HotbarItem>>,
+    }
+
+    struct HotbarItem {
+        entity: HotbarEntity,
+    }
+
+    struct HotbarEntity {
+        uid: String,
+        name: String,
+        source: Option<String>,
+    }
+
+    struct Favorites {
+        items: Vec<Favorite>,
+        #[serde(default = "yes")]
+        use_short_names: bool,
+    }
+
+    struct Favorite {
+        id: String,
+        #[serde(rename = "type")]
+        kind: String,
+        title: String,
+        order: i64,
+    }
+
+    struct WebLink {
+        id: String,
+        name: String,
+        url: String,
+    }
+
+    /// How the window of one cluster was left.
+    struct ClusterView {
+        namespaces: Vec<String>,
+        expanded: BTreeMap<String, bool>,
+        sidebar_width: f32,
+        dock_height: f32,
+        sort: BTreeMap<String, (String, bool)>,
+        widths: BTreeMap<String, BTreeMap<String, f32>>,
+        last_page: String,
+    }
+
+    struct LogPreferences {
+        show_timestamps: bool,
+        #[serde(default = "yes")]
+        show_word_wrap: bool,
+    }
+
+    struct EditorPreferences {
+        #[serde(default = "two")]
+        tab_size: usize,
+        #[serde(default = "on")]
+        line_numbers: String,
+        #[serde(default = "font_size")]
+        font_size: f32,
+        font_family: String,
+    }
+
+    struct TerminalPreferences {
+        #[serde(default = "font_size")]
+        font_size: f32,
+        font_family: String,
+    }
+
+    struct SyncEntry {
+        file_path: String,
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+fn two() -> usize {
+    2
+}
+fn on() -> String {
+    "on".into()
+}
+fn font_size() -> f32 {
+    12.
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Preferences {
+    pub https_proxy: String,
+    pub shell: String,
+    pub theme: String,
+    /// `system`, `dark` or `light`.
+    pub theme_variant: String,
+    pub accent_color_dark: String,
+    pub accent_color_light: String,
+    pub overview_style: String,
+    pub zoom: i32,
+    pub terminal_theme: String,
+    pub terminal_theme_variant: String,
+    pub locale_timezone: String,
+    #[serde(rename = "allowUntrustedCAs")]
+    pub allow_untrusted_cas: bool,
+    pub download_kubectl_binaries: bool,
+    pub download_binaries_path: String,
+    pub kubectl_binaries_path: String,
+    pub helm_binaries_path: String,
+    pub helm_server_side: bool,
+    pub open_at_login: bool,
+    pub show_tray_icon: bool,
+    pub hotbar_auto_hide: bool,
+    pub persistent_search: bool,
+    pub log_viewer_preferences: LogPreferences,
+    pub terminal_copy_on_select: bool,
+    /// The columns whose visibility is not the default, by table.
+    pub hidden_table_columns: Vec<(String, Vec<String>)>,
+    pub sync_kubeconfig_entries: Vec<SyncEntry>,
+    pub editor_configuration: EditorPreferences,
+    pub terminal_config: TerminalPreferences,
+    pub cluster_page_menu_order: BTreeMap<String, i64>,
+}
+
+impl Hotbar {
+    /// Puts an item in another cell. An item that is there moves towards the cell that is now empty.
+    pub fn move_item(&mut self, from: usize, to: usize) {
+        if from == to || to >= self.items.len() {
+            return;
+        }
+        let Some(item) = self.items.get_mut(from).and_then(Option::take) else { return };
+        // The cell `from` is empty now, so the search always finds one.
+        let is_empty = |ix: &usize| self.items.get(*ix).is_some_and(Option::is_none);
+        let hole = if from < to { (from..=to).rev().find(is_empty) } else { (to..=from).find(is_empty) };
+        self.items.remove(hole.unwrap_or(from));
+        self.items.insert(to, Some(item));
+    }
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        // `parsed` fills the defaults that serde knows and `Default` of the parts does not.
+        fn parsed<T: DeserializeOwned + Default>() -> T {
+            serde_json::from_str("{}").unwrap_or_default()
+        }
+        Self {
+            https_proxy: String::new(),
+            shell: String::new(),
+            theme: String::new(),
+            theme_variant: "system".into(),
+            accent_color_dark: String::new(),
+            accent_color_light: String::new(),
+            overview_style: String::new(),
+            zoom: 0,
+            terminal_theme: String::new(),
+            terminal_theme_variant: "dark".into(),
+            locale_timezone: String::new(),
+            allow_untrusted_cas: false,
+            download_kubectl_binaries: true,
+            download_binaries_path: String::new(),
+            kubectl_binaries_path: String::new(),
+            helm_binaries_path: String::new(),
+            helm_server_side: true,
+            open_at_login: false,
+            show_tray_icon: true,
+            hotbar_auto_hide: false,
+            persistent_search: false,
+            log_viewer_preferences: parsed(),
+            terminal_copy_on_select: false,
+            hidden_table_columns: Vec::new(),
+            sync_kubeconfig_entries: vec![SyncEntry { file_path: files::home().join(".kube").display().to_string() }],
+            editor_configuration: parsed(),
+            terminal_config: parsed(),
+            cluster_page_menu_order: BTreeMap::new(),
+        }
+    }
+}
+
+impl State {
+    /// The state of an earlier run. On the first run it comes from Freelens, if that is installed.
+    /// The notes say which parts could not be read.
+    pub fn load(path: &Path, freelens: &Path) -> Result<(Self, Vec<String>)> {
+        let (mut state, notes) = if path.exists() {
+            let text = files::read_text(path, LIMIT)?;
+            let state = serde_json::from_str(&text)
+                .map_err(|e| Error::Invalid(format!("{} is damaged: {e}. Fix it or move it away.", path.display())))?;
+            (state, Vec::new())
+        } else {
+            Self::import(freelens)
+        };
+        if state.hotbars.is_empty() {
+            state.hotbars.push(Hotbar { id: "default".into(), name: "Default".into(), items: vec![None; HOTBAR_CELLS] });
+        }
+        if !state.hotbars.iter().any(|h| h.id == state.active_hotbar_id) {
+            state.active_hotbar_id = state.hotbars.first().map(|h| h.id.clone()).unwrap_or_default();
+        }
+        for hotbar in &mut state.hotbars {
+            hotbar.items.resize(hotbar.items.len().max(HOTBAR_CELLS), None);
+        }
+        Ok((state, notes))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Invalid(format!("cannot store the settings: {e}")))?;
+        files::write_private(path, &text)
+    }
+
+    /// Reads the stores of Freelens and changes nothing there. A broken part keeps its default.
+    fn import(folder: &Path) -> (Self, Vec<String>) {
+        let mut notes = Vec::new();
+        let mut store = |file: &str| {
+            let path = folder.join(file);
+            if !path.exists() {
+                return Value::Null;
+            }
+            files::read_text(&path, LIMIT)
+                .and_then(|text| serde_json::from_str(&text).map_err(|e| Error::Invalid(format!("{file}: {e}"))))
+                .unwrap_or_else(|e| {
+                    notes.push(e.to_string());
+                    Value::Null
+                })
+        };
+        let (clusters, hotbars, favorites) =
+            (store("lens-cluster-store.json"), store("lens-hotbar-store.json"), store("freelens-favorites-store.json"));
+        let (user, links) = (store("lens-user-store.json"), store("lens-weblink-store.json"));
+        let mut state = Self {
+            clusters: each(clusters.at("/clusters"), "cluster", &mut notes),
+            hotbars: each(hotbars.at("/hotbars"), "hotbar", &mut notes),
+            active_hotbar_id: hotbars.str("/activeHotbarId").into(),
+            favorites: field_by_field(&favorites, "favorites", &mut notes),
+            web_links: each(links.at("/weblinks"), "web link", &mut notes),
+            preferences: field_by_field(user.at("/preferences"), "preference", &mut notes),
+            views: BTreeMap::new(),
+        };
+        for cluster in &state.clusters {
+            let path = format!("lens-local-storage/{}.json", cluster.id);
+            let store = folder.join(path);
+            let Ok(local) = files::read_text(&store, LIMIT).and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| Error::Invalid(e.to_string())))
+            else {
+                continue;
+            };
+            let view = ClusterView {
+                namespaces: local.texts("/selected_namespaces"),
+                expanded: local.pairs("/sidebar/expanded").map(|(k, v)| (k.clone(), v.as_bool().unwrap_or_default())).collect(),
+                sidebar_width: local.at("/sidebar/width").as_f64().unwrap_or_default() as f32,
+                sort: local
+                    .pairs("/table_settings/sortParams")
+                    .map(|(table, sort)| (table.clone(), (sort.str("/sortBy").to_owned(), sort.str("/orderBy") != "desc")))
+                    .collect(),
+                ..Default::default()
+            };
+            state.views.insert(cluster.id.clone(), view);
+        }
+        (state, notes)
+    }
+
+    pub fn settings(&self, id: &str) -> Option<&ClusterSettings> {
+        self.clusters.iter().find(|c| c.id == id)
+    }
+
+    pub fn active_hotbar(&mut self) -> Option<&mut Hotbar> {
+        let id = self.active_hotbar_id.clone();
+        self.hotbars.iter_mut().find(|h| h.id == id)
+    }
+}
+
+fn each<T: DeserializeOwned>(list: &Value, what: &str, notes: &mut Vec<String>) -> Vec<T> {
+    let parse = |item: &Value| {
+        serde_json::from_value(item.clone()).map_err(|e| notes.push(format!("a {what} is not imported: {e}"))).ok()
+    };
+    list.list("").iter().filter_map(parse).collect()
+}
+
+/// Drops the fields that do not parse, and keeps the others.
+fn field_by_field<T: DeserializeOwned + Default>(value: &Value, what: &str, notes: &mut Vec<String>) -> T {
+    let mut good = serde_json::Map::new();
+    for (key, field) in value.pairs("") {
+        let one = Value::Object([(key.clone(), field.clone())].into_iter().collect());
+        match serde_json::from_value::<T>(one) {
+            Ok(_) => _ = good.insert(key.clone(), field.clone()),
+            Err(e) => notes.push(format!("the {what} {key} is not imported: {e}")),
+        }
+    }
+    serde_json::from_value(Value::Object(good)).unwrap_or_default()
+}
+
+/// The folder of the settings of an app on this system.
+pub fn app_folder(app: &str) -> PathBuf {
+    let home = files::home();
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support").join(app)
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from).join(app)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from).join(app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::tests::TempDir;
+
+    #[test]
+    fn import_then_save_then_load() {
+        let dir = TempDir::new("state");
+        let freelens = dir.0.join("Freelens");
+        std::fs::create_dir_all(freelens.join("lens-local-storage")).unwrap();
+        let write = |file: &str, text: &str| std::fs::write(freelens.join(file), text).unwrap();
+        write(
+            "lens-cluster-store.json",
+            r#"{"clusters": [
+                {"id": "a", "contextName": "dev", "kubeConfigPath": "/k", "preferences": {"clusterName": "Dev", "prometheus": {"service": "p", "port": 80}}, "metadata": {}},
+                {"id": 5}
+            ]}"#,
+        );
+        write("lens-hotbar-store.json", r#"{"hotbars": [{"id": "h", "name": "Main", "items": [{"entity": {"uid": "a", "name": "dev"}}, null]}], "activeHotbarId": "gone"}"#);
+        write("lens-user-store.json", r#"{"preferences": {"themeVariant": "dark", "zoom": "big", "hiddenTableColumns": [["nodes", ["disk"]]], "extensionRegistryUrl": {"location": "npm"}, "editorConfiguration": {"tabSize": 4, "minimap": {}}}}"#);
+        write("lens-weblink-store.json", "not json");
+        write("lens-local-storage/a.json", r#"{"sidebar": {"width": 240, "expanded": {"x": true}}, "selected_namespaces": ["prod"], "table_settings": {"sortParams": {"nodes": {"sortBy": "age", "orderBy": "desc"}}}}"#);
+
+        let path = dir.0.join("k8r/state.json");
+        let (state, notes) = State::load(&path, &freelens).unwrap();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert_eq!(state.clusters.len(), 1);
+        assert_eq!(state.clusters[0].preferences.cluster_name, "Dev");
+        assert_eq!(state.clusters[0].preferences.prometheus.as_ref().unwrap().port, 80);
+        assert_eq!((state.active_hotbar_id.as_str(), state.hotbars[0].items.len()), ("h", HOTBAR_CELLS));
+        let preferences = &state.preferences;
+        assert_eq!((preferences.theme_variant.as_str(), preferences.zoom, preferences.editor_configuration.tab_size), ("dark", 0, 4));
+        assert!(preferences.download_kubectl_binaries && preferences.log_viewer_preferences.show_word_wrap);
+        let view = &state.views["a"];
+        assert_eq!((view.sidebar_width, &view.sort["nodes"]), (240., &("age".to_owned(), false)));
+
+        state.save(&path).unwrap();
+        assert_eq!(State::load(&path, &freelens).unwrap(), (state, Vec::new()));
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(State::load(&path, &freelens).is_err());
+    }
+
+    #[test]
+    fn first_run_without_freelens() {
+        let dir = TempDir::new("empty");
+        let (state, notes) = State::load(&dir.0.join("state.json"), &dir.0.join("none")).unwrap();
+        assert!(notes.is_empty() && state.clusters.is_empty());
+        assert_eq!(state.preferences.sync_kubeconfig_entries.len(), 1);
+        assert_eq!(state.hotbars.len(), 1);
+    }
+
+    #[test]
+    fn a_dropped_item_moves_only_the_items_up_to_the_next_hole() {
+        let hotbar = |cells: &str| Hotbar {
+            id: String::new(),
+            name: String::new(),
+            items: cells.chars().map(|c| (c != '.').then(|| HotbarItem { entity: HotbarEntity { uid: c.into(), ..Default::default() } })).collect(),
+        };
+        let moved = |cells: &str, from, to| {
+            let mut bar = hotbar(cells);
+            bar.move_item(from, to);
+            bar.items.iter().map(|i| i.as_ref().map_or(".".into(), |i| i.entity.uid.clone())).collect::<String>()
+        };
+        assert_eq!(moved("ab.c", 0, 2), ".bac");
+        assert_eq!(moved("abcd", 0, 2), "bcad");
+        assert_eq!(moved("abcd", 3, 1), "adbc");
+        assert_eq!(moved("a.bcd", 0, 3), ".bcad");
+        assert_eq!(moved("ab", 0, 9), "ab");
+        assert_eq!(moved(".b", 0, 1), ".b");
+    }
+}

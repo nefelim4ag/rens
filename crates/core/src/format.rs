@@ -63,6 +63,12 @@ pub fn bytes(value: f64) -> String {
     format!("{value:.1}{unit}")
 }
 
+/// `2026-10-24T19:09:05+02:00` in the time zone of the system.
+pub fn local_time(seconds: i64) -> String {
+    let Ok(time) = jiff::Timestamp::from_second(seconds) else { return String::new() };
+    time.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{age, bytes, quantity};

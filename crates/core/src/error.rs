@@ -34,6 +34,11 @@ impl From<std::io::Error> for Error {
 
 impl From<kube::Error> for Error {
     fn from(e: kube::Error) -> Self {
+        // The `Display` of this one prints the output of the plugin as a list of bytes.
+        if let kube::Error::Auth(kube::client::AuthError::AuthExecRun { cmd, out }) = &e {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Self::Kube(format!("{cmd} could not get credentials ({}): {}", out.status, stderr.trim()));
+        }
         // The `Display` of kube errors leaves the cause out, such as the stderr of an exec plugin.
         let mut text = e.to_string();
         let mut source = std::error::Error::source(&e);

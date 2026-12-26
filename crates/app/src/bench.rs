@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::*;
+use k8r_core::kinds::Column;
 use k8r_core::model::{Brick, Cell, ObjectRef, Row, Tone};
+use k8r_core::watch::Update;
 
-use crate::list::{Column, ListView, ROW_HEIGHT};
+use crate::list::{Layout, ListView, ROW_HEIGHT};
 use crate::theme::pal;
 
 const ROWS: usize = 10_000;
@@ -69,10 +71,17 @@ fn rows(generation: usize) -> Vec<Arc<Row>> {
 impl Bench {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let titles = ["Name", "Namespace", "Containers", "CPU", "Memory", "Restarts", "Controlled By", "Node", "Age", "Status"];
-        let columns = titles.map(|t| Column { id: t, title: t, grow: if t == "Name" { 2. } else { 1. } });
+        let columns = titles.map(|t| Column {
+            id: t.into(),
+            title: t.into(),
+            grow: if t == "Name" { 2. } else { 1. },
+            sortable: true,
+            hidden: false,
+            right: false,
+        });
         let list = cx.new(|cx| {
-            let mut list = ListView::new("Pods", columns.into());
-            list.set_rows(rows(0), cx);
+            let mut list = ListView::new("Pods", columns.into(), Layout::default(), window, cx);
+            list.update_rows(Update::Reset(None, rows(0)), cx);
             list
         });
         let yaml = include_str!("../../../assets/templates/Deployment.yaml").repeat(20);
@@ -105,7 +114,7 @@ impl Bench {
             self.generation += 1;
             let rows = rows(self.generation);
             let started = Instant::now();
-            self.list.update(cx, |list, cx| list.set_rows(rows, cx));
+            self.list.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
             if frame == 29 {
                 println!("sort and filter {:?}", started.elapsed());
             }
@@ -115,12 +124,14 @@ impl Bench {
     }
 }
 
+type OnFrame = Box<dyn FnOnce(&mut Window, &mut App)>;
+
 trait FrameListener {
-    fn listener_frame(&self) -> Box<dyn FnOnce(&mut Window, &mut App)>;
+    fn listener_frame(&self) -> OnFrame;
 }
 
 impl FrameListener for Context<'_, Bench> {
-    fn listener_frame(&self) -> Box<dyn FnOnce(&mut Window, &mut App)> {
+    fn listener_frame(&self) -> OnFrame {
         let this = self.entity();
         Box::new(move |window, cx| this.update(cx, |this, cx| this.tick(window, cx)))
     }

@@ -14,3 +14,15 @@ The numbers do not include GPU time. The window was not active, so GPUI held it 
 
 Freelens 2.2.0 on the same machine used about 554 MB (sum of the footprint of its five processes, with real clusters open).
 This is not the same load, so compare the two only after M1.
+
+# M1 measurements
+
+Release build with the UI driver, the same machine and date. One kind cluster with 13 pods, the pod list is open.
+
+| State | Footprint | CPU |
+|---|---|---|
+| Pod list, 35 s after the start, ages run each second | 78 MB | 0.25 s of CPU time in 25 s |
+
+An earlier build without the running ages used 50 to 54 MB in the same state.
+Freelens 2.2.0 used 556 MB (sum of its five processes) at that time, but with other clusters open.
+The two loads are not the same. A comparison on one cluster is not done yet, because a second Freelens would write to the data of the user.

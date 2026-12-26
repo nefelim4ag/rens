@@ -55,6 +55,8 @@ pub struct ListView {
     selected: HashSet<Arc<str>>,
     open: Option<Arc<str>>,
     loaded: bool,
+    /// See `set_fill`.
+    fill: Option<Box<dyn Fn(&mut Row)>>,
     error: Option<SharedString>,
     /// Left edges and widths of the head cells in the last frame.
     edges: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
@@ -86,6 +88,7 @@ impl ListView {
             selected: HashSet::new(),
             open: None,
             loaded: false,
+            fill: None,
             error: None,
             edges: Rc::default(),
             scroll: UniformListScrollHandle::new(),
@@ -97,14 +100,14 @@ impl ListView {
         match update {
             Update::Reset(scope, rows) => {
                 self.rows.retain(|_, row| scope.is_some() && row.namespace != scope);
-                self.rows.extend(rows.into_iter().map(|r| (r.uid.clone(), r)));
+                self.insert(rows);
                 (self.loaded, self.error) = (true, None);
             }
             Update::Change(rows, deleted) => {
                 for uid in deleted {
                     self.rows.remove(&uid);
                 }
-                self.rows.extend(rows.into_iter().map(|r| (r.uid.clone(), r)));
+                self.insert(rows);
                 self.error = None;
             }
             Update::Failed(text) => {
@@ -112,6 +115,23 @@ impl ListView {
             }
         }
         self.selected.retain(|uid| self.rows.contains_key(uid));
+        self.refresh(cx);
+    }
+
+    fn insert(&mut self, rows: Vec<Arc<Row>>) {
+        self.rows.extend(rows.into_iter().map(|mut row| {
+            if let Some(fill) = &self.fill {
+                fill(Arc::make_mut(&mut row));
+            }
+            (row.uid.clone(), row)
+        }));
+    }
+
+    /// Sets the cells that come from other objects than the one of the row. `fill` runs on each row, now and on each change.
+    pub fn set_fill(&mut self, fill: impl Fn(&mut Row) + 'static, cx: &mut Context<Self>) {
+        self.fill = Some(Box::new(fill));
+        let rows = self.rows.drain().map(|(_, row)| row).collect();
+        self.insert(rows);
         self.refresh(cx);
     }
 

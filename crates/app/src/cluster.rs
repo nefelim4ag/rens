@@ -1,6 +1,6 @@
 //! The screen of one cluster: the connection, the sidebar and the open list.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -17,9 +17,9 @@ use gpui_kit::*;
 use k8r_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
 use k8r_core::kinds::{Kind, Menu, group_of};
 use k8r_core::kubeconfig::Entry;
-use k8r_core::model::ObjectRef;
+use k8r_core::model::{Cell, ObjectRef, Row};
 use k8r_core::state::Favorite;
-use k8r_core::watch::{self, Query};
+use k8r_core::watch::{self, Query, Update};
 
 use crate::drawer::Drawer;
 use crate::list::{Layout, ListEvent, ListView};
@@ -51,6 +51,8 @@ pub struct ClusterPane {
     sidebar_width: f32,
     _connect: Task<()>,
     _watch: Task<()>,
+    /// Fills the cells of the list that come from other objects.
+    _extra: Task<()>,
     _subscriptions: Vec<Subscription>,
     _list_events: Option<Subscription>,
 }
@@ -104,6 +106,7 @@ impl ClusterPane {
             sidebar_width: if view.sidebar_width < 100. { SIDEBAR_WIDTH } else { view.sidebar_width.min(600.) },
             _connect: Task::ready(()),
             _watch: Task::ready(()),
+            _extra: Task::ready(()),
             _subscriptions: vec![changed],
             _list_events: None,
         };
@@ -245,7 +248,7 @@ impl ClusterPane {
             ..Default::default()
         };
         let api = kind.api.clone();
-        let mut rows = watch::list(cluster.client.clone(), kind, query);
+        let mut rows = watch::list(cluster.client.clone(), kind, query.clone());
         self._watch = cx.spawn({
             let list = list.downgrade();
             async move |_, cx| {
@@ -256,11 +259,54 @@ impl ClusterPane {
                 }
             }
         });
+        self._extra = if table == "storage_volume_claims" { self.follow_claims(cluster, query, &list, cx) } else { Task::ready(()) };
         self._list_events = Some(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
             this.on_list_event(&table, &api, list, event, window, cx);
         }));
         self.list = Some(list);
         cx.notify();
+    }
+
+    /// The pods of each claim, for the list of claims. The API does not have them in the claim.
+    fn follow_claims(&self, cluster: &Cluster, query: Query, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
+        let (Some(pods), Some(claims)) = (cluster.kind("", "Pod").cloned(), cluster.kind("", "PersistentVolumeClaim")) else { return Task::ready(()) };
+        let Some(column) = claims.column("pods") else { return Task::ready(()) };
+        let mut updates = watch::list(cluster.client.clone(), pods, query);
+        let list = list.downgrade();
+        cx.spawn(async move |_, cx| {
+            let mut pods: HashMap<Arc<str>, Arc<Row>> = HashMap::new();
+            while let Some(update) = updates.updates.next().await {
+                let (rows, deleted) = match update {
+                    Update::Reset(scope, rows) => {
+                        pods.retain(|_, row| scope.is_some() && row.namespace != scope);
+                        (rows, Vec::new())
+                    }
+                    Update::Change(rows, deleted) => (rows, deleted),
+                    // The column stays as it was. The list of claims shows an error of its own.
+                    Update::Failed(_) => continue,
+                };
+                for uid in deleted {
+                    pods.remove(&uid);
+                }
+                pods.extend(rows.into_iter().map(|r| (r.uid.clone(), r)));
+                let mut names: BTreeMap<(Option<Arc<str>>, Arc<str>), Vec<Arc<str>>> = BTreeMap::new();
+                for pod in pods.values() {
+                    for claim in &pod.claims {
+                        names.entry((pod.namespace.clone(), claim.clone())).or_default().push(pod.name.clone());
+                    }
+                }
+                names.values_mut().for_each(|pods| pods.sort());
+                let fill = move |row: &mut Row| {
+                    if let Some(cell) = row.cells.get_mut(column) {
+                        let pods = names.get(&(row.namespace.clone(), row.name.clone()));
+                        *cell = Cell::text(pods.map(|p| p.join(", ")).unwrap_or_default());
+                    }
+                };
+                if list.update(cx, |list, cx| list.set_fill(fill, cx)).is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     fn on_list_event(&mut self, table: &str, api: &ApiResource, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {

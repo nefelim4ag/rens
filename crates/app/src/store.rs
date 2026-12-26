@@ -80,18 +80,18 @@ impl Store {
         let _sync = cx.spawn(async move |this, cx| {
             let mut last = Vec::new();
             loop {
-                let Ok(sources) = this.read_with(cx, |this, _| this.sources()) else { return };
+                let Ok((sources, old)) = this.read_with(cx, |this, _| (this.sources(), this.entries.clone())) else { return };
                 let (stamps, found) = cx
                     .background_spawn(async move {
                         let stamps: Vec<_> = sources.iter().flat_map(|s| kubeconfig::stamp(s)).collect();
-                        let found = (stamps != last || last.is_empty()).then(|| scan(&sources));
+                        let found = (stamps != last || last.is_empty()).then(|| scan(&sources, &old));
                         (stamps, found)
                     })
                     .await;
                 last = stamps;
                 if let Some((entries, problems)) = found {
                     let updated = this.update(cx, |this, cx| {
-                        if this.entries != entries || !problems.is_empty() {
+                        if this.entries != entries || this.notes != problems {
                             this.entries = entries;
                             this.notes = problems;
                             cx.notify();
@@ -156,15 +156,21 @@ fn is_own(path: &Path) -> bool {
     ["Freelens", "k8r"].iter().any(|app| path.starts_with(state::app_folder(app).join("kubeconfigs")))
 }
 
-fn scan(sources: &[PathBuf]) -> (Vec<Entry>, Vec<String>) {
+/// A file that cannot be read now, for example because another program writes it, keeps its `old` entries.
+fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
     let (mut entries, mut problems, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
     for source in sources {
         match kubeconfig::scan(source) {
             Ok(found) => entries.extend(found.into_iter().filter(|e| seen.insert(e.id.clone()))),
-            Err(error) => problems.push(match error {
-                Error::Invalid(text) => text,
-                other => format!("{}: {other}", source.display()),
-            }),
+            Err(error) => {
+                if source.is_file() {
+                    entries.extend(old.iter().filter(|e| e.path == *source && seen.insert(e.id.clone())).cloned());
+                }
+                problems.push(match error {
+                    Error::Invalid(text) => text,
+                    other => format!("{}: {other}", source.display()),
+                });
+            }
         }
     }
     (entries, problems)

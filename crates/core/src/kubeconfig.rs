@@ -37,7 +37,13 @@ fn parse(path: &Path, limit: u64) -> Result<Kubeconfig> {
     // Relative paths of certificates start at the folder of the file, so kube reads the file itself.
     Kubeconfig::from_yaml(&text)
         .and_then(|_| Kubeconfig::read_from(path))
-        .map_err(|e| Error::Kubeconfig(format!("{}: {e}", path.display())))
+        .map_err(|e| Error::Invalid(format!("{}: {}", path.display(), without_content(&e.to_string()))))
+}
+
+/// The YAML error shows the lines around the fault and the wrong value. Both can hold a token.
+fn without_content(error: &str) -> String {
+    let line = error.lines().next().unwrap_or_default();
+    line.split('"').next().unwrap_or_default().trim_end().to_owned()
 }
 
 fn entries(path: &Path, config: &Kubeconfig) -> Vec<Entry> {
@@ -65,7 +71,7 @@ pub fn scan(source: &Path) -> Result<Vec<Entry>> {
 
 /// The names of the usable contexts in a pasted kubeconfig.
 pub fn contexts(text: &str) -> Result<Vec<String>> {
-    let config = Kubeconfig::from_yaml(text).map_err(|e| Error::Kubeconfig(e.to_string()))?;
+    let config = Kubeconfig::from_yaml(text).map_err(|e| Error::Kubeconfig(without_content(&e.to_string())))?;
     let names: Vec<_> = entries(Path::new(""), &config).into_iter().map(|e| e.context).collect();
     if names.is_empty() {
         return Err(Error::Kubeconfig("no context has a cluster with a server".into()));
@@ -174,5 +180,13 @@ users:
         assert_eq!(env.last().unwrap().get("value").unwrap(), "mine");
         assert!(env.iter().any(|v| v.get("value").unwrap() == "/opt/bin"));
         assert_eq!(exec.interactive_mode, Some(ExecInteractiveMode::Never));
+    }
+
+    #[test]
+    fn an_error_does_not_show_the_content_of_the_file() {
+        for text in ["users:\n- name: u\n  user: s3cret-token\n", "users: [ {token: s3cret-token\n", "clusters: s3cret-token"] {
+            let error = contexts(text).unwrap_err().to_string();
+            assert!(!error.contains("s3cret") && error.contains("line"), "{error}");
+        }
     }
 }

@@ -21,8 +21,12 @@ Release build with the UI driver, the same machine and date. One kind cluster wi
 
 | State | Footprint | CPU |
 |---|---|---|
-| Pod list, 35 s after the start, ages run each second | 78 MB | 0.25 s of CPU time in 25 s |
+| Pod list on the screen, 35 s after the start | 78 MB | 0.25 s of CPU time in 25 s |
+| The same, window hidden, from 1 to 5 minutes | 50 to 51 MB, no growth | see the note |
+| Window hidden, the UI driver has no command | 52 MB | 0.00 s in 30 s |
 
-An earlier build without the running ages used 50 to 54 MB in the same state.
+During a `wait` command the UI driver draws a frame each 16 ms in a hidden window. That alone takes about 10 % of a core,
+so a CPU number from such a run says nothing about k8r.
+
 Freelens 2.2.0 used 556 MB (sum of its five processes) at that time, but with other clusters open.
 The two loads are not the same. A comparison on one cluster is not done yet, because a second Freelens would write to the data of the user.

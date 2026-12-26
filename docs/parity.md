@@ -1,6 +1,6 @@
 # Соответствие Freelens 2.2.0
 
-Список получен из исходников тега `v2.2.0`. Статусы: `[x]` готово и проверено на экране или живым тестом, `[~]` готово, но проверено только unit-тестами или не полностью, `[ ]` не сделано, `[-]` исключено.
+Список получен из исходников тега `v2.2.0`. Статусы: `[x]` готово и проверено на экране или живым тестом, `[~]` готово, но проверено не полностью. Для панелей: живой тест строит панель каждого вида из реального объекта, но экран просмотрен не у всех, `[ ]` не сделано, `[-]` исключено.
 
 ## Исключено по решению пользователя
 
@@ -41,7 +41,7 @@
 - [~] Pod Security Policies (`access_pod_security_policies`): Name, Privileged, Volumes, Age. В новых версиях Kubernetes этого вида нет
 - [x] Storage Classes (`storage_classes`): Name, Provisioner, Reclaim Policy, Default, Age
 - [x] Volume Attachments (`storage_volume_attachments`): Name, Attacher, Node, Persistent Volume, Attached, Age
-- [~] Persistent Volume Claims (`storage_volume_claims`): Name, Namespace, Storage class, Size, Pods, Age, Status. Колонка Pods пуста до M3
+- [x] Persistent Volume Claims (`storage_volume_claims`): Name, Namespace, Storage class, Size, Pods, Age, Status
 - [x] Persistent Volumes (`storage_volumes`): Name, Storage Class, Capacity, Claim, Age, Status
 - [x] Certificate Signing Requests (`access_certificate_signing_requests`): Name, Signer, Requestor, Requested Duration, State, Age
 - [x] Cluster Role Bindings (`access_cluster_role_bindings`): Name, Cluster Role, Types, Bindings, Age
@@ -271,7 +271,7 @@
 - [ ] Bearer token
 - [ ] Prometheus request method
 - [ ] Filesystem mountpoints
-- [~] HTTP Proxy
+- [~] HTTP Proxy. Живым тестом проверен `proxy-url` из kubeconfig, поле формы нет
 
 ## Каркас
 

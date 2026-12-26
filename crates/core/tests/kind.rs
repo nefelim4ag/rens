@@ -41,7 +41,7 @@ fn connects_and_lists_every_kind() {
                 match soon(list.updates.next()).await {
                     Some(Update::Reset(None, rows)) => {
                         assert!(rows.iter().all(|r| r.cells.len() == kind.columns.len()), "{kind:?}");
-                        (kind.api.kind.clone(), rows.len())
+                        (kind.clone(), rows)
                     }
                     Some(Update::Failed(e)) => panic!("{kind:?}: {e}"),
                     _ => panic!("{kind:?}: no list"),
@@ -49,8 +49,24 @@ fn connects_and_lists_every_kind() {
             }
         });
         let counts = futures::future::join_all(lists).await;
-        println!("{counts:?}");
-        assert!(counts.iter().any(|(kind, n)| kind == "Pod" && *n >= 5));
+        // `fixtures.yaml` makes one object of each kind, so an empty list means that a kind is broken.
+        let empty: Vec<_> = counts.iter().filter(|(_, rows)| rows.is_empty()).map(|(kind, _)| &kind.api.kind).collect();
+        assert!(empty.is_empty(), "apply tests/fixtures.yaml, no rows for {empty:?}");
+        let panels = counts.iter().flat_map(|(kind, rows)| rows.first().map(|row| (kind, row))).map(|(kind, row)| {
+            let namespace = row.namespace.as_deref().map(Into::into);
+            let mut open = watch::object(cluster.client.clone(), kind.api.clone(), namespace, row.name.to_string());
+            async move {
+                let object = soon(open.updates.next()).await.unwrap().unwrap().unwrap();
+                let details = k8r_core::details::of(&object);
+                // The common part shows the name. A kind with a panel of its own shows more than an unknown kind.
+                let mut unknown = object.clone();
+                unknown["kind"] = "NoSuchKind".into();
+                (kind.api.kind.clone(), details.len() > k8r_core::details::of(&unknown).len())
+            }
+        });
+        let bare: Vec<_> = futures::future::join_all(panels).await.into_iter().filter(|(_, more)| !more).map(|(kind, _)| kind).collect();
+        println!("kinds with only the common panel: {bare:?}");
+        assert!(bare.is_empty(), "{bare:?}");
     });
 }
 

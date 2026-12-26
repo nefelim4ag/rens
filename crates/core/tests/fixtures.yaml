@@ -1,0 +1,219 @@
+# One object of each kind for the live tests. Only for the kind cluster k8r-test:
+# kubectl --kubeconfig ~/.cache/k8r-test/kubeconfig --context kind-k8r-test apply -f crates/core/tests/fixtures.yaml
+apiVersion: v1
+kind: Namespace
+metadata: {name: demo}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: web-config, namespace: demo}
+data: {app.yaml: "port: 8080\nlevel: info\n", MODE: test}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: web-secret, namespace: demo}
+stringData: {password: not-a-real-password}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: demo, labels: {app: web}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+      - name: web
+        image: registry.k8s.io/pause:3.10
+        ports: [{name: http, containerPort: 8080}]
+        env:
+        - {name: MODE, valueFrom: {configMapKeyRef: {name: web-config, key: MODE}}}
+        - {name: PASSWORD, valueFrom: {secretKeyRef: {name: web-secret, key: password}}}
+        resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
+        volumeMounts: [{name: config, mountPath: /etc/web}]
+      volumes: [{name: config, configMap: {name: web-config}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: broken, namespace: demo}
+spec:
+  containers: [{name: main, image: "registry.k8s.io/does-not-exist:0"}]
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: widgets.example.com}
+spec:
+  group: example.com
+  scope: Namespaced
+  names: {plural: widgets, singular: widget, kind: Widget}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema: {openAPIV3Schema: {type: object, properties: {spec: {type: object, properties: {size: {type: string}}}}}}
+    additionalPrinterColumns: [{name: Size, type: string, jsonPath: .spec.size}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data, namespace: demo}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: writer, namespace: demo}
+spec:
+  terminationGracePeriodSeconds: 1
+  volumes: [{name: d, persistentVolumeClaim: {claimName: data}}]
+  containers: [{name: main, image: registry.k8s.io/pause:3.10, volumeMounts: [{name: d, mountPath: /d}]}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db, namespace: demo}
+spec:
+  serviceName: db
+  selector: {matchLabels: {app: db}}
+  template: {metadata: {labels: {app: db}}, spec: {containers: [{name: main, image: registry.k8s.io/pause:3.10}]}}
+---
+apiVersion: v1
+kind: ReplicationController
+metadata: {name: old, namespace: demo}
+spec:
+  replicas: 1
+  selector: {app: old}
+  template: {metadata: {labels: {app: old}}, spec: {containers: [{name: main, image: registry.k8s.io/pause:3.10}]}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly, namespace: demo}
+spec:
+  schedule: "0 3 * * *"
+  timeZone: Etc/UTC
+  jobTemplate: {spec: {template: {spec: {restartPolicy: Never, containers: [{name: main, image: registry.k8s.io/pause:3.10}]}}}}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: once, namespace: demo}
+spec:
+  suspend: true
+  template: {spec: {restartPolicy: Never, containers: [{name: main, image: registry.k8s.io/pause:3.10}]}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: demo}
+spec: {selector: {app: web}, ports: [{name: http, port: 80, targetPort: 8080}]}
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata: {name: demo}
+spec: {controller: example.com/ingress}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: web, namespace: demo}
+spec:
+  ingressClassName: demo
+  tls: [{hosts: [web.example.com], secretName: web-secret}]
+  rules: [{host: web.example.com, http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: web, port: {number: 80}}}}]}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: web, namespace: demo}
+spec:
+  podSelector: {matchLabels: {app: web}}
+  policyTypes: [Ingress, Egress]
+  ingress: [{from: [{podSelector: {}}], ports: [{port: 8080}]}]
+  egress: [{to: [{ipBlock: {cidr: 10.0.0.0/8, except: [10.1.0.0/16]}}]}]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: web, namespace: demo}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: web}
+  minReplicas: 2
+  maxReplicas: 2
+  metrics: [{type: Resource, resource: {name: cpu, target: {type: Utilization, averageUtilization: 80}}}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: web, namespace: demo}
+spec: {minAvailable: 1, selector: {matchLabels: {app: web}}}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: limits, namespace: demo}
+spec: {hard: {pods: "50", services: "10"}}
+---
+apiVersion: v1
+kind: LimitRange
+metadata: {name: defaults, namespace: demo}
+spec: {limits: [{type: Container, max: {memory: 2Gi}, defaultRequest: {memory: 1Mi}, default: {memory: 64Mi}}]}
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: demo}
+handler: runc
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: demo}
+value: 1
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata: {name: demo}
+webhooks:
+- name: demo.example.com
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Ignore
+  clientConfig: {service: {name: web, namespace: demo, path: /hook}}
+  namespaceSelector: {matchLabels: {no-such-label: "true"}}
+  rules: [{apiGroups: [example.com], apiVersions: [v1], operations: [CREATE], resources: [widgets]}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: {name: demo}
+webhooks:
+- name: demo.example.com
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Ignore
+  clientConfig: {service: {name: web, namespace: demo, path: /hook}}
+  namespaceSelector: {matchLabels: {no-such-label: "true"}}
+  rules: [{apiGroups: [example.com], apiVersions: [v1], operations: [CREATE], resources: [widgets]}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: demo}
+spec:
+  matchConstraints: {resourceRules: [{apiGroups: [example.com], apiVersions: [v1], operations: [CREATE], resources: [widgets]}]}
+  validations: [{expression: "true", message: never}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: demo}
+spec: {policyName: demo, validationActions: [Audit]}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata: {name: demo}
+spec:
+  reinvocationPolicy: Never
+  matchConstraints: {resourceRules: [{apiGroups: [example.com], apiVersions: [v1], operations: [CREATE], resources: [widgets]}]}
+  mutations: [{patchType: ApplyConfiguration, applyConfiguration: {expression: "Object{}"}}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata: {name: demo}
+spec: {policyName: demo}
+---
+apiVersion: storage.k8s.io/v1
+kind: VolumeAttachment
+metadata: {name: demo}
+spec: {attacher: csi.example.com, nodeName: no-such-node, source: {persistentVolumeName: no-such-volume}}
+---
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: demo}
+spec: {request: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURSBSRVFVRVNULS0tLS0KTUlHT01FSUNBUUF3RHpFTk1Bc0dBMVVFQXd3RVpHVnRiekFxTUFVR0F5dGxjQU1oQVB6OFQxSXcxYmpQRmxjSgpCbGd1U3cydEUrcmhPQi9velZKcjY1NXZDRjdXb0FBd0JRWURLMlZ3QTBFQWNOK0RPRkk5Wmxxc3ZWL0RDY3ZQCi80QUpsVUkxZXpJMWtVSzVBa0UyL21rSkdTZFMyVUFsdldmQ3JzRGdSUHBNcDNDQ2VsdFBIVDVrL1lJY3gyWHQKQWc9PQotLS0tLUVORCBDRVJUSUZJQ0FURSBSRVFVRVNULS0tLS0K, signerName: kubernetes.io/kube-apiserver-client, usages: [client auth]}

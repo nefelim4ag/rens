@@ -571,6 +571,16 @@ mod tests {
         now["spec"]["containers"][0]["resources"]["limits"]["cpu"] = "2".into();
         let expected = json!({"spec": {"containers": [{"name": "a", "resources": {"limits": {"cpu": "2"}}}]}});
         assert_eq!(changes(&first, &now).unwrap(), Some(Save::Resize(expected)));
+        // The request has the resources of all containers, so a change of another one is a conflict.
+        let two = |a: &str, b: &str| {
+            let mut pod = pod();
+            pod["spec"]["containers"] = json!([{"name": "a", "resources": {"limits": {"cpu": a}}}, {"name": "b", "resources": {"limits": {"cpu": b}}}]);
+            pod
+        };
+        let mut mine = two("1", "1");
+        mine["spec"]["containers"][0].as_object_mut().unwrap().remove("resources");
+        let save = changes(&two("1", "1"), &mine).unwrap().unwrap();
+        assert_eq!(conflicts(&two("1", "1"), &two("1", "2"), &save), [["spec", "containers"]]);
         now["spec"]["containers"][0]["image"] = "x:2".into();
         assert!(changes(&first, &now).unwrap_err().to_string().contains("resize subresource"));
     }

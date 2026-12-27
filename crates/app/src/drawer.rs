@@ -193,12 +193,17 @@ impl Drawer {
                 let is_new_object = !self.uid.is_empty() && self.uid != uid;
                 self.uid = uid;
                 // The places belong to the old list.
-                if self.object.at("/subjects") != object.at("/subjects") {
+                if is_new_object || self.object.at("/subjects") != object.at("/subjects") {
                     self.marked.clear();
                 }
                 self.object = Rc::new(object);
                 self.note = None;
                 self.fill_fields(is_new_object, window, cx);
+                if is_new_object {
+                    // The user did not ask to see the secrets of this object. A text with a question stays open.
+                    let fields = &self.fields;
+                    self.open.retain(|id| id.strip_prefix("secret-value/").is_none_or(|key| fields.get(key).is_some_and(|f| f.value.question.is_some())));
+                }
                 self.follow_related(cx);
                 self.follow_metrics(cx);
                 self.find_sources(cx);

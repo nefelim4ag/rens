@@ -13,6 +13,7 @@ use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as start};
 use kube::{Api, Client, Resource};
 use tokio::time::Instant;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -22,15 +23,58 @@ use crate::kinds::Kind;
 use crate::model::Row;
 
 /// An object as it came, with the few fields that the watcher reads.
+/// Without `WHOLE` it has no `managedFields`. They are about half of a list, and no row shows them.
 #[derive(Clone, Debug)]
-pub struct Object {
+pub struct Object<const WHOLE: bool = true> {
     meta: ObjectMeta,
     pub value: Value,
 }
 
-impl<'de> Deserialize<'de> for Object {
+/// Reads a map and skips `managedFields` in its metadata, so that they never take memory.
+#[derive(Clone, Copy, PartialEq)]
+enum Slim {
+    Object,
+    Metadata,
+}
+
+impl<'de> DeserializeSeed<'de> for Slim {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Slim {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = match (self, &*key) {
+                (Self::Metadata, "managedFields") => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                (Self::Object, "metadata") => map.next_value_seed(Self::Metadata)?,
+                _ => map.next_value()?,
+            };
+            fields.insert(key, value);
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+impl<'de, const WHOLE: bool> Deserialize<'de> for Object<WHOLE> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Value::deserialize(deserializer)?;
+        let mut value = if WHOLE { Value::deserialize(deserializer)? } else { Slim::Object.deserialize(deserializer)? };
         let text = |path| value.at(path).as_str().map(ToOwned::to_owned);
         let meta = ObjectMeta {
             name: text("/metadata/name"),
@@ -46,13 +90,13 @@ impl<'de> Deserialize<'de> for Object {
     }
 }
 
-impl Serialize for Object {
+impl<const WHOLE: bool> Serialize for Object<WHOLE> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.value.serialize(serializer)
     }
 }
 
-impl Resource for Object {
+impl<const WHOLE: bool> Resource for Object<WHOLE> {
     type DynamicType = ApiResource;
     type Scope = kube::core::DynamicResourceScope;
 
@@ -86,6 +130,10 @@ impl Resource for Object {
 }
 
 pub fn api(client: &Client, resource: &ApiResource, namespace: Option<&str>) -> Api<Object> {
+    api_of(client, resource, namespace)
+}
+
+fn api_of<const WHOLE: bool>(client: &Client, resource: &ApiResource, namespace: Option<&str>) -> Api<Object<WHOLE>> {
     match namespace {
         Some(namespace) => Api::namespaced_with(client.clone(), namespace, resource),
         None => Api::all_with(client.clone(), resource),
@@ -235,7 +283,7 @@ const BATCH: Duration = Duration::from_millis(150);
 
 /// One namespace, or the whole cluster.
 type Scope = Option<Arc<str>>;
-type Events = BoxStream<'static, (Scope, Result<Event<Object>, watcher::Error>)>;
+type Events = BoxStream<'static, (Scope, Result<Event<Object<false>>, watcher::Error>)>;
 
 fn events(client: &Client, kind: &Kind, query: &Query, namespace: Option<&str>) -> Events {
     let config = watcher::Config {
@@ -250,7 +298,7 @@ fn events(client: &Client, kind: &Kind, query: &Query, namespace: Option<&str>) 
         ..Default::default()
     };
     let scope: Option<Arc<str>> = namespace.map(Into::into);
-    start(api(client, &kind.api, namespace), config).default_backoff().map(move |e| (scope.clone(), e)).boxed()
+    start(api_of(client, &kind.api, namespace), config).default_backoff().map(move |e| (scope.clone(), e)).boxed()
 }
 
 pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Update> {
@@ -511,6 +559,18 @@ mod tests {
         assert!(!kept.has("pods") && kept.has("jobs"));
         kept.put("events".into(), Vec::new(), rows(KEPT_ROWS + 1, "a"));
         assert!(!kept.has("jobs") && kept.has("events"));
+    }
+
+    #[test]
+    fn a_list_skips_the_managed_fields() {
+        let mut object = json!({"kind": "Pod", "metadata": {"uid": "u", "managedFields": [{"manager": "m"}], "name": "a"}, "spec": {"managedFields": [1]}});
+        let text = object.to_string();
+        assert_eq!(serde_json::from_str::<Object>(&text).unwrap().value, object);
+        object["metadata"].as_object_mut().unwrap().shift_remove("managedFields");
+        let slim: Object<false> = serde_json::from_str(&text).unwrap();
+        assert_eq!((slim.value, slim.meta.uid.as_deref()), (object, Some("u")));
+        assert_eq!(serde_json::from_str::<Object<false>>("null").unwrap().value, json!({}));
+        assert_eq!(serde_json::from_str::<Object<false>>(r#"{"metadata": null}"#).unwrap().value, json!({"metadata": null}));
     }
 
     fn pod(name: &str, namespace: &str) -> Value {

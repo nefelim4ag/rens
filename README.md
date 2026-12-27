@@ -27,6 +27,12 @@ cargo t --locked
 cargo lint --locked
 ```
 
+Every push to `main`, pull request and release tag runs
+`cargo test --workspace --locked --profile ci` on macOS, Windows and Linux.
+The GPUI test renders the main window with a temporary profile, clicks the
+toolbar buttons and checks navigation between the catalog and preferences.
+It uses a headless window and does not check the GPU or native window manager.
+
 The default test run skips live cluster tests. The kind tests expect the
 `kind-rens-test` context in `~/.cache/rens-test/kubeconfig`. The tests in
 [`changes.rs`](crates/core/tests/changes.rs) modify that cluster.
@@ -42,7 +48,7 @@ to a Developer ID Application identity for distribution.
 The [release workflow](.github/workflows/release.yml) builds all three packages.
 Run it manually on a branch to test packaging without publishing. To publish,
 set the workspace version in `Cargo.toml`, update `Cargo.lock`, and push a
-matching tag such as `v0.1.0`. After all builds succeed, GitHub Actions creates
+matching tag such as `v0.1.0`. After all tests and builds succeed, GitHub Actions creates
 the release with the three packages and their SHA-256 checksums.
 
 ## Settings

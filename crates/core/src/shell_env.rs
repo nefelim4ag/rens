@@ -95,4 +95,12 @@ mod tests {
         assert!(load(Some("/bin/sh")).await.unwrap().contains_key("PATH"));
         assert!(load(Some("/no/such/shell")).await.is_err());
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn inherits_the_windows_search_path() {
+        let env = load(None).await.unwrap();
+        assert_eq!(env["PATH"], std::env::var("PATH").unwrap());
+        assert_eq!(env.keys().filter(|k| k.eq_ignore_ascii_case("PATH")).count(), 1);
+    }
 }

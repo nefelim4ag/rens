@@ -184,6 +184,12 @@ mod tests {
 
     #[test]
     fn finds_the_version_of_the_cluster() {
+        if cfg!(windows) {
+            // Windows uses tools installed on PATH. The manifest contains no Windows downloads.
+            assert!(pins().next().is_none());
+            assert!(kubectl_for("v1.35.2").is_none());
+            return;
+        }
         let of = |version: &str| kubectl_for(version).map(|p| p.version);
         assert_eq!(of("v1.35.2"), Some("1.35.12"));
         assert_eq!(of("v1.30.1-eks-abc"), Some("1.30.14"));

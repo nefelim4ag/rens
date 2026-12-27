@@ -48,6 +48,25 @@ pub fn store(cx: &App) -> Entity<Store> {
     cx.global::<Handle>().0.clone()
 }
 
+/// Render the real views without starting a login shell or scanning the user's kubeconfigs.
+#[cfg(test)]
+pub fn init_test_profile(folder: &Path, cx: &mut App) {
+    let path = folder.join("state.json");
+    let (mut state, _) = State::load(&path, &folder.join("empty")).unwrap();
+    state.preferences.sync_kubeconfig_entries.clear();
+    let handle = cx.new(|_| Store {
+        state,
+        themes: Rc::new(Themes::read(&themes_beside(&path))),
+        path,
+        entries: Vec::new(),
+        notes: Vec::new(),
+        env: Task::ready(Ok(Arc::new(Env::new()))).shared(),
+        save: None,
+        _sync: Task::ready(()),
+    });
+    cx.set_global(Handle(handle));
+}
+
 /// Reads the saved state. An error means that the file is damaged, and the app must not write over it.
 pub fn init(cx: &mut App) -> Result<()> {
     let path = std::env::var_os("RENS_STATE").map_or_else(|| state::app_folder("Rens").join("state.json"), PathBuf::from);

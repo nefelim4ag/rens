@@ -333,6 +333,23 @@ mod tests {
     use crate::files::tests::TempDir;
     use crate::kubeconfig;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_uses_the_cluster_and_finds_executables() {
+        let dir = TempDir::new("shell");
+        let tools = dir.0.join("program files");
+        std::fs::create_dir_all(&tools).unwrap();
+        let kubectl = tools.join("kubectl.exe");
+        std::fs::write(&kubectl, b"").unwrap();
+        let env = Env::from([("PATH".into(), std::env::var("PATH").unwrap())]);
+        let cli = Cli::with(&Kubeconfig::default(), kubectl.clone(), None, env.clone(), env).unwrap();
+        let (args, env) = cli.shell("cmd.exe").unwrap();
+        assert!(args.is_empty());
+        assert_eq!(find("kubectl", &env), Some(kubectl));
+        assert_eq!(env["KUBECONFIG"], cli.kubeconfig.display().to_string());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_shell_keeps_the_cluster() {
         let dir = TempDir::new("shell");
@@ -384,8 +401,11 @@ contexts:
         let cli = Cli::new(&kubeconfig::read(&path).unwrap(), &path, "one", &settings, &Preferences::default(), &env, &Loaded::default()).unwrap();
         let own = std::fs::read_to_string(&cli.kubeconfig).unwrap();
         assert!(own.contains("s3cret") && !own.contains("other-secret") && !own.contains("https://two"), "{own}");
-        assert!(own.contains(&dir.0.join("ca.crt").display().to_string()) && own.contains("http://127.0.0.1:1") && own.contains(r#""current-context":"one""#), "{own}");
-        assert!(own.contains(&dir.0.join("./bin/login").display().to_string()), "{own}");
+        let parsed: Value = serde_json::from_str(&own).unwrap();
+        assert_eq!(parsed["clusters"][0]["cluster"]["certificate-authority"], dir.0.join("ca.crt").display().to_string());
+        assert_eq!(parsed["clusters"][0]["cluster"]["proxy-url"], "http://127.0.0.1:1");
+        assert_eq!(parsed["current-context"], "one");
+        assert_eq!(parsed["users"][0]["user"]["exec"]["command"], dir.0.join("./bin/login").display().to_string());
         assert_eq!(cli.namespace, "n");
         assert_eq!(cli.env["KUBECONFIG"], cli.kubeconfig.display().to_string());
         #[cfg(unix)]

@@ -610,9 +610,6 @@ impl Shell {
             .pl(px(HOTBAR_WIDTH + 16.).max(gpui_kit::px(80.)))
             .pr(px(16.))
             .bg(p.layout_background)
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                if event.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
-            })
             .child(ui::icon_button("home", "home", "Catalog", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Catalog, window, cx))).test_support())
             .child(
                 ui::icon_button("back", "arrow_back", "Back", ui::ICON, cx)
@@ -626,7 +623,9 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.step(false, window, cx)))
                     .test_support(),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+            }))
             .child(ui::icon_button("terminals", "terminal", "Terminal", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Terminal, window, cx))).test_support())
             .child(ui::icon_button("preferences", "settings", "Preferences", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Preferences, window, cx))).test_support())
     }
@@ -766,6 +765,35 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+    use super::{Page, Shell};
+
+    #[gpui_kit::test]
+    fn catalog_preferences_and_history(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::store::init_test_profile(profile.path(), cx);
+            crate::theme::load(&crate::store::store(cx).read(cx).state.preferences.clone(), "", cx).unwrap();
+        });
+        let mut shell = None;
+        let window = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| Shell::new(window, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(shell.read(cx).page == Page::Catalog);
+            for (button, page) in [("preferences", Page::Preferences), ("back", Page::Catalog), ("forward", Page::Preferences), ("home", Page::Catalog)] {
+                assert!(window.find(button).visible());
+                window.click(button, cx);
+                assert!(shell.read(cx).page == page, "navigation failed after clicking {button}");
+            }
+        }).unwrap();
+    }
 
     #[test]
     fn a_sleep_is_seen() {

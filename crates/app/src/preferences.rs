@@ -755,7 +755,9 @@ mod tests {
     #[test]
     fn a_wrong_text_changes_nothing() {
         let mut p = Preferences::default();
-        for (ix, good, bad) in [(PROXY, "socks5://x:1", "x:1"), (PODS, "100", "101"), (EDITOR_SIZE, "14.5", "NaN"), (FOLDER, "/tmp", "/no/such")] {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        for (ix, good, bad) in [(PROXY, "socks5://x:1", "x:1"), (PODS, "100", "101"), (EDITOR_SIZE, "14.5", "NaN"), (FOLDER, dir.path().to_str().unwrap(), missing.to_str().unwrap())] {
             let field = &FIELDS[ix];
             assert!((field.write)(&mut p, good), "{good}");
             assert!(!(field.write)(&mut p, bad), "{bad}");

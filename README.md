@@ -1,9 +1,77 @@
+<div align="center">
+
+<img src="assets/app/rens.png" alt="Rens icon: a rusted letter R in a ship's wheel" width="160">
+
 # Rens
 
-Rens is a native Kubernetes desktop app written in Rust. Browse cluster resources,
-edit manifests, stream logs, open terminals and manage Helm releases.
+**A native Kubernetes desktop app. The Freelens experience, written in Rust.**
 
-## Downloads
+[![Release](https://img.shields.io/github/v/release/rvvg/rens)](https://github.com/rvvg/rens/releases/latest)
+[![Tests](https://github.com/rvvg/rens/actions/workflows/release.yml/badge.svg?branch=develop)](https://github.com/rvvg/rens/actions/workflows/release.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+[Download](#download) · [Features](#features) · [Rens and Freelens](#rens-and-freelens) · [Contributing](CONTRIBUTING.md)
+
+</div>
+
+![The pod list of a cluster with CPU, memory, age and status](docs/images/pods.png)
+
+## Why Rens exists
+
+I have used Lens and its forks for many years. I like the way they show a cluster,
+but I never liked how much memory and CPU they use.
+
+I wanted the same tool as a native app. Now that dream has come true:
+Freelens is rewritten in Rust.
+
+## Features
+
+- **Resources:** lists and details for workloads, configuration, network, storage, access control and custom resources. Search, sort, filter by namespace and act on many rows at once.
+- **Editing:** YAML editor, templates for new resources, and forms for ConfigMap and Secret values. If somebody else changes the same field, Rens asks before it replaces their value.
+- **Logs:** follow, search, timestamps, previous containers, and one tab for all pods of a workload.
+- **Terminals:** cluster shell, pod shell, attach, debug containers and node shell.
+- **Operations:** scale, restart, cordon, drain, trigger a CronJob and forward ports.
+- **Metrics:** charts and overviews from Prometheus or metrics-server.
+- **Helm:** repositories, charts, installation, upgrades and rollbacks.
+- **Connection loss:** a status bar shows the error and the time of the next attempt. Lists, logs and port forwarding resume without a restart.
+- **Appearance:** the Freelens themes, your own themes, accent colors and zoom.
+
+![The cluster overview with CPU, memory and pod usage](docs/images/overview.png)
+
+## Rens and Freelens
+
+Rens keeps the layout, the themes and the keyboard shortcuts of
+[Freelens](https://github.com/freelensapp/freelens). The code is new.
+
+| | Rens | Freelens 2.2.0 |
+| --- | --- | --- |
+| Technology | Rust and [GPUI](https://www.gpui.rs), drawn on the GPU | TypeScript, React and Electron |
+| Memory, see the note | 78 to 92 MB | about 554 MB in five processes |
+| Size on disk, macOS | 33 MB | 587 MB, with `kubectl` and `helm` |
+| Connection to the cluster | Directly to the Kubernetes API | Through a local proxy program |
+| `kubectl` and `helm` | Uses the programs in `PATH`, or downloads them where supported | Included |
+| Lost connection | Status bar with a countdown and `Try now` | No such bar |
+| Somebody else changed the same field | Shows both versions and asks | Sends your change without a question |
+| Extensions and marketplace | No | Yes |
+| Editor minimap | No | Yes |
+| Platforms | macOS arm64, Windows x64, Linux x64 | macOS, Windows and Linux, each on x64 and arm64 |
+
+**Note about memory:** both apps ran on the same M1 Max, but not with the same load.
+Rens had one test cluster with 13 to 30 pods. Freelens had real clusters open.
+Read the numbers as an indication, not as a benchmark. [The measurements](docs/benchmark.md)
+describe each case.
+
+Rens is a young project. Most tests ran on macOS with a local kind cluster.
+The Windows and Linux builds pass the automated tests, but nobody has checked their
+windows by hand yet. The [feature checklist](docs/parity.md) lists each feature, its test
+status and every known difference.
+
+### Move from Freelens
+
+On its first start, Rens imports your clusters, hotbars, favorites and settings from Freelens.
+It only reads the Freelens files, so you can keep both apps.
+
+## Download
 
 Download a package and `SHA256SUMS` from [GitHub Releases](https://github.com/rvvg/rens/releases).
 
@@ -22,7 +90,26 @@ install -Dm644 rens.png ~/.local/share/icons/hicolor/1024x1024/apps/rens.png
 install -Dm644 rens.desktop ~/.local/share/applications/rens.desktop
 ```
 
-## Run and test
+## Settings
+
+Rens stores its settings in `state.json`:
+
+| Platform | Folder |
+| --- | --- |
+| macOS | `~/Library/Application Support/Rens` |
+| Windows | `%APPDATA%\Rens` |
+| Linux | `$XDG_CONFIG_HOME/Rens`, or `~/.config/Rens` |
+
+To use another profile, set `RENS_STATE` to the full path of its `state.json` before
+you start Rens. Rens reads and writes that file in place. It looks for the `themes`
+and `kubeconfigs` directories alongside it.
+
+Local terminals use the shell selected in Preferences. With that field empty,
+Rens uses `$SHELL` on macOS and Linux. If the executable is missing, Rens
+checks the account's login shell and falls back to `/bin/sh`. Windows uses
+`COMSPEC`. No particular Unix shell needs to be installed beyond the system shell.
+
+## Development
 
 Use a Rust toolchain that supports the 2024 edition. From the workspace root,
 run `cargo run --locked -p rens` to launch the app.
@@ -46,34 +133,29 @@ The default test run skips live cluster tests. The kind tests expect the
 `kind-rens-test` context in `~/.cache/rens-test/kubeconfig`. The tests in
 [`changes.rs`](crates/core/tests/changes.rs) modify that cluster.
 
-## Package for macOS
+### Package for macOS
 
 Run [`scripts/bundle.sh`](scripts/bundle.sh) to build `target/Rens.app` and
 `target/Rens.dmg`. The script signs the app locally by default. Set `SIGN`
 to a Developer ID Application identity for distribution.
 
-## Release builds
+### Release builds
 
 The [release workflow](.github/workflows/release.yml) builds all three packages.
 Only a pushed version tag on `main` publishes a release. A pull request to `main`
 builds the packages without publishing them, and so does a manual run on a branch.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branches and the release steps.
 
-## Settings
+## License
 
-Local terminals use the shell selected in Preferences. With that field empty,
-Rens uses `$SHELL` on macOS and Linux. If the executable is missing, Rens
-checks the account's login shell and falls back to `/bin/sh`. Windows uses
-`COMSPEC`. No particular Unix shell needs to be installed beyond the system shell.
+Rens is under the [Apache License 2.0](LICENSE). You can use, change and distribute it.
+If you distribute Rens or a modified version, the license requires you to:
 
-On macOS, Rens stores settings in
-`~/Library/Application Support/Rens/state.json`. To reuse an existing profile,
-set `RENS_STATE` to the full path of its `state.json` before launching Rens.
-Rens reads and writes that file in place. It looks for the `themes` and
-`kubeconfigs` directories alongside it.
+- include a copy of the license,
+- keep the copyright notices and the attribution in [`NOTICE`](NOTICE), which names this repository as the original source,
+- mark the files that you changed.
 
-## Documentation
+Rens contains themes, icons, templates and Prometheus queries from Freelens under the
+MIT License. [`NOTICE`](NOTICE) lists them with the fonts and their licenses.
 
-- [Feature parity with Freelens](docs/parity.md)
-- [Performance measurements](docs/benchmark.md)
-- [Third-party assets and licenses](NOTICE)
+Rens is an independent project. The Freelens and Lens projects do not maintain or endorse it.

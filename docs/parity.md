@@ -53,7 +53,7 @@
 - [x] Daemon Sets (`workload_daemonsets`): Name, Namespace, Desired, Current, Ready, Updated, Available, Node Selector, Age
 - [x] Deployments (`workload_deployments`): Name, Namespace, Replicas, Ready, Desired, Updated, Available, Age, Conditions
 - [x] Jobs (`workload_jobs`): Name, Namespace, Resumed, Status, Succeeded, Completions, Parallelism, Duration, Age
-- [~] Pods (`workloads_pods`): Name, (warning), Namespace, Containers, CPU, Memory, Restarts, Controlled By, Node, IP, Ports, QoS, Age, Status, (logs). CPU и Memory пусты до M3, логи в M2
+- [~] Pods (`workloads_pods`): Name, (warning), Namespace, Containers, CPU, Memory, Restarts, Controlled By, Node, IP, Ports, QoS, Age, Status, (logs). CPU и Memory пусты до M3
 - [x] Replica Sets (`workload_replicasets`): Name, Namespace, Desired, Current, Ready, Age
 - [x] Replication Controllers (`workload_replication_controllers`): Name, Namespace, Desired, Current, Ready, Selector
 - [x] Stateful Sets (`workload_statefulsets`): Name, Namespace, Ready, Desired, Age
@@ -61,7 +61,6 @@
 Отличия:
 
 - Freelens меняет местами колонки Desired и Current у Replication Controllers. Здесь порядок верный.
-- Массовый выбор работает, но действий для него пока нет. Они появятся в M2.
 
 ## Панель подробностей
 
@@ -105,7 +104,7 @@
 - [~] pod-details-topology-spread-constraints
 - [~] pod-disruption-budgets-details
 - [~] pod-security-policy-details
-- [ ] port-forward-details
+- [-] port-forward-details. Щелчок по строке открывает объект, потому что в панели Freelens те же поля, что в строке
 - [~] priority-classes-details
 - [ ] release-details
 - [ ] release-details-content
@@ -138,7 +137,7 @@
 - Расписание CronJob словами.
 - Токены ServiceAccount.
 - Значения ConfigMap в переменных окружения и ключи `envFrom`. Панель показывает ссылку.
-- Графики метрик (M3) и элементы управления: ползунок реплик, правка привязок, debug-контейнеры (M2).
+- Графики метрик (M3) и элементы управления: ползунок реплик, правка привязок.
 
 Отличия:
 
@@ -148,31 +147,40 @@
 
 ## Действия над объектами
 
-- [ ] Edit
-- [ ] Delete (и force delete, finalizers)
-- [ ] Массовое удаление
-- [ ] Pod: Shell, Attach, Logs, Debug
-- [ ] Workload: Logs, Scale, Restart
-- [ ] Deployment: Rollback
-- [ ] ReplicaSet: Scale
-- [ ] Job: Suspend/Resume
-- [ ] CronJob: Trigger, Suspend, Resume
-- [ ] Node: Shell, Cordon, Uncordon, Drain, Stop draining
-- [ ] ServiceAccount: Kubeconfig
-- [ ] StorageClass: Set as default
-- [ ] Service/Pod port: Start, Stop, Open port-forward
-- [ ] Secret: показ и правка значений
-- [ ] ConfigMap: правка значений
+Все действия проверены через интерфейс на кластере kind.
+
+- [x] Edit
+- [x] Delete, force delete, снятие finalizers
+- [x] Массовое удаление
+- [x] Pod: Shell, Attach, Logs, Debug
+- [x] Workload: Logs, Scale, Restart
+- [-] Deployment: Rollback. В Freelens 2.2.0 этого действия нет, есть только откат релиза Helm (M4)
+- [x] ReplicaSet: Scale
+- [x] Job: Logs, Suspend, Resume
+- [x] CronJob: Trigger, Suspend, Resume
+- [~] Node: Shell, Cordon, Uncordon, Drain. Нет «Stop draining»: чтобы остановить drain, закройте его вкладку
+- [x] ServiceAccount: Kubeconfig. Нужен секрет с токеном, как в Freelens. `current-context` указывает на существующий контекст, в Freelens нет
+- [x] IngressClass: Set as default
+- [x] Service/Pod port: Start, Stop, Open port-forward. Открытие браузера не проверено
+- [x] Secret: показ и правка значений
+- [x] ConfigMap: правка значений. Значения больше 50 000 байт и двоичные только для чтения
 
 ## Dock
 
-- [ ] Terminal (kubectl shell кластера)
-- [ ] Logs: контейнер, timestamps, previous, follow, поиск, скачивание, несколько pod
-- [ ] Create resource с шаблонами
-- [ ] Edit resource: managed fields, sort keys, Save / Save & Close
+- [x] Terminal (kubectl shell кластера)
+- [~] Logs: контейнер, timestamps, previous, follow, поиск, скачивание, несколько pod. Запись файла проверена тестом, системный диалог нет
+- [x] Create resource с шаблонами
+- [x] Edit resource: managed fields, sort keys, Save / Save & Close
 - [ ] Install chart
 - [ ] Upgrade chart
-- [ ] Полный экран, сворачивание, переименование и закрытие вкладок
+- [~] Полный экран, сворачивание, изменение высоты и закрытие вкладок. Сворачивание на экране не проверено
+
+Отличия:
+
+- Терминал не передаёт мышь программам и не поддерживает ввод через IME.
+- Shell в контейнерах Windows не поддерживается.
+- Лог выделяется целыми строками.
+- Логи workload читаются не более чем из 20 подов. Настройка появится в M5.
 
 ## Палитра команд
 
@@ -277,7 +285,7 @@
 
 - [~] Каталог: категории, поиск, меню сущности, добавление в хотбар. Есть только категория Clusters
 - [ ] Weblinks
-- [~] Добавление кластера из текста и файлов
+- [x] Добавление кластера из текста и файлов
 - [x] Синхронизация kubeconfig
 - [~] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие. Нет автоскрытия
 - [ ] Welcome
@@ -288,8 +296,8 @@
 - [~] Уведомления
 - [ ] Обзор кластера
 - [ ] Обзор workloads
-- [ ] Port Forwarding
+- [x] Port Forwarding
 - [ ] Helm: Charts, Releases
-- [ ] Автономный терминал
+- [x] Автономный терминал. Открывается кнопкой справа в верхней панели
 - [ ] Трей
 - [x] Импорт данных Freelens

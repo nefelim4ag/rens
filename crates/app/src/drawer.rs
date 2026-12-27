@@ -6,16 +6,25 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use k8r_core::actions::run;
 use k8r_core::cluster::{ApiResource, Cluster};
-use k8r_core::details::{self, Detail, Part, Related};
+use k8r_core::details::{self, Detail, Part, Port, Related};
 use k8r_core::kinds::Kind;
 use k8r_core::model::{ObjectRef, Row, Tone};
 use k8r_core::watch::{self, Query, Update};
-use k8r_core::{format, json::Json};
+use k8r_core::{format, json::Json, menu};
 use serde_json::Value;
 
+use crate::act::container_item;
+use crate::dock::Dock;
+use crate::forwards;
 use crate::list::{ListEvent, brick, now, render_cell};
 use crate::theme::{pal, tone};
 use crate::ui;
@@ -25,9 +34,21 @@ const RELATED_ROWS: usize = 200;
 /// A longer text would make each frame slow.
 const TEXT_LIMIT: usize = 50_000;
 
+/// A value of a config map or of a secret that the user can change.
+struct Field {
+    state: Entity<TextareaState>,
+    /// The value in the cluster.
+    saved: String,
+}
+
 pub struct Drawer {
     pub target: ObjectRef,
+    dock: Entity<Dock>,
     cluster: Arc<Cluster>,
+    object: Rc<Value>,
+    /// By the key of the value. The text of the user stays when the object changes.
+    fields: HashMap<String, Field>,
+    saving: bool,
     uid: String,
     details: Rc<Vec<Detail>>,
     /// Open folds and secrets, by their place in the panel.
@@ -37,6 +58,7 @@ pub struct Drawer {
     note: Option<SharedString>,
     scroll: ScrollHandle,
     _watch: Task<()>,
+    _forwards: Subscription,
 }
 
 struct RelatedList {
@@ -51,18 +73,24 @@ impl EventEmitter<ListEvent> for Drawer {}
 
 impl Drawer {
     /// `resource` is the API of the target.
-    pub fn new(cluster: Arc<Cluster>, target: ObjectRef, resource: ApiResource, cx: &mut Context<Self>) -> Self {
+    pub fn new(dock: Entity<Dock>, cluster: Arc<Cluster>, target: ObjectRef, resource: ApiResource, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut object = watch::object(cluster.client.clone(), resource, target.namespace.as_deref().map(Into::into), target.name.to_string());
-        let _watch = cx.spawn(async move |this, cx| {
+        let _watch = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = object.updates.next().await {
-                if this.update(cx, |this, cx| this.show(update, cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| this.show(update, window, cx)).is_err() {
                     return;
                 }
             }
         });
+        // The buttons of the ports show which ones are forwarded.
+        let _forwards = cx.observe(&dock, |_, _, cx| cx.notify());
         Self {
             target,
+            dock,
             cluster,
+            object: Rc::default(),
+            fields: HashMap::new(),
+            saving: false,
             uid: String::new(),
             details: Rc::default(),
             open: HashSet::new(),
@@ -70,15 +98,18 @@ impl Drawer {
             note: Some("Loading ...".into()),
             scroll: ScrollHandle::new(),
             _watch,
+            _forwards,
         }
     }
 
-    fn show(&mut self, update: Result<Option<Value>, String>, cx: &mut Context<Self>) {
+    fn show(&mut self, update: Result<Option<Value>, String>, window: &mut Window, cx: &mut Context<Self>) {
         match update {
             Ok(Some(object)) => {
                 self.uid = object.str("/metadata/uid").to_owned();
                 self.details = Rc::new(details::of(&object));
+                self.object = Rc::new(object);
                 self.note = None;
+                self.fill_fields(window, cx);
                 self.follow_related(cx);
             }
             // The last known state stays on the screen.
@@ -86,6 +117,72 @@ impl Drawer {
             Err(error) => self.note = Some(error.into()),
         }
         cx.notify();
+    }
+
+    /// Makes a field for each value, and shows a value that changed in the cluster when the user has not touched it.
+    fn fill_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let details = self.details.clone();
+        let mut old = std::mem::take(&mut self.fields);
+        for (key, value) in details.iter().filter_map(value_of) {
+            let field = match old.remove(&key) {
+                Some(mut field) => {
+                    if field.saved != value {
+                        if *field.state.read(cx).value() == *field.saved {
+                            field.state.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                        }
+                        field.saved = value;
+                    }
+                    field
+                }
+                None => {
+                    let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 20).default_value(value.clone()));
+                    // The button for saving is active only after a change.
+                    cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                    Field { state, saved: value }
+                }
+            };
+            self.fields.insert(key, field);
+        }
+    }
+
+    fn changed_fields(&self, cx: &App) -> Vec<(String, String)> {
+        let changed = |(key, field): (&String, &Field)| {
+            let text = field.state.read(cx).value().to_string();
+            (text != field.saved).then(|| (key.clone(), text))
+        };
+        self.fields.iter().filter_map(changed).collect()
+    }
+
+    fn save_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (values, Some(target)) = (self.changed_fields(cx), self.dock.read(cx).target(&self.object)) else { return };
+        if values.is_empty() || self.saving {
+            return;
+        }
+        self.saving = true;
+        cx.notify();
+        let sent = values.clone();
+        let work = run(async move { target.set_data(&sent).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            // The panel can be closed before the answer comes.
+            _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                let note = match result {
+                    Ok(()) => {
+                        for (key, value) in values {
+                            if let Some(field) = this.fields.get_mut(&key) {
+                                field.saved = value;
+                            }
+                        }
+                        Notification::success(format!("{} successfully updated.", this.target.kind))
+                    }
+                    Err(error) => Notification::error(error.to_string()),
+                };
+                window.push_notification(note, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Starts a watcher for each new list. A change of the object keeps the lists that stay the same.
@@ -152,7 +249,17 @@ impl Drawer {
     }
 
     fn render_details(&self, list: &[Detail], path: &str, now: i64, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        list.iter().enumerate().map(|(ix, detail)| self.render_detail(detail, format!("{path}/{ix}"), now, cx)).collect()
+        let last_value = list.iter().rposition(|d| value_of(d).is_some());
+        let mut out = Vec::new();
+        for (ix, detail) in list.iter().enumerate() {
+            out.push(self.render_detail(detail, format!("{path}/{ix}"), now, cx));
+            if last_value == Some(ix) {
+                let changed = !self.saving && !self.changed_fields(cx).is_empty();
+                let save = Button::new("save-values").primary().label("Save").disabled(!changed).on_click(cx.listener(|this, _, window, cx| this.save_fields(window, cx)));
+                out.push(div().flex().py(px(8.)).child(save).into_any_element());
+            }
+        }
+        out
     }
 
     fn render_detail(&self, detail: &Detail, id: String, now: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -191,18 +298,22 @@ impl Drawer {
                 table.into_any_element()
             }
             Detail::Code(name, text, _) | Detail::ConfigValue { key: name, value: text } => {
-                div().py(px(8.)).child(div().pb(px(4.)).child(name.clone())).child(text_block(text, cx)).into_any_element()
+                let field = if matches!(detail, Detail::ConfigValue { .. }) { self.fields.get(name) } else { None };
+                let body = field.map_or_else(|| text_block(text, cx).into_any_element(), |f| field_input(&f.state).into_any_element());
+                div().py(px(8.)).child(div().pb(px(4.)).child(name.clone())).child(body).into_any_element()
             }
             Detail::SecretValue { key, base64 } => {
                 let shown = self.open.contains(&id);
                 let decoded = if shown { details::decode(base64) } else { None };
                 let text = if shown { decoded.unwrap_or_else(|| base64.clone()) } else { "•".repeat(12) };
+                let field = self.fields.get(key).filter(|_| shown);
+                let body = field.map_or_else(|| text_block(&text, cx).into_any_element(), |f| field_input(&f.state).into_any_element());
                 let (icon, tip) = if shown { ("visibility_off", "Hide") } else { ("visibility", "Show") };
                 div()
                     .py(px(8.))
                     .child(div().pb(px(4.)).child(key.clone()))
                     .child(
-                        div().flex().items_start().gap(px(8.)).child(div().flex_1().min_w_0().child(text_block(&text, cx))).child(
+                        div().flex().items_start().gap(px(8.)).child(div().flex_1().min_w_0().child(body)).child(
                             ui::icon_button(SharedString::from(id.clone()), icon, tip, ui::ICON_SMALL, cx)
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
                                 .test_support(),
@@ -280,7 +391,7 @@ impl Drawer {
                     link(key, url.clone(), p.primary).on_click(move |_, _, cx| cx.open_url(&target)).into_any_element()
                 }
                 Part::Time(at) => div().child(format!("{} ago ({})", format::age(now - at), format::local_time(*at))).into_any_element(),
-                Part::Port(port) => div().child(port.label.clone()).into_any_element(),
+                Part::Port(port) => self.render_port(port, key, cx),
                 Part::LineBreak => div().w_full().into_any_element(),
             }
         };
@@ -289,6 +400,82 @@ impl Drawer {
             return div().child("—").into_any_element();
         }
         div().flex().flex_wrap().gap_x(px(8.)).gap_y(px(4.)).children(children).into_any_element()
+    }
+
+    /// A click on the port opens it in the browser. The button makes or ends its forward.
+    fn render_port(&self, port: &Port, id: SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let new = forwards::of_port(port);
+        let key = forwards::key(&new);
+        let known = self.dock.read(cx).forward(&key, cx);
+        let title = match &known {
+            Some((_, true)) => "Stop/Remove",
+            Some((_, false)) => "Remove",
+            None => "Forward...",
+        };
+        let (open, dock, primary) = (known.clone(), self.dock.clone(), pal(cx).primary);
+        let (own, other) = (new.clone(), dock.clone());
+        let button = Button::new(SharedString::from(format!("{id}-forward"))).primary().xsmall().label(title).on_click(move |_, window, cx| {
+            other.update(cx, |dock, cx| match &known {
+                Some(_) => dock.remove_forward(&key, cx),
+                None => dock.forward_dialog(own.clone(), window, cx),
+            });
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                link(id, port.label.clone(), primary)
+                    .on_click(move |_, window, cx| {
+                        dock.update(cx, |dock, cx| match &open {
+                            Some((forward, true)) => dock.open_forward(&forwards::key(forward), cx),
+                            Some((forward, false)) => dock.start_forward(forward.clone(), true, window, cx),
+                            None => dock.start_forward(new.clone(), true, window, cx),
+                        });
+                    })
+                    .test_support(),
+            )
+            .child(button)
+            .into_any_element()
+    }
+
+    /// The actions of the object as icons in the head of the panel.
+    fn render_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.object.is_null() {
+            return Vec::new();
+        }
+        let this = cx.entity().downgrade();
+        let act = |action: menu::Action| {
+            let this = this.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                // The panel can be closed while a menu is open.
+                _ = this.update(cx, |this, cx| {
+                    this.dock.update(cx, |dock, cx| dock.act(&this.object, action.clone(), window, cx));
+                    cx.emit(ListEvent::Close);
+                });
+            }
+        };
+        let mut out = Vec::new();
+        for item in menu::items(&self.object) {
+            let id = SharedString::from(format!("act-{}", item.title));
+            if item.containers.len() < 2 {
+                let icon = div().id(id).cursor_pointer().role(Role::Button).aria_label(item.title).child(ui::glyph(item.icon, ui::ICON));
+                let tip = move |window: &mut Window, cx: &mut App| gpui_kit::component::tooltip::Tooltip::new(item.title).build(window, cx);
+                out.push(icon.tooltip(tip).on_click(act(item.action)).test_support().into_any_element());
+                continue;
+            }
+            let lines: Vec<_> = item.containers.into_iter().map(|(title, state, action)| (title, state, std::rc::Rc::new(act(action)))).collect();
+            let button = Button::new(id).ghost().compact().accessibility_label(item.title).tooltip(item.title).child(div().text_color(pal(cx).drawer_title_text).child(ui::glyph(item.icon, ui::ICON)));
+            let menu = button.dropdown_menu(move |mut menu, _, _| {
+                for (title, state, act) in &lines {
+                    let act = act.clone();
+                    menu = menu.item(container_item(title.clone(), state.clone()).on_click(move |event, window, cx| act(event, window, cx)));
+                }
+                menu
+            });
+            out.push(menu.into_any_element());
+        }
+        out
     }
 
     fn render_related(&self, query: &Related, now: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -392,6 +579,20 @@ fn link(id: SharedString, text: String, color: Hsla) -> Stateful<Div> {
     div().id(id).cursor_pointer().role(Role::Link).aria_label(text.clone()).text_color(color).hover(|s| s.underline()).child(text)
 }
 
+/// The key and the text of a value that can be edited here. A binary or a very long one cannot.
+fn value_of(detail: &Detail) -> Option<(String, String)> {
+    let (key, value) = match detail {
+        Detail::ConfigValue { key, value } => (key, value.clone()),
+        Detail::SecretValue { key, base64 } => (key, details::decode(base64)?),
+        _ => return None,
+    };
+    (value.len() <= TEXT_LIMIT).then(|| (key.clone(), value))
+}
+
+fn field_input(state: &Entity<TextareaState>) -> Div {
+    div().font_family("RobotoMono Nerd Font").text_size(px(12.)).child(Textarea::new(state))
+}
+
 fn text_block(text: &str, cx: &App) -> Div {
     let p = pal(cx);
     let cut = text.char_indices().nth(TEXT_LIMIT).map(|(at, _)| at);
@@ -436,6 +637,7 @@ impl Render for Drawer {
                     .bg(p.blue)
                     .text_color(p.drawer_title_text)
                     .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(title))
+                    .children(self.render_actions(cx))
                     .child(
                         ui::icon_button("close-drawer", "close", "Close", ui::ICON, cx)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::Close)))

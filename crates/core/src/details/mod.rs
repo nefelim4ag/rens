@@ -179,5 +179,6 @@ pub fn of(object: &Value) -> Vec<Detail> {
 }
 
 mod kinds;
+pub use kinds::query;
 #[cfg(test)]
 mod tests;

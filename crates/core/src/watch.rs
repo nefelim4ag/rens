@@ -122,7 +122,7 @@ impl<T> Drop for Subscription<T> {
     }
 }
 
-fn subscribe<T: Send + 'static, F: Future<Output = ()> + Send + 'static>(run: impl FnOnce(mpsc::Sender<T>) -> F) -> Subscription<T> {
+pub(crate) fn subscribe<T: Send + 'static, F: Future<Output = ()> + Send + 'static>(run: impl FnOnce(mpsc::Sender<T>) -> F) -> Subscription<T> {
     let (sender, updates) = mpsc::channel(16);
     Subscription { updates, task: RUNTIME.spawn(run(sender)).abort_handle() }
 }

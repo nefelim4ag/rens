@@ -37,7 +37,13 @@ pub enum ListEvent {
     Follow(ObjectRef),
     Namespace(Arc<str>),
     Layout,
+    /// The user asks for the menu of a row, at this place of the window.
+    Menu(Arc<Row>, Point<Pixels>),
+    /// Delete the marked rows.
+    Remove(Vec<Arc<Row>>),
 }
+
+type Fill = Box<dyn Fn(&mut Row)>;
 
 /// The column whose edge is dragged.
 struct Resize(usize);
@@ -56,7 +62,7 @@ pub struct ListView {
     open: Option<Arc<str>>,
     loaded: bool,
     /// See `set_fill`.
-    fill: Option<Box<dyn Fn(&mut Row)>>,
+    fill: Option<Fill>,
     error: Option<SharedString>,
     /// Left edges and widths of the head cells in the last frame.
     edges: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
@@ -294,7 +300,7 @@ impl ListView {
         let p = pal(cx);
         let open = self.open.as_ref() == Some(&row.uid);
         let checked = self.selected.contains(&row.uid);
-        let (select_id, clicked) = (row.uid.clone(), row.clone());
+        let (select_id, clicked, pressed, asked) = (row.uid.clone(), row.clone(), row.clone(), row.clone());
         let hover = p.table_bgc_selected;
         Some(
             div()
@@ -315,6 +321,7 @@ impl ListView {
                     let event = if this.open.as_ref() == Some(&clicked.uid) { ListEvent::Close } else { ListEvent::Open(clicked.clone()) };
                     cx.emit(event);
                 }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |_, event: &MouseDownEvent, _, cx| cx.emit(ListEvent::Menu(pressed.clone(), event.position))))
                 .when(open, |el| el.child(div().absolute().left_0().top_0().w(px(4.)).h_full().bg(p.primary)))
                 .child(
                     div()
@@ -347,10 +354,54 @@ impl ListView {
                             self.cell_box(column).child(content)
                         }),
                 )
-                // The place of the menu of the head.
-                .child(div().flex_none().w(px(28.)))
+                .child(
+                    div().flex_none().w(px(28.)).flex().items_center().justify_center().child(
+                        // No tooltip here, because it would cover the menu.
+                        div()
+                            .id("row-menu")
+                            .role(Role::Button)
+                            .aria_label("Actions")
+                            .child(ui::material("more_vert", ui::ICON_SMALL))
+                            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(ListEvent::Menu(asked.clone(), event.position()));
+                            }))
+                            .test_support(),
+                    ),
+                )
                 .test_support(),
         )
+    }
+
+    /// The round button over the list, while rows are marked.
+    fn render_remove(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let count = self.selected.len();
+        let tip = SharedString::from(format!("Remove selected items ({count})"));
+        (count > 0).then(|| {
+            div()
+                .id("remove-selected")
+                .absolute()
+                .right(px(24.))
+                .bottom(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded_full()
+                .bg(pal(cx).color_error)
+                .text_color(white())
+                .shadow_lg()
+                .cursor_pointer()
+                .role(Role::Button)
+                .aria_label(tip.clone())
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let marked = this.selected.iter().filter_map(|uid| this.rows.get(uid)).cloned().collect();
+                    cx.emit(ListEvent::Remove(marked));
+                }))
+                .child(ui::material("remove", ui::ICON))
+                .test_support()
+        })
     }
 
     fn render_info(&self) -> String {
@@ -430,6 +481,7 @@ impl Render for ListView {
         };
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(p.content_color)
@@ -465,5 +517,6 @@ impl Render for ListView {
                 .flex_1()
                 .min_h_0(),
             )
+            .children(self.render_remove(cx))
     }
 }

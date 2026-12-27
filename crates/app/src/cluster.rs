@@ -7,6 +7,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
@@ -14,6 +15,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use k8r_core::actions::{Target, run};
 use k8r_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
 use k8r_core::kinds::{Kind, Menu, group_of};
 use k8r_core::kubeconfig::Entry;
@@ -21,7 +23,10 @@ use k8r_core::model::{Cell, ObjectRef, Row};
 use k8r_core::state::Favorite;
 use k8r_core::watch::{self, Query, Update};
 
+use crate::act;
+use crate::dock::{Dock, Link};
 use crate::drawer::Drawer;
+use crate::forwards;
 use crate::list::{Layout, ListEvent, ListView};
 use crate::store::store;
 use crate::theme::pal;
@@ -30,6 +35,9 @@ use crate::ui;
 const SIDEBAR_WIDTH: f32 = 200.;
 const FAVORITES: &str = "sidebar-item-favorites";
 const DRAWER_WIDTH: f32 = 725.;
+/// The page of the port-forwards. The API has no such kind.
+const FORWARDS: &str = "port-forwards";
+const FORWARDS_TITLE: &str = "Port Forwarding";
 
 enum Status {
     Connecting,
@@ -44,6 +52,10 @@ pub struct ClusterPane {
     /// `group/Kind` of the open list.
     page: String,
     list: Option<Entity<ListView>>,
+    /// The tabs under the list, while the cluster is connected.
+    dock: Option<Entity<Dock>>,
+    /// The open menu of a row and its place.
+    menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     drawer: Option<(Entity<Drawer>, Subscription)>,
     drawer_width: f32,
     namespaces: Entity<NamespaceFilter>,
@@ -55,6 +67,8 @@ pub struct ClusterPane {
     _extra: Task<()>,
     _subscriptions: Vec<Subscription>,
     _list_events: Option<Subscription>,
+    _dock: Option<Subscription>,
+    _menu: Task<()>,
 }
 
 struct ResizeSidebar;
@@ -99,6 +113,8 @@ impl ClusterPane {
             log: Vec::new(),
             page: if view.last_page.is_empty() { key("", "Pod") } else { view.last_page },
             list: None,
+            dock: None,
+            menu: None,
             drawer: None,
             drawer_width: DRAWER_WIDTH,
             namespaces,
@@ -109,6 +125,8 @@ impl ClusterPane {
             _extra: Task::ready(()),
             _subscriptions: vec![changed],
             _list_events: None,
+            _dock: None,
+            _menu: Task::ready(()),
         };
         this.connect(window, cx);
         this
@@ -123,6 +141,8 @@ impl ClusterPane {
         self.log.clear();
         self.list = None;
         self.drawer = None;
+        self.menu = None;
+        self.dock = None;
         self._watch = Task::ready(());
         let store = store(cx).read(cx);
         let (settings, env, entry) = (store.settings(&self.entry.id), store.env(), self.entry.clone());
@@ -154,7 +174,9 @@ impl ClusterPane {
                 match result {
                     Ok(cluster) => {
                         this.namespaces.update(cx, |filter, _| filter.all.clone_from(&cluster.namespaces));
-                        this.status = Status::Ready(Arc::new(cluster));
+                        let cluster = Arc::new(cluster);
+                        this.open_dock(Link { cluster: cluster.clone(), entry: this.entry.clone() }, window, cx);
+                        this.status = Status::Ready(cluster);
                         this.reopen(window, cx);
                     }
                     Err(error) => this.status = Status::Failed(error.into()),
@@ -162,6 +184,81 @@ impl ClusterPane {
                 cx.notify();
             });
         });
+    }
+
+    fn open_dock(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = cx.new(|cx| Dock::new(Some(link), cx));
+        dock.update(cx, |dock, cx| dock.restart_forwards(window, cx));
+        self._dock = Some(cx.observe(&dock, |this, _, cx| {
+            if this.page == FORWARDS {
+                this.show_forwards(cx);
+            }
+            cx.notify();
+        }));
+        self.dock = Some(dock);
+    }
+
+    fn open_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.layout(forwards::TABLE, cx);
+        let list = cx.new(|cx| ListView::new(FORWARDS_TITLE, forwards::columns(), layout, window, cx));
+        self._watch = Task::ready(());
+        self._extra = Task::ready(());
+        self._list_events = Some(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
+            this.on_list_event(forwards::TABLE, None, list, event, window, cx);
+        }));
+        self.list = Some(list);
+        self.show_forwards(cx);
+    }
+
+    fn show_forwards(&self, cx: &mut Context<Self>) {
+        let (Some(list), Some(dock)) = (&self.list, &self.dock) else { return };
+        let rows = dock.read(cx).forwards(cx).iter().map(|(f, active)| forwards::row(f, *active)).collect();
+        list.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
+    }
+
+    fn show_menu(&mut self, menu: Entity<PopupMenu>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&menu.focus_handle(cx), cx);
+        let closed = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        self.menu = Some((menu, at, closed));
+        cx.notify();
+    }
+
+    /// The menu depends on the state of the object, so the object is read first.
+    fn ask_menu(&mut self, target: Target, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let work = run(async move { target.get().await });
+        self._menu = cx.spawn_in(window, async move |this, cx| {
+            let object = work.await;
+            // The cluster can be disconnected before the answer comes.
+            _ = this.update_in(cx, |this, window, cx| match (object, &this.dock) {
+                (Ok(object), Some(dock)) => {
+                    let menu = act::popup(dock, object, window, cx);
+                    this.show_menu(menu, at, window, cx);
+                }
+                (Err(error), _) => window.push_notification(Notification::error(error.to_string()), cx),
+                (_, None) => {}
+            });
+        });
+    }
+
+    fn target_of(&self, api: &ApiResource, row: &Row) -> Option<Target> {
+        let Status::Ready(cluster) = &self.status else { return None };
+        Some(Target { client: cluster.client.clone(), api: api.clone(), namespace: row.namespace.as_deref().map(Into::into), name: row.name.to_string() })
+    }
+
+    /// Ends all programs of the cluster, because the app quits.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(dock) = &self.dock {
+            dock.update(cx, |dock, _| dock.stop());
+        }
+    }
+
+    pub fn check_forwards(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dock) = &self.dock {
+            dock.update(cx, |dock, cx| dock.check_forwards(window, cx));
+        }
     }
 
     fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -195,7 +292,9 @@ impl ClusterPane {
         let Status::Ready(cluster) = &self.status else { return };
         let cluster = cluster.clone();
         let (group, name) = page.split_once('/').unwrap_or(("", &page));
-        if let Some(kind) = cluster.kind(group, name).cloned() {
+        if page == FORWARDS {
+            self.open_forwards(window, cx);
+        } else if let Some(kind) = cluster.kind(group, name).cloned() {
             self.open_kind(&cluster, kind, window, cx);
         } else if let Some(custom) = cluster.custom.iter().find(|c| c.api.group == group && c.api.kind == name).cloned() {
             self._watch = cx.spawn_in(window, async move |this, cx| {
@@ -225,15 +324,17 @@ impl ClusterPane {
         cx.notify();
     }
 
-    fn open_kind(&mut self, cluster: &Cluster, kind: Arc<Kind>, window: &mut Window, cx: &mut Context<Self>) {
+    /// How the user arranged the list with this id.
+    fn layout(&self, table: &str, cx: &App) -> Layout {
         let store = store(cx).read(cx);
-        let (view, table) = (store.view(&self.entry.id), kind.table.to_string());
-        let toggled = store.state.preferences.hidden_table_columns.iter().find(|(t, _)| *t == table).map(|(_, c)| c.clone());
-        let layout = Layout {
-            sort: view.sort.get(&table).cloned(),
-            widths: view.widths.get(&table).cloned().unwrap_or_default(),
-            toggled: toggled.unwrap_or_default(),
-        };
+        let view = store.view(&self.entry.id);
+        let toggled = store.state.preferences.hidden_table_columns.iter().find(|(t, _)| t == table).map(|(_, c)| c.clone());
+        Layout { sort: view.sort.get(table).cloned(), widths: view.widths.get(table).cloned().unwrap_or_default(), toggled: toggled.unwrap_or_default() }
+    }
+
+    fn open_kind(&mut self, cluster: &Cluster, kind: Arc<Kind>, window: &mut Window, cx: &mut Context<Self>) {
+        let table = kind.table.to_string();
+        let layout = self.layout(&table, cx);
         let filters = kind.namespaced.then(|| self.namespaces.clone().into());
         let list = cx.new(|cx| {
             let mut list = ListView::new(kind.title.to_string(), kind.columns.to_vec().into(), layout, window, cx);
@@ -261,7 +362,7 @@ impl ClusterPane {
         });
         self._extra = if table == "storage_volume_claims" { self.follow_claims(cluster, query, &list, cx) } else { Task::ready(()) };
         self._list_events = Some(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
-            this.on_list_event(&table, &api, list, event, window, cx);
+            this.on_list_event(&table, Some(&api), list, event, window, cx);
         }));
         self.list = Some(list);
         cx.notify();
@@ -289,7 +390,7 @@ impl ClusterPane {
                     pods.remove(&uid);
                 }
                 pods.extend(rows.into_iter().map(|r| (r.uid.clone(), r)));
-                let mut names: BTreeMap<(Option<Arc<str>>, Arc<str>), Vec<Arc<str>>> = BTreeMap::new();
+                let mut names = BTreeMap::<_, Vec<_>>::new();
                 for pod in pods.values() {
                     for claim in &pod.claims {
                         names.entry((pod.namespace.clone(), claim.clone())).or_default().push(pod.name.clone());
@@ -309,10 +410,42 @@ impl ClusterPane {
         })
     }
 
-    fn on_list_event(&mut self, table: &str, api: &ApiResource, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// `api` is `None` in the list of the port-forwards.
+    fn on_list_event(&mut self, table: &str, api: Option<&ApiResource>, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            ListEvent::Menu(row, at) => match (api, &self.dock) {
+                (Some(api), _) => {
+                    if let Some(target) = self.target_of(api, row) {
+                        self.ask_menu(target, *at, window, cx);
+                    }
+                }
+                (None, Some(dock)) => {
+                    if let Some(menu) = forwards::popup(dock, &row.uid, window, cx) {
+                        self.show_menu(menu, *at, window, cx);
+                    }
+                }
+                (None, None) => {}
+            },
+            ListEvent::Remove(rows) => {
+                let Some(dock) = self.dock.clone() else { return };
+                if let Some(api) = api {
+                    let targets = rows.iter().filter_map(|row| self.target_of(api, row)).collect();
+                    dock.update(cx, |dock, cx| dock.remove_all(targets, window, cx));
+                } else {
+                    let keys = rows.iter().map(|r| r.uid.to_string()).collect();
+                    dock.update(cx, |dock, cx| dock.remove_forwards(keys, window, cx));
+                }
+            }
             ListEvent::Open(row) => {
                 list.update(cx, |list, cx| list.set_open(Some(row.uid.clone()), cx));
+                let Some(api) = api else {
+                    // A forward has no details of its own, so its object opens.
+                    let forward = self.dock.as_ref().and_then(|dock| dock.read(cx).forward(&row.uid, cx));
+                    if let Some((forward, _)) = forward {
+                        self.follow(&forwards::target(&forward), window, cx);
+                    }
+                    return;
+                };
                 let target = ObjectRef {
                     api_version: api.api_version.as_str().into(),
                     kind: api.kind.as_str().into(),
@@ -353,24 +486,23 @@ impl ClusterPane {
         if target.name.is_empty() {
             return self.navigate(key(group, &target.kind), window, cx);
         }
-        let custom = || cluster.custom.iter().map(|c| &c.api).find(|a| a.group == group && a.kind == *target.kind);
-        let Some(api) = cluster.kind(group, &target.kind).map(|k| &k.api).or_else(custom).cloned() else {
+        let (Some(api), Some(dock)) = (cluster.api(&target.api_version, &target.kind).cloned(), self.dock.clone()) else {
             return window.push_notification(Notification::error(format!("You may not list {} in this cluster, or it does not have this kind.", target.kind)), cx);
         };
-        let drawer = cx.new(|cx| Drawer::new(cluster.clone(), target.clone(), api, cx));
+        let drawer = cx.new(|cx| Drawer::new(dock, cluster.clone(), target.clone(), api, window, cx));
         let events = cx.subscribe_in(&drawer, window, |this, _, event, window, cx| match event {
             ListEvent::Close => this.close_drawer(cx),
             ListEvent::Follow(target) => this.follow(target, window, cx),
             ListEvent::Namespace(name) => {
                 this.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
             }
-            ListEvent::Open(_) | ListEvent::Layout => {}
+            ListEvent::Open(_) | ListEvent::Layout | ListEvent::Menu(..) | ListEvent::Remove(_) => {}
         });
         self.drawer = Some((drawer, events));
         cx.notify();
     }
 
-    fn close_drawer(&mut self, cx: &mut Context<Self>) {
+    pub fn close_drawer(&mut self, cx: &mut Context<Self>) {
         self.drawer = None;
         if let Some(list) = &self.list {
             list.update(cx, |list, cx| list.set_open(None, cx));
@@ -421,6 +553,9 @@ impl ClusterPane {
         ];
         for (order, menu, id, title, icon) in groups {
             let mut children = of(menu);
+            if menu == Menu::Network {
+                children.push(Child::page(FORWARDS.into(), FORWARDS_TITLE));
+            }
             if menu == Menu::Custom {
                 let mut last = "";
                 for custom in &cluster.custom {
@@ -486,7 +621,7 @@ impl ClusterPane {
     /// The kinds of the open group, above the list. A page without a group has no tabs.
     fn render_tabs(&self, cluster: &Cluster, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let page_of = |k: &Arc<Kind>| key(&k.api.group, &k.api.kind);
-        let menu = cluster.kinds.iter().find(|k| page_of(k) == self.page)?.menu;
+        let menu = if self.page == FORWARDS { Menu::Network } else { cluster.kinds.iter().find(|k| page_of(k) == self.page)?.menu };
         if matches!(menu, Menu::Top | Menu::Custom) {
             return None;
         }
@@ -496,8 +631,9 @@ impl ClusterPane {
             .kinds
             .iter()
             .filter(|k| k.menu == menu)
-            .map(|kind| {
-                let page = page_of(kind);
+            .map(|kind| (page_of(kind), SharedString::from(kind.title.to_string())))
+            .chain((menu == Menu::Network).then(|| (FORWARDS.into(), FORWARDS_TITLE.into())))
+            .map(|(page, title)| {
                 let current = page == self.page;
                 div()
                     .id(SharedString::from(format!("tab:{page}")))
@@ -508,10 +644,12 @@ impl ClusterPane {
                     .border_color(if current { line } else { transparent_black() })
                     .cursor_pointer()
                     .role(Role::Tab)
+                    .aria_label(title.clone())
                     .when(current, |el| el.text_color(active))
                     .hover(move |s| s.text_color(active).border_color(line))
                     .on_click(cx.listener(move |this, _, window, cx| this.navigate(page.clone(), window, cx)))
-                    .child(SharedString::from(kind.title.to_string()))
+                    .child(title)
+                    .test_support()
             })
             .collect();
         Some(div().id("tabs").flex().flex_none().h(px(34.)).overflow_x_scroll().bg(p.layout_tabs_background).children(tabs))
@@ -608,6 +746,9 @@ impl ClusterPane {
         let mut items = store(cx).read(cx).state.favorites.items.clone();
         items.sort_by_key(|f| f.order);
         let find = |f: Favorite| {
+            if f.id == FORWARDS || f.title == FORWARDS_TITLE {
+                return Some(Child::page(FORWARDS.into(), f.title));
+            }
             let built_in = cluster.kinds.iter().find(|k| key(&k.api.group, &k.api.kind) == f.id || k.title == f.title);
             let custom = || cluster.custom.iter().find(|c| key(&c.api.group, &c.api.kind) == f.id);
             let api = built_in.map(|k| &k.api).or_else(|| custom().map(|c| &c.api))?;
@@ -707,12 +848,24 @@ impl Render for ClusterPane {
                     }))
                     .child(self.render_sidebar(&cluster, cx))
                     .child(
-                        div().flex_1().min_w_0().h_full().flex().flex_col().children(self.render_tabs(&cluster, cx)).child(match &self.list {
-                            Some(list) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()),
-                            None => div().flex_1().p(px(16.)).children(self.log.last().cloned()),
-                        }),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .when(!self.dock.as_ref().is_some_and(|d| d.read(cx).is_full()), |el| {
+                                el.children(self.render_tabs(&cluster, cx)).child(match &self.list {
+                                    Some(list) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()),
+                                    None => div().flex_1().p(px(16.)).children(self.log.last().cloned()),
+                                })
+                            })
+                            .children(self.dock.clone()),
                     )
                     .children(drawer)
+                    .children(self.menu.as_ref().map(|(menu, at, _)| {
+                        deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu.clone())).with_priority(1)
+                    }))
                     .into_any_element()
             }
         };

@@ -12,6 +12,7 @@ use k8r_core::theme::{BUILT_IN, Color, Palette, TerminalPalette, Theme, ThemeSou
 pub struct ActiveTheme {
     colors: Rc<Palette<Hsla>>,
     pub terminal: TerminalPalette<Hsla>,
+    pub editor_background: Hsla,
 }
 
 impl Global for ActiveTheme {}
@@ -105,5 +106,5 @@ fn apply(theme: Theme, cx: &mut App) {
         style.editor_background = Some(editor_bg);
         style.editor_foreground = Some(editor_fg);
     });
-    cx.set_global(ActiveTheme { colors: Rc::new(p), terminal: theme.terminal.map(hsla) });
+    cx.set_global(ActiveTheme { colors: Rc::new(p), terminal: theme.terminal.map(hsla), editor_background: editor_bg });
 }

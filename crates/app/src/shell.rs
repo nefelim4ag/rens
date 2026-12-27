@@ -15,12 +15,15 @@ use k8r_core::kubeconfig::Entry;
 use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem};
 
 use crate::cluster::{ClusterPane, PageLeft, display_name};
+use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
 use crate::store::store;
 use crate::theme::pal;
 use crate::ui;
 
 const CATALOG: &str = "catalog-entity";
+/// Freelens uses the same id in its hotbars.
+const TERMINAL: &str = "terminal-page-entity";
 const HOTBAR_WIDTH: f32 = 75.;
 
 /// The cell that the user drags.
@@ -42,6 +45,8 @@ type Act = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 enum Page {
     Catalog,
     AddCluster,
+    /// Terminals without a cluster.
+    Terminal,
     Cluster(String),
     Settings(String),
 }
@@ -57,6 +62,8 @@ pub struct Shell {
     search: Entity<InputState>,
     /// The page with fields that is open, so its text stays while it is drawn again.
     form: Option<AnyView>,
+    /// The shells go on when the user leaves their page.
+    terminals: Option<Entity<Dock>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -64,6 +71,27 @@ impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search Clusters...").clean_on_escape());
         let _subscriptions = vec![
+            cx.on_app_quit(|this, cx| {
+                for pane in this.clusters.values() {
+                    pane.update(cx, |pane, cx| pane.stop(cx));
+                }
+                if let Some(dock) = &this.terminals {
+                    dock.update(cx, |dock, _| dock.stop());
+                }
+                // It waits a short time for the pods and the shells that must end in the clusters.
+                k8r_core::cli::finish();
+                async {}
+            }),
+            // Escape closes the details, unless a field, a menu, a dialog or a terminal used the key.
+            cx.observe_keystrokes(|this, event, _, cx| {
+                if let Page::Cluster(id) = &this.page
+                    && event.action.is_none()
+                    && event.keystroke.key == "escape"
+                    && let Some(pane) = this.clusters.get(id)
+                {
+                    pane.update(cx, |pane, cx| pane.close_drawer(cx));
+                }
+            }),
             cx.observe(&store(cx), |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, _, cx| {
                 let preferences = store(cx).read(cx).state.preferences.clone();
@@ -78,10 +106,13 @@ impl Shell {
                 }
             }),
         ];
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let ticked = this.update(cx, |this: &mut Self, cx| {
+                let ticked = this.update_in(cx, |this: &mut Self, window, cx| {
+                    for pane in this.clusters.values() {
+                        pane.update(cx, |pane, cx| pane.check_forwards(window, cx));
+                    }
                     if let Page::Cluster(id) = &this.page
                         && let Some(pane) = this.clusters.get(id)
                     {
@@ -94,7 +125,7 @@ impl Shell {
             }
         })
         .detach();
-        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, _subscriptions }
+        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, _subscriptions }
     }
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -111,6 +142,11 @@ impl Shell {
         self.form = None;
         let id = match page {
             Page::Catalog => return true,
+            Page::Terminal => {
+                let dock = self.terminals.get_or_insert_with(|| cx.new(|cx| Dock::new(None, cx))).clone();
+                dock.update(cx, |dock, cx| dock.want_shell(window, cx));
+                return true;
+            }
             Page::AddCluster => {
                 let form = cx.new(|cx| AddCluster::new(window, cx));
                 self._subscriptions.push(cx.subscribe_in(&form, window, |this, _, _: &Done, window, cx| this.go(Page::Catalog, window, cx)));
@@ -354,6 +390,8 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.step(false, window, cx)))
                     .test_support(),
             )
+            .child(div().flex_1())
+            .child(ui::icon_button("terminals", "terminal", "Terminal", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Terminal, window, cx))).test_support())
     }
 
     fn render_hotbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -387,14 +425,20 @@ impl Shell {
         let Some(item) = item else { return cell.bg(p.layout_background).into_any_element() };
         let uid = item.entity.uid;
         let store = store(cx).read(cx);
-        let page = if uid == CATALOG { Some(Page::Catalog) } else { store.entry(&uid).map(|_| Page::Cluster(uid.clone())) };
+        let general = match uid.as_str() {
+            CATALOG => Some((Page::Catalog, "view_list")),
+            TERMINAL => Some((Page::Terminal, "terminal")),
+            _ => None,
+        };
+        let is_general = general.is_some();
+        let page = if let Some((page, _)) = &general { Some(page.clone()) } else { store.entry(&uid).map(|_| Page::Cluster(uid.clone())) };
         let active = page.as_ref() == Some(&self.page);
         let settings = store.settings(&uid).preferences;
         let name = if settings.cluster_name.is_empty() { item.entity.name } else { settings.cluster_name };
         let online = self.clusters.get(&uid).is_some_and(|c| c.read(cx).is_ready());
         let (accent, primary) = (p.text_color_accent, p.primary);
-        let face = if uid == CATALOG {
-            div().size_full().rounded(px(6.)).bg(primary).text_color(white()).flex().items_center().justify_center().child(ui::material("view_list", ui::ICON))
+        let face = if let Some((_, icon)) = general {
+            div().size_full().rounded(px(6.)).bg(primary).text_color(white()).flex().items_center().justify_center().child(ui::material(icon, ui::ICON))
         } else {
             ui::avatar(&name, settings.icon_short_name.as_deref(), 40.)
         };
@@ -409,12 +453,12 @@ impl Shell {
             .on_drag(HotbarDrag(ix), move |_, _, _, cx| cx.new(|_| DragName(name.clone())))
             .child(face)
             .when(active, |el| el.child(div().absolute().inset(px(-5.)).rounded(px(9.)).border_3().border_color(accent)))
-            .when(uid != CATALOG, |el| {
+            .when(!is_general, |el| {
                 el.child(div().absolute().left(px(3.)).top(px(3.)).size(px(8.)).rounded_full().bg(if online { primary } else { black().opacity(0.4) }))
             })
             .when_some(page, |el, page| el.on_click(cx.listener(move |this, _, window, cx| this.go(page.clone(), window, cx))))
             .test_support()
-            .map(|el| if uid == CATALOG { el.into_any_element() } else { div().flex_none().child(el).context_menu(self.cluster_menu(&uid, cx)).into_any_element() })
+            .map(|el| if is_general { el.into_any_element() } else { div().flex_none().child(el).context_menu(self.cluster_menu(&uid, cx)).into_any_element() })
     }
 
     fn render_catalog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -496,6 +540,7 @@ impl Render for Shell {
         let content = match &self.page {
             Page::Cluster(id) => self.clusters.get(id).map(|c| c.clone().into_any_element()),
             Page::AddCluster | Page::Settings(_) => self.form.clone().map(IntoElement::into_any_element),
+            Page::Terminal => self.terminals.clone().map(IntoElement::into_any_element),
             Page::Catalog => None,
         };
         let content = content.unwrap_or_else(|| self.render_catalog(cx).into_any_element());

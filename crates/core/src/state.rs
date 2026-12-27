@@ -125,12 +125,27 @@ stored! {
         sort: BTreeMap<String, (String, bool)>,
         widths: BTreeMap<String, BTreeMap<String, f32>>,
         last_page: String,
+        port_forwards: Vec<PortForward>,
+    }
+
+    struct PortForward {
+        namespace: String,
+        kind: String,
+        name: String,
+        port: u16,
+        local: u16,
+        address: String,
+        https: bool,
+        active: bool,
     }
 
     struct LogPreferences {
         show_timestamps: bool,
         #[serde(default = "yes")]
         show_word_wrap: bool,
+        /// How many pods the logs of a workload read, from 1 to 100.
+        #[serde(default = "twenty")]
+        max_combined_logs_pods: usize,
     }
 
     struct EditorPreferences {
@@ -157,6 +172,10 @@ stored! {
 fn yes() -> bool {
     true
 }
+fn twenty() -> usize {
+    20
+}
+
 fn two() -> usize {
     2
 }

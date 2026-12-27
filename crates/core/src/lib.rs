@@ -1,13 +1,18 @@
 //! Everything k8r does that is not drawing: clusters, resources, actions and settings.
 
+pub mod actions;
+pub mod cli;
 pub mod cluster;
 pub mod details;
+pub mod edit;
 pub mod error;
 pub mod files;
 pub mod format;
 pub mod json;
 pub mod kinds;
 pub mod kubeconfig;
+pub mod logs;
+pub mod menu;
 pub mod model;
 pub mod shell_env;
 pub mod state;

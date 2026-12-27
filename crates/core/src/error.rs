@@ -34,6 +34,12 @@ impl From<std::io::Error> for Error {
 
 impl From<kube::Error> for Error {
     fn from(e: kube::Error) -> Self {
+        // The text of the server is complete. The rest of the status is noise for a reader.
+        if let kube::Error::Api(status) = &e
+            && !status.message.is_empty()
+        {
+            return Self::Kube(status.message.clone());
+        }
         // The `Display` of this one prints the output of the plugin as a list of bytes.
         if let kube::Error::Auth(kube::client::AuthError::AuthExecRun { cmd, out }) = &e {
             let stderr = String::from_utf8_lossy(&out.stderr);

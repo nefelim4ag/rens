@@ -22,7 +22,7 @@ Release build with the UI driver, the same machine and date. One kind cluster wi
 | State | Footprint | CPU |
 |---|---|---|
 | Pod list on the screen, 35 s after the start | 78 MB | 0.25 s of CPU time in 25 s |
-| The same, window hidden, from 1 to 5 minutes | 50 to 51 MB, no growth | see the note |
+| The same, window hidden, at 1, 3, 5 and 10 minutes | 50, 50, 51 and 51 MB | see the note |
 | Window hidden, the UI driver has no command | 52 MB | 0.00 s in 30 s |
 
 During a `wait` command the UI driver draws a frame each 16 ms in a hidden window. That alone takes about 10 % of a core,

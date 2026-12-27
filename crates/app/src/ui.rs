@@ -1,5 +1,7 @@
 //! Small elements that follow the look of Freelens.
 
+use gpui_kit::component::Icon;
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -34,6 +36,22 @@ pub fn checkbox(checked: bool, color: Hsla) -> Div {
     ))
 }
 
+/// A checkbox with a label. The caller adds the click.
+pub fn check(id: &'static str, label: &'static str, checked: bool, cx: &App) -> Stateful<Div> {
+    let color = crate::theme::pal(cx).text_color_primary;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .role(Role::CheckBox)
+        .aria_label(label)
+        .child(checkbox(checked, color))
+        .child(label)
+}
+
 /// An icon that acts on a click.
 pub fn icon_button(id: impl Into<ElementId>, name: &'static str, tip: &'static str, size: f32, cx: &App) -> Stateful<Div> {
     let hover = crate::theme::pal(cx).text_color_accent;
@@ -46,6 +64,21 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, tip: &'static s
         .hover(move |s| s.text_color(hover))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
         .child(material(name, size))
+}
+
+/// A line of a menu with one of `assets/icons`.
+pub fn menu_item(icon: &str, title: impl Into<SharedString>) -> PopupMenuItem {
+    PopupMenuItem::new(title).icon(drawing(icon))
+}
+
+/// One of the SVG icons of Freelens as an icon of GPUI Kit.
+pub fn drawing(name: &str) -> Icon {
+    Icon::default().path(format!("icons/{name}.svg"))
+}
+
+/// A Material icon, or the drawing `ssh`, which that font does not have.
+pub fn glyph(icon: &'static str, size: f32) -> AnyElement {
+    if icon == "ssh" { drawing(icon).size(px(size)).into_any_element() } else { material(icon, size).into_any_element() }
 }
 
 /// The square with the initials of a cluster.

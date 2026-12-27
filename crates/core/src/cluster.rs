@@ -69,6 +69,10 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
     let options = KubeConfigOptions { context: Some(context.to_owned()), ..Default::default() };
     let mut config = Config::from_custom_kubeconfig(file, &options).await.map_err(|e| Error::Kubeconfig(e.to_string()))?;
     config.connect_timeout = Some(Duration::from_secs(10));
+    // The cluster writes this name into the managed fields of what the user changes.
+    if let (Ok(name), Ok(value)) = ("user-agent".parse(), "k8r".parse()) {
+        config.headers.push((name, value));
+    }
     let proxy = settings.preferences.https_proxy.trim();
     if !proxy.is_empty() {
         config.proxy_url = Some(proxy.parse().map_err(|e| Error::Invalid(format!("the HTTPS proxy {proxy} is not a URL: {e}")))?);
@@ -116,7 +120,7 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
 }
 
 /// The API server answers these requests at once, so a slow one means a dead connection.
-async fn timed<T>(request: impl Future<Output = kube::Result<T>>) -> Result<T> {
+pub(crate) async fn timed<T>(request: impl Future<Output = kube::Result<T>>) -> Result<T> {
     match tokio::time::timeout(Duration::from_secs(30), request).await {
         Ok(answer) => Ok(answer?),
         Err(_) => Err(Error::Kube("the API server did not answer in 30 s".into())),
@@ -217,6 +221,13 @@ fn visible(discovery: &Discovery, rules: &Rules, crds: &HashSet<String>) -> (Vec
 }
 
 impl Cluster {
+    /// The API of an object, when the cluster has it and the user may list it.
+    pub fn api(&self, api_version: &str, kind: &str) -> Option<&ApiResource> {
+        let group = crate::kinds::group_of(api_version);
+        let custom = || self.custom.iter().map(|c| &c.api).find(|a| a.group == group && a.kind == kind);
+        self.kind(group, kind).map(|k| &k.api).or_else(custom)
+    }
+
     pub fn kind(&self, group: &str, kind: &str) -> Option<&Arc<Kind>> {
         self.kinds.iter().find(|k| k.api.kind == kind && k.api.group == group)
     }

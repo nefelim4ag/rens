@@ -189,7 +189,8 @@ fn requirements(selector: &Value) -> Vec<String> {
     out
 }
 
-fn query(selector: &Value) -> String {
+/// A label selector as the text that the API takes.
+pub fn query(selector: &Value) -> String {
     requirements(selector).join(",")
 }
 

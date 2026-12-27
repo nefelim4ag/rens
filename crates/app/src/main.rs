@@ -1,10 +1,21 @@
+/// A shortcut with ⌘ on macOS and with Ctrl on other systems.
+macro_rules! secondary {
+    ($key:literal) => { if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) } };
+}
+
+mod act;
 mod bench;
 mod cluster;
+mod dock;
 mod drawer;
+mod edit;
 mod forms;
+mod forwards;
 mod list;
+mod logs;
 mod shell;
 mod store;
+mod terminal;
 mod theme;
 mod ui;
 
@@ -29,6 +40,9 @@ macro_rules! icons {
 icons!(
     "arrow-spinner", "configuration", "crane", "group", "helm", "install", "kube", "license", "logout", "nodes",
     "notice", "push_off", "push_pin", "spinner", "ssh", "storage", "terminal", "user", "users", "wheel", "workloads",
+    // Glyphs of the Material Icons font for the menus, which take only drawings.
+    "autorenew", "bug_report", "create", "delete", "delete_forever", "delete_sweep", "edit", "insert_drive_file", "open_in_browser", "open_with", "pageview",
+    "pause_circle_filled", "play_arrow", "play_circle_filled", "play_circle_outline", "star", "stop", "subject",
 );
 
 impl AssetSource for Assets {
@@ -56,6 +70,9 @@ const FONTS: &[&[u8]] = &[
 fn main() {
     gpui_kit::application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
+        terminal::bind_keys(cx);
+        dock::bind_keys(cx);
+        logs::bind_keys(cx);
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             eprintln!("k8r: cannot load the fonts: {error}");
         }

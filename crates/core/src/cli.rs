@@ -1,0 +1,344 @@
+//! `kubectl` for the terminals, `apply` and port forwards. It gets a kubeconfig of its own with one context.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use kube::config::Kubeconfig;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+
+use crate::json::Json;
+use crate::cluster::RUNTIME;
+use crate::shell_env::Env;
+use crate::state::{ClusterSettings, Preferences};
+use crate::{Error, Result, edit, files, kubeconfig};
+
+/// A running program that is found with the environment of the login shell. Its kubeconfig is deleted when this is dropped.
+pub struct Cli {
+    pub kubeconfig: PathBuf,
+    pub kubectl: PathBuf,
+    /// What each program gets: the environment of the login shell and `KUBECONFIG`.
+    pub env: Env,
+}
+
+impl Cli {
+    /// Blocks on files.
+    pub fn new(path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env) -> Result<Self> {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let own = [&settings.preferences.kubectl_path, &preferences.kubectl_binaries_path].into_iter().find(|p| !p.trim().is_empty());
+        let kubectl = match own {
+            Some(path) => files::expand(path.trim()),
+            None => find("kubectl", env).ok_or_else(|| Error::Command("kubectl is not in the PATH of the login shell. Install it, or set its path in the settings.".into()))?,
+        };
+        let config = isolated(kubeconfig::read(path)?, path, context, settings.preferences.https_proxy.trim())?;
+        let text = serde_json::to_vec(&config).map_err(|e| Error::Kubeconfig(e.to_string()))?;
+        // shortcut: a crash leaves the file in the private temporary folder, delete old ones at the start if that matters
+        let name = format!("k8r-{}-{}/kubeconfig", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
+        let kubeconfig = std::env::temp_dir().join(name);
+        files::write_private(&kubeconfig, &text)?;
+        let mut env = env.clone();
+        env.insert("KUBECONFIG".into(), kubeconfig.display().to_string());
+        Ok(Self { kubeconfig, kubectl, env })
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.kubectl);
+        command.args(args).env_clear().envs(&self.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        command
+    }
+
+    /// Creates or changes one object. Returns it as the API server keeps it.
+    pub async fn apply(&self, object: Value) -> Result<Value> {
+        let input = serde_json::to_vec(&edit::for_apply(object)).map_err(|e| Error::Invalid(e.to_string()))?;
+        let mut child = self.command(&["apply", "-o", "json", "-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| self.not_started(&e))?;
+        let mut stdin = child.stdin.take();
+        let write = async move {
+            if let Some(stdin) = &mut stdin {
+                // When kubectl stops early this fails, and its own message says why.
+                let _ = stdin.write_all(&input).await;
+            }
+        };
+        let work = async { tokio::join!(write, child.wait_with_output()).1 };
+        let output = tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| Error::Command("kubectl apply did not finish in 60 s".into()))??;
+        if !output.status.success() {
+            return Err(Error::Command(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|e| Error::Command(format!("kubectl apply gave no object: {e}")))
+    }
+
+    /// How to start `shell` so that it uses this cluster. Blocks on files.
+    ///
+    /// The start files of the user can set `KUBECONFIG` too. A terminal of one cluster would then change another one.
+    /// So the value of this cluster is set after them.
+    pub fn shell(&self, shell: &str) -> Result<(Vec<String>, Env)> {
+        let folder = self.kubeconfig.parent().unwrap_or(Path::new("/"));
+        let (own, config) = (quote(&folder.display().to_string()), quote(&self.kubeconfig.display().to_string()));
+        let mut env = self.env.clone();
+        let args = match Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or_default() {
+            "zsh" => {
+                // zsh reads its files from ZDOTDIR. Each of these runs the one of the user.
+                let run = |name: &str| format!("ZDOTDIR=\"$K8R_ZDOTDIR\"\n[ -r \"$ZDOTDIR/{name}\" ] && . \"$ZDOTDIR/{name}\"\nK8R_ZDOTDIR=\"$ZDOTDIR\"\n");
+                let back = format!("ZDOTDIR={own}\n");
+                // The global file has put the history into ZDOTDIR.
+                let history = format!("[ \"$HISTFILE\" = {own}/.zsh_history ] && HISTFILE=\"$K8R_ZDOTDIR/.zsh_history\"\n");
+                let last = format!("unset K8R_ZDOTDIR\nexport KUBECONFIG={config}\n");
+                for (name, text) in [
+                    (".zshenv", run(".zshenv") + &back),
+                    (".zprofile", run(".zprofile") + &back),
+                    (".zshrc", history + &run(".zshrc") + &back),
+                    (".zlogin", run(".zlogin") + &last),
+                ] {
+                    files::write_private(&folder.join(name), text.as_bytes())?;
+                }
+                let dir = env.get("ZDOTDIR").or(env.get("HOME")).cloned().unwrap_or_default();
+                env.insert("K8R_ZDOTDIR".into(), dir);
+                env.insert("ZDOTDIR".into(), folder.display().to_string());
+                vec!["--login".into()]
+            }
+            "bash" => {
+                let file = folder.join("bashrc");
+                let user = "[ -r /etc/profile ] && . /etc/profile\nfor f in ~/.bash_profile ~/.bash_login ~/.profile; do [ -r \"$f\" ] && { . \"$f\"; break; }; done\nunset f\n";
+                files::write_private(&file, format!("{user}export KUBECONFIG={config}\n").as_bytes())?;
+                vec!["--init-file".into(), file.display().to_string()]
+            }
+            "fish" => vec!["--login".into(), "--init-command".into(), format!("set -gx KUBECONFIG {config}")],
+            _ => vec!["-l".into()],
+        };
+        Ok((args, env))
+    }
+
+    /// Runs kubectl to its end.
+    pub async fn run(&self, args: &[String]) -> Result<()> {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let work = self.command(&args).output();
+        let output = tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| Error::Command("kubectl did not finish in 60 s".into()))?;
+        let output = output.map_err(|e| self.not_started(&e))?;
+        if output.status.success() { Ok(()) } else { Err(Error::Command(String::from_utf8_lossy(&output.stderr).trim().to_owned())) }
+    }
+
+    /// Adds a debug container to a pod and waits until a terminal can attach to it.
+    pub async fn debug(&self, pod: &crate::actions::Target, debug: &crate::menu::Debug) -> Result<()> {
+        let namespace = pod.namespace.as_deref().unwrap_or("default");
+        let file = if debug.custom.is_null() {
+            None
+        } else {
+            // In the private folder of this value, which goes away with it.
+            let path = self.kubeconfig.with_file_name(format!("{}.json", debug.name));
+            files::write_private(&path, debug.custom.to_string().as_bytes())?;
+            Some(path.display().to_string())
+        };
+        self.run(&crate::menu::debug(namespace, &pod.name, debug, file.as_deref())).await?;
+        for _ in 0..240 {
+            let object = pod.get().await?;
+            let state = object.list("/status/ephemeralContainerStatuses").iter().find(|s| s.str("/name") == debug.name).map_or(&Value::Null, |s| s.at("/state"));
+            if state.has("/running") {
+                return Ok(());
+            }
+            if state.has("/terminated") {
+                return Err(Error::Kube(format!("the debug container ended: {} {}", state.str("/terminated/reason"), state.str("/terminated/message"))));
+            }
+            if ["ErrImagePull", "InvalidImageName"].contains(&state.str("/waiting/reason")) {
+                return Err(Error::Kube(format!("the image {} cannot be pulled: {}", debug.image, state.str("/waiting/message"))));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(Error::Kube("the debug container did not start in 2 minutes".into()))
+    }
+
+    fn not_started(&self, error: &std::io::Error) -> Error {
+        Error::Command(format!("cannot start {}: {error}", self.kubectl.display()))
+    }
+}
+
+impl Drop for Cli {
+    fn drop(&mut self) {
+        if let Some(folder) = self.kubeconfig.parent()
+            && let Err(error) = std::fs::remove_dir_all(folder)
+        {
+            eprintln!("k8r: cannot delete {}: {error}", folder.display());
+        }
+    }
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Looks in the `PATH` of `env`, because the one of an app from Finder is short.
+pub fn find(program: &str, env: &Env) -> Option<PathBuf> {
+    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok())?;
+    std::env::split_paths(&path).map(|folder| folder.join(program)).find(|p| p.is_file())
+}
+
+/// The file with one context and full paths, because a relative path starts at the folder of the original file.
+fn isolated(mut config: Kubeconfig, path: &Path, context: &str, proxy: &str) -> Result<Kubeconfig> {
+    config.contexts.retain(|c| c.name == context);
+    let chosen = config.contexts.first().and_then(|c| c.context.as_ref());
+    let chosen = chosen.ok_or_else(|| Error::Kubeconfig(format!("no context {context} in {}", path.display())))?;
+    config.clusters.retain(|c| c.name == chosen.cluster);
+    config.auth_infos.retain(|u| Some(&u.name) == chosen.user.as_ref());
+    config.current_context = Some(context.to_owned());
+    if !proxy.is_empty() {
+        for cluster in config.clusters.iter_mut().filter_map(|c| c.cluster.as_mut()) {
+            cluster.proxy_url = Some(proxy.to_owned());
+        }
+    }
+    for exec in config.auth_infos.iter_mut().filter_map(|u| u.auth_info.as_mut()?.exec.as_mut()) {
+        // A command without a slash comes from PATH.
+        if let (Some(command), Some(folder)) = (&mut exec.command, path.parent())
+            && command.contains('/')
+        {
+            *command = folder.join(&*command).display().to_string();
+        }
+    }
+    Ok(config)
+}
+
+/// A running `kubectl port-forward`. It stops when this is dropped.
+pub struct Forward {
+    child: Child,
+    /// The port on this computer.
+    pub port: u16,
+}
+
+impl Forward {
+    /// `target` is `pod/name` or `service/name`. The local port 0 means any free one.
+    pub async fn start(cli: &Cli, namespace: &str, target: &str, port: &str, local: u16, addresses: &str) -> Result<Self> {
+        let local = if local == 0 { String::new() } else { local.to_string() };
+        let (ports, address) = (format!("{local}:{port}"), format!("--address={addresses}"));
+        let args = ["port-forward", "-n", namespace, target, &ports, &address];
+        let mut child = cli.command(&args).spawn().map_err(|e| cli.not_started(&e))?;
+        let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(Error::Command("kubectl has no output".into()));
+        };
+        let mut lines = BufReader::new(stdout).lines();
+        let first = tokio::time::timeout(Duration::from_secs(15), lines.next_line()).await;
+        let port = match first {
+            Ok(Ok(Some(line))) => local_port(&line).ok_or_else(|| Error::Command(format!("kubectl port-forward printed: {line}"))),
+            Ok(_) => {
+                let mut text = Vec::new();
+                // The error text is short. More than this is not useful in a notification.
+                let _ = tokio::time::timeout(Duration::from_secs(2), (&mut stderr).take(4096).read_to_end(&mut text)).await;
+                Err(Error::Command(String::from_utf8_lossy(&text).trim().to_owned()))
+            }
+            Err(_) => Err(Error::Command("kubectl port-forward did not start in 15 s".into())),
+        }?;
+        // kubectl prints a line for each connection. A full pipe would stop it.
+        RUNTIME.spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        RUNTIME.spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+        Ok(Self { child, port })
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+/// `Forwarding from 127.0.0.1:41000 -> 8080` or `Forwarding from [::1]:41000 -> 8080`.
+fn local_port(line: &str) -> Option<u16> {
+    let address = line.strip_prefix("Forwarding from ")?.split_once(" -> ")?.0;
+    address.rsplit_once(':')?.1.parse().ok()
+}
+
+static PENDING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Runs work that the app waits for before it quits, such as the removal of a pod.
+pub fn before_quit(work: impl Future<Output = ()> + Send + 'static) {
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    pending.retain(|task| !task.is_finished());
+    pending.push(RUNTIME.spawn(work));
+}
+
+/// Waits a short time for the work given to `before_quit`.
+pub fn finish() {
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner));
+    if !pending.is_empty() {
+        // The app quits after this in any case.
+        let _ = RUNTIME.block_on(async { tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(pending)).await });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::tests::TempDir;
+
+    #[test]
+    fn a_shell_keeps_the_cluster() {
+        let dir = TempDir::new("shell");
+        let home = dir.0.join("home of 'me'");
+        std::fs::create_dir_all(&home).unwrap();
+        for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile"] {
+            std::fs::write(home.join(name), format!("export KUBECONFIG=/wrong SEEN=\"$SEEN {name}\"\n")).unwrap();
+        }
+        let own = dir.0.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let config = own.join("kubeconfig");
+        let env = Env::from([("HOME".to_owned(), home.display().to_string()), ("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "dumb".to_owned())]);
+        let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), env };
+        for (shell, seen, history) in [("/bin/zsh", " .zshenv .zprofile .zshrc .zlogin", ".zsh_history"), ("/bin/bash", " .bash_profile", ".bash_history")] {
+            let (args, env) = cli.shell(shell).unwrap();
+            let mut child = std::process::Command::new(shell).args(args).arg("-i").env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"echo \"=$KUBECONFIG=$SEEN=$HISTFILE=$ZDOTDIR\"\n").unwrap();
+            let output = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let line = text.lines().rev().find(|l| l.contains("=/")).unwrap_or_default();
+            assert!(line.contains(&format!("={}={seen}={}/{history}", config.display(), home.display())), "{shell}: {text}");
+            assert!(!line.ends_with("/own"), "{shell}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_private_kubeconfig() {
+        let dir = TempDir::new("cli");
+        let path = dir.0.join("config");
+        let text = "
+apiVersion: v1
+kind: Config
+current-context: other
+clusters:
+- {name: c, cluster: {server: 'https://one', certificate-authority: ca.crt}}
+- {name: d, cluster: {server: 'https://two'}}
+users:
+- {name: u, user: {token: s3cret, exec: {apiVersion: client.authentication.k8s.io/v1, command: ./bin/login, args: [a]}}}
+- {name: v, user: {token: other-secret}}
+contexts:
+- {name: one, context: {cluster: c, user: u, namespace: n}}
+- {name: other, context: {cluster: d, user: v}}
+";
+        std::fs::write(&path, text).unwrap();
+        let mut settings = ClusterSettings::default();
+        settings.preferences.https_proxy = "http://127.0.0.1:1".into();
+        settings.preferences.kubectl_path = "/bin/echo".into();
+        let env = Env::from([("PATH".into(), "/bin".into())]);
+        let cli = Cli::new(&path, "one", &settings, &Preferences::default(), &env).unwrap();
+        let own = std::fs::read_to_string(&cli.kubeconfig).unwrap();
+        assert!(own.contains("s3cret") && !own.contains("other-secret") && !own.contains("https://two"), "{own}");
+        assert!(own.contains(&dir.0.join("ca.crt").display().to_string()) && own.contains("http://127.0.0.1:1") && own.contains(r#""current-context":"one""#), "{own}");
+        assert!(own.contains(&dir.0.join("./bin/login").display().to_string()), "{own}");
+        assert_eq!(cli.env["KUBECONFIG"], cli.kubeconfig.display().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&cli.kubeconfig).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let file = cli.kubeconfig.clone();
+        drop(cli);
+        assert!(!file.exists() && !file.parent().unwrap().exists());
+        assert!(Cli::new(&path, "none", &settings, &Preferences::default(), &env).is_err());
+        settings.preferences.kubectl_path.clear();
+        assert!(Cli::new(&path, "one", &settings, &Preferences::default(), &Env::from([("PATH".into(), "/none".into())])).is_err());
+    }
+
+    #[test]
+    fn port_of_a_forward() {
+        assert_eq!(local_port("Forwarding from 127.0.0.1:41000 -> 8080"), Some(41000));
+        assert_eq!(local_port("Forwarding from [::1]:41000 -> 8080"), Some(41000));
+        assert_eq!(local_port("error: x"), None);
+    }
+}

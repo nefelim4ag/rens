@@ -42,6 +42,9 @@ impl AddCluster {
         match kubeconfig::add_pasted(&text, &app_folder("k8r").join("kubeconfigs")) {
             Ok(entries) => {
                 store(cx).update(cx, |store, cx| {
+                    // The next check of the files finds them too, but that can take 3 s.
+                    let new: Vec<_> = entries.iter().filter(|e| store.entry(&e.id).is_none()).cloned().collect();
+                    store.entries.extend(new);
                     store.change(cx, |state| {
                         for entry in entries.into_iter().filter(|e| !state.clusters.iter().any(|c| c.id == e.id)).collect::<Vec<_>>() {
                             state.clusters.push(settings_of(&entry));

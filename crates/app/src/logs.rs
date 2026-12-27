@@ -1,0 +1,826 @@
+//! The tab with the logs of a pod, or of all pods of a workload.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use alacritty_terminal::vte::ansi::{Attr, Color, Handler, NamedColor, Processor, Rgb};
+use futures::StreamExt;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{Disableable as _, WindowExt as _};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use k8r_core::actions::run;
+use k8r_core::json::Json;
+use k8r_core::logs::{self, Line, PAGE, Source, Update};
+use k8r_core::model::natural;
+use k8r_core::theme::TerminalPalette;
+use k8r_core::watch::{self, Query};
+use k8r_core::{details, files, format, menu};
+use regex::{Regex, RegexBuilder};
+use serde_json::Value;
+
+use crate::dock::Link;
+use crate::store::store;
+use crate::terminal::indexed;
+use crate::theme::{ActiveTheme, pal};
+use crate::ui;
+
+const FONT: &str = "RobotoMono Nerd Font";
+const FONT_SIZE: f32 = 12.;
+/// The colours of the pod names, as numbers of xterm.
+const TAGS: [usize; 6] = [30, 130, 129, 28, 27, 162];
+
+/// The tab shows another pod now.
+pub struct Renamed(pub SharedString);
+
+pub struct LogView {
+    link: Link,
+    namespace: String,
+    /// The pod of the tab, or the workload with all its pods.
+    name: String,
+    /// `Deployment web`
+    owner: Option<String>,
+    is_workload: bool,
+    /// All pods of the workload, or the ones with the same owner, in the order of their names.
+    pods: Vec<String>,
+    /// shortcut: the containers of the first pod or of the template, read each pod again if siblings can differ
+    containers: Vec<(String, bool)>,
+    default: String,
+    container: String,
+    previous: bool,
+    tail: i64,
+    /// The pods that lines belong to. A pod keeps its number when it is gone.
+    sources: Vec<String>,
+    streams: HashMap<String, Task<()>>,
+    /// The pods that have not sent their first lines, and the lines of the others.
+    waiting: Option<(HashSet<String>, Vec<Line>)>,
+    lines: Vec<Line>,
+    /// The bytes of the longest line, for the width without word wrap.
+    longest: usize,
+    errors: HashMap<String, SharedString>,
+    list: ListState,
+    across: ScrollHandle,
+    search: Entity<InputState>,
+    find: Option<Regex>,
+    /// The line and the number in this line of each match.
+    matches: Vec<(usize, usize)>,
+    current: usize,
+    /// The first and the last selected line. The first one can be below.
+    selected: Option<(usize, usize)>,
+    selecting: bool,
+    focus: FocusHandle,
+    _pods: Task<()>,
+    _search: Subscription,
+}
+
+impl EventEmitter<Renamed> for LogView {}
+
+impl Focusable for LogView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+actions!(logs, [Find, Copy, SelectAll]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(secondary!("f"), Find, Some("Logs")),
+        KeyBinding::new(secondary!("c"), Copy, Some("LogLines")),
+        KeyBinding::new(secondary!("a"), SelectAll, Some("LogLines")),
+    ]);
+}
+
+impl LogView {
+    /// `object` is a pod or a workload. Without `container` the default one is shown.
+    pub fn new(link: Link, object: &Value, container: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let kind = object.str("/kind");
+        let is_workload = kind != "Pod";
+        let name = object.str("/metadata/name").to_owned();
+        let containers: Vec<_> = if is_workload {
+            let of = |list, init| object.list(list).iter().map(move |c| (c.str("/name").to_owned(), init));
+            of("/spec/template/spec/containers", false).chain(of("/spec/template/spec/initContainers", true)).collect()
+        } else {
+            menu::containers(object).into_iter().map(|c| (c.name.to_owned(), c.init)).collect()
+        };
+        let names: Vec<_> = containers.iter().map(|(name, _)| name.as_str()).collect();
+        let template = if is_workload { object.at("/spec/template") } else { object };
+        let default = logs::default_container(template, &names).unwrap_or_default().to_owned();
+        let parent = object.list("/metadata/ownerReferences").first();
+        let (owner, uid) = match parent {
+            _ if is_workload => (Some(format!("{kind} {name}")), object.str("/metadata/uid")),
+            Some(parent) => (Some(format!("{} {}", parent.str("/kind"), parent.str("/name"))), parent.str("/uid")),
+            None => (None, ""),
+        };
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search...").clean_on_escape());
+        let _search = cx.subscribe_in(&search, window, |this, search, event, _, cx| match event {
+            InputEvent::Change => {
+                let text = search.read(cx).value();
+                // An escaped text is always a correct expression.
+                this.find = Some(text.as_str()).filter(|t| !t.is_empty()).and_then(|t| RegexBuilder::new(&regex::escape(t)).case_insensitive(true).build().ok());
+                this.matches.clear();
+                this.search_from(0);
+                this.current = 0;
+                this.show_match(cx);
+            }
+            InputEvent::PressEnter { shift, .. } => this.step(!shift, cx),
+            _ => {}
+        });
+        let mut this = Self {
+            namespace: object.str("/metadata/namespace").to_owned(),
+            pods: if is_workload { Vec::new() } else { vec![name.clone()] },
+            name,
+            owner,
+            is_workload,
+            container: container.unwrap_or_else(|| default.clone()),
+            containers,
+            default,
+            previous: false,
+            tail: PAGE,
+            sources: Vec::new(),
+            streams: HashMap::new(),
+            waiting: None,
+            lines: Vec::new(),
+            longest: 0,
+            errors: HashMap::new(),
+            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            across: ScrollHandle::new(),
+            search,
+            find: None,
+            matches: Vec::new(),
+            current: 0,
+            selected: None,
+            selecting: false,
+            focus: cx.focus_handle(),
+            link,
+            _pods: Task::ready(()),
+            _search,
+        };
+        this.list.set_follow_mode(FollowMode::Tail);
+        // The pods of a deployment belong to its replica sets.
+        let labels = if kind == "Deployment" { details::query(object.at("/spec/selector")) } else { String::new() };
+        this.follow_pods(labels, uid.to_owned(), cx);
+        if !is_workload {
+            this.reload(cx);
+        }
+        this
+    }
+
+    pub fn title(&self) -> String {
+        if self.is_workload { self.owner.clone().unwrap_or_default() } else { format!("Pod {}", self.name) }
+    }
+
+    /// Keeps the list of pods. Without labels and without an owner there is nothing to follow.
+    fn follow_pods(&mut self, labels: String, owner: String, cx: &mut Context<Self>) {
+        if labels.is_empty() && owner.is_empty() {
+            return;
+        }
+        let Some(kind) = self.link.cluster.kind("", "Pod").cloned() else {
+            if self.is_workload {
+                self.errors.insert(String::new(), "You may not list the pods of this workload.".into());
+            }
+            return;
+        };
+        let by_owner = labels.is_empty();
+        let query = Query { namespaces: vec![self.namespace.clone()], labels, ..Default::default() };
+        let mut updates = watch::list(self.link.cluster.client.clone(), kind, query);
+        self._pods = cx.spawn(async move |this, cx| {
+            let mut found: HashMap<_, String> = HashMap::new();
+            while let Some(update) = updates.updates.next().await {
+                let (rows, deleted) = match update {
+                    watch::Update::Reset(_, rows) => {
+                        found.clear();
+                        (rows, Vec::new())
+                    }
+                    watch::Update::Change(rows, deleted) => (rows, deleted),
+                    watch::Update::Failed(error) => {
+                        _ = this.update(cx, |this, cx| {
+                            this.errors.insert(String::new(), error.into());
+                            cx.notify();
+                        });
+                        continue;
+                    }
+                };
+                for uid in deleted {
+                    found.remove(&uid);
+                }
+                let own = rows.into_iter().filter(|r| !by_owner || r.owners.iter().any(|o| **o == *owner));
+                found.extend(own.map(|r| (r.uid.clone(), r.name.to_string())));
+                let mut names: Vec<_> = found.values().cloned().collect();
+                names.sort_by(|a, b| natural(a, b));
+                if this.update(cx, |this, cx| this.set_pods(names, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn set_pods(&mut self, pods: Vec<String>, cx: &mut Context<Self>) {
+        self.errors.remove("");
+        self.pods = pods;
+        cx.notify();
+        if !self.is_workload {
+            return;
+        }
+        let wanted = self.wanted(cx);
+        self.streams.retain(|pod, _| wanted.contains(pod));
+        self.errors.retain(|pod, _| wanted.contains(pod));
+        if self.sources.is_empty() {
+            return self.reload(cx);
+        }
+        for pod in wanted {
+            // A pod that comes later adds its lines to the ones on the screen.
+            if !self.streams.contains_key(&pod) {
+                self.start(pod, cx);
+            }
+        }
+    }
+
+    /// The pods whose logs this tab reads.
+    fn wanted(&self, cx: &App) -> Vec<String> {
+        if !self.is_workload {
+            return vec![self.name.clone()];
+        }
+        let limit = store(cx).read(cx).state.preferences.log_viewer_preferences.max_combined_logs_pods.clamp(1, 100);
+        self.pods.iter().take(limit).cloned().collect()
+    }
+
+    /// Reads the logs again. The old lines stay until the first new ones are complete.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.wanted(cx);
+        self.streams.clear();
+        self.sources.clear();
+        self.errors.clear();
+        self.waiting = (!wanted.is_empty()).then(|| (wanted.iter().cloned().collect(), Vec::new()));
+        for pod in wanted {
+            self.start(pod, cx);
+        }
+        cx.notify();
+    }
+
+    fn start(&mut self, pod: String, cx: &mut Context<Self>) {
+        let index = self.sources.iter().position(|s| *s == pod).unwrap_or_else(|| {
+            self.sources.push(pod.clone());
+            self.sources.len() - 1
+        });
+        let source = Source { pod: pod.clone(), container: self.container.clone() };
+        let mut updates = logs::follow(self.link.cluster.client.clone(), &self.namespace, vec![source], self.tail, self.previous);
+        let own = pod.clone();
+        let task = cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.updates.next().await {
+                let shown = this.update(cx, |this, cx| match update {
+                    Update::Lines(mut lines) => {
+                        lines.iter_mut().for_each(|l| l.source = index as u16);
+                        if !lines.is_empty() {
+                            this.errors.remove(&own);
+                        }
+                        match &mut this.waiting {
+                            Some((_, all)) => all.append(&mut lines),
+                            None => this.add(lines, cx),
+                        }
+                    }
+                    Update::Loaded => {
+                        if let Some((pods, _)) = &mut this.waiting {
+                            pods.remove(&own);
+                            if pods.is_empty() {
+                                this.replace(cx);
+                            }
+                        }
+                    }
+                    Update::Failed(_, error) => {
+                        this.errors.insert(own.clone(), error.into());
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        });
+        self.streams.insert(pod, task);
+    }
+
+    /// Puts the first lines of all pods on the screen.
+    fn replace(&mut self, cx: &mut Context<Self>) {
+        let Some((_, new)) = self.waiting.take() else { return };
+        let top = self.list.logical_scroll_top();
+        // The line at the top stays where it is when older lines come before it.
+        let anchor = self.lines.get(top.item_ix).filter(|_| !self.list.is_following_tail()).cloned();
+        self.lines.clear();
+        logs::merge(&mut self.lines, new);
+        self.longest = self.lines.iter().map(|l| l.text.len()).max().unwrap_or_default();
+        // The height of a line that does not wrap. Without it, the scroll bar knows only the drawn lines.
+        self.list.reset_with_uniform_height(self.lines.len(), px(22.));
+        let place = anchor.and_then(|a| self.lines.iter().position(|l| l.time == a.time && l.text == a.text));
+        match place {
+            Some(item_ix) => self.list.scroll_to(ListOffset { item_ix, offset_in_item: top.offset_in_item }),
+            None => {
+                self.list.set_follow_mode(FollowMode::Tail);
+                self.list.scroll_to_end();
+            }
+        }
+        (self.selected, self.current) = (None, 0);
+        self.matches.clear();
+        self.search_from(0);
+        cx.notify();
+    }
+
+    fn add(&mut self, new: Vec<Line>, cx: &mut Context<Self>) {
+        let Some(first) = new.iter().map(|l| l.time).min() else { return };
+        let (start, before) = (self.lines.partition_point(|l| l.time <= first), self.lines.len());
+        self.longest = new.iter().map(|l| l.text.len()).max().unwrap_or_default().max(self.longest);
+        let gone = logs::merge(&mut self.lines, new);
+        let kept = start.saturating_sub(gone);
+        // First the end of the list, so the numbers at its start are still right.
+        self.list.splice(start..before, self.lines.len() - kept);
+        self.list.splice(0..gone.min(start), 0);
+        self.matches.retain(|(line, _)| (gone..start).contains(line));
+        self.matches.iter_mut().for_each(|(line, _)| *line -= gone);
+        self.selected = self.selected.and_then(|(a, b)| Some((a.checked_sub(gone)?, b.checked_sub(gone)?)));
+        self.search_from(kept);
+        cx.notify();
+    }
+
+    fn search_from(&mut self, start: usize) {
+        let Some(find) = &self.find else { return };
+        for (ix, line) in self.lines.iter().enumerate().skip(start) {
+            // Only a few lines have colours.
+            let count = if line.text.contains('\u{1b}') { find.find_iter(&Colored::parse(&line.text).text).count() } else { find.find_iter(&line.text).count() };
+            self.matches.extend((0..count).map(|n| (ix, n)));
+        }
+    }
+
+    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.matches.len();
+        if count > 0 {
+            self.current = (self.current + if forward { 1 } else { count - 1 }) % count;
+        }
+        self.show_match(cx);
+    }
+
+    fn show_match(&mut self, cx: &mut Context<Self>) {
+        if let Some((line, _)) = self.matches.get(self.current) {
+            self.list.pause_following_tail();
+            self.list.scroll_to_reveal_item(*line);
+        }
+        cx.notify();
+    }
+
+    fn select_pod(&mut self, pod: String, cx: &mut Context<Self>) {
+        self.name = pod;
+        cx.emit(Renamed(self.title().into()));
+        self.restart(cx);
+    }
+
+    /// Reads another log, so the place in the old one does not matter.
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        self.tail = PAGE;
+        self.lines.clear();
+        self.list.reset(0);
+        self.matches.clear();
+        self.selected = None;
+        self.reload(cx);
+    }
+
+    /// The user scrolled to the first line.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        // A log with fewer lines than asked for has no older ones.
+        if self.waiting.is_none() && self.lines.len() as i64 >= self.tail && self.lines.len() < logs::MAX_LINES {
+            self.tail += PAGE;
+            self.reload(cx);
+        }
+    }
+
+    fn set_preference(&self, change: impl FnOnce(&mut k8r_core::state::LogPreferences), cx: &mut Context<Self>) {
+        store(cx).update(cx, |store, cx| store.change(cx, |state| change(&mut state.preferences.log_viewer_preferences)));
+        // The height of each line is another one now.
+        self.list.remeasure();
+        cx.notify();
+    }
+
+    /// The text of lines as the user sees it, without colours.
+    fn text(&self, range: Range<usize>, cx: &App) -> String {
+        let timestamps = store(cx).read(cx).state.preferences.log_viewer_preferences.show_timestamps;
+        let mut out = String::new();
+        for line in self.lines.get(range).unwrap_or_default() {
+            if let Some(pod) = self.sources.get(usize::from(line.source)).filter(|_| self.is_workload) {
+                out.push_str(&format!("[{pod}] "));
+            }
+            if timestamps {
+                out.push_str(&line.stamp());
+                out.push(' ');
+            }
+            out.push_str(&Colored::parse(&line.text).text);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn copy(&self, cx: &mut Context<Self>) {
+        if let Some((a, b)) = self.selected {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.text(a.min(b)..a.max(b) + 1, cx)));
+        }
+    }
+
+    fn download(&self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_new_path(&files::home().join("Downloads"), Some(&logs::file_name(&self.name)));
+        let (client, namespace, previous) = (self.link.cluster.client.clone(), self.namespace.clone(), self.previous);
+        let sources: Vec<_> = self.wanted(cx).into_iter().map(|pod| Source { pod, container: self.container.clone() }).collect();
+        let timestamps = store(cx).read(cx).state.preferences.log_viewer_preferences.show_timestamps;
+        cx.spawn_in(window, async move |this, cx| {
+            // `None` is a dialog that the user cancelled.
+            let path = match answer.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Err(error)) => {
+                    _ = this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(error.to_string()), cx));
+                    return;
+                }
+                _ => return,
+            };
+            let file = path.clone();
+            let result = if all {
+                run(async move { logs::save(client, &namespace, &sources, previous, timestamps, &file).await }).await
+            } else {
+                let Ok(text) = this.read_with(cx, |this, cx| this.text(0..this.lines.len(), cx)) else { return };
+                cx.background_spawn(async move { std::fs::write(file, text).map_err(Into::into) }).await
+            };
+            let note = match result {
+                Ok(()) => Notification::success(format!("The log is in {}.", path.display())),
+                Err(error) => Notification::error(format!("The log was not saved: {error}")),
+            };
+            // Without a window nobody can read the message.
+            _ = this.update_in(cx, |_, window, cx| window.push_notification(note, cx));
+        })
+        .detach();
+    }
+
+    fn render_line(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(line) = self.lines.get(ix) else { return Empty.into_any_element() };
+        let p = pal(cx);
+        let preferences = &store(cx).read(cx).state.preferences.log_viewer_preferences;
+        let (wrap, timestamps) = (preferences.show_word_wrap, preferences.show_timestamps);
+        let palette = &cx.global::<ActiveTheme>().terminal;
+        let plain = TextRun { len: 0, font: font(FONT), color: p.logs_foreground, background_color: None, underline: None, strikethrough: None };
+        let (mut text, mut runs) = (String::new(), Vec::new());
+        if let Some(pod) = self.sources.get(usize::from(line.source)).filter(|_| self.is_workload) {
+            let color = TAGS.get(usize::from(line.source) % TAGS.len()).map_or(p.logs_foreground, |n| indexed(*n, palette));
+            text = format!("[{pod}] ");
+            runs.push(TextRun { len: text.len(), color, ..plain.clone() });
+        }
+        if timestamps {
+            let stamp = line.stamp() + " ";
+            runs.push(TextRun { len: stamp.len(), ..plain.clone() });
+            text.push_str(&stamp);
+        }
+        let styled = Colored::parse(&line.text);
+        let active = self.matches.get(self.current).filter(|(l, _)| *l == ix).map(|(_, n)| *n);
+        let found: Vec<_> = self.find.iter().flat_map(|f| f.find_iter(&styled.text)).map(|m| m.range()).collect();
+        runs.extend(styled.runs(&found, active, &plain, palette));
+        text.push_str(&styled.text);
+        if text.is_empty() {
+            // An empty line needs its height.
+            text.push(' ');
+            runs = vec![TextRun { len: 1, ..plain }];
+        }
+        let (hover, selected) = (p.log_row_hover_background, self.selected.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&ix)));
+        div()
+            .id(("log", ix))
+            .w_full()
+            .px(px(16.))
+            .py(px(2.))
+            .min_h(px(18.))
+            .when(!wrap, |el| el.whitespace_nowrap())
+            .hover(move |s| s.bg(hover))
+            .when(selected, |el| el.bg(p.primary.opacity(0.35)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    let first = this.selected.filter(|_| event.modifiers.shift).map_or(ix, |(a, _)| a);
+                    (this.selected, this.selecting) = (Some((first, ix)), true);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if this.selecting && event.pressed_button == Some(MouseButton::Left) {
+                    this.selected = this.selected.map(|(a, _)| (a, ix));
+                    cx.notify();
+                }
+            }))
+            .child(StyledText::new(text).with_runs(runs))
+            .into_any_element()
+    }
+
+    fn render_selectors(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = pal(cx);
+        let badge = |name: &'static str, value: String| {
+            div().flex().flex_none().items_center().gap(px(8.)).child(name).child(div().px(px(6.)).py(px(2.)).rounded(px(3.)).bg(p.dock_badge_background).child(value))
+        };
+        let this = cx.entity().downgrade();
+        let pods = if self.is_workload {
+            let (read, all) = (self.wanted(cx).len(), self.pods.len());
+            badge("Pods", if read < all { format!("{read} of {all} pods") } else { format!("{all} {}", if all == 1 { "pod" } else { "pods" }) }).into_any_element()
+        } else {
+            let (this, pods, current) = (this.clone(), self.pods.clone(), self.name.clone());
+            let button = Button::new("log-pod").outline().compact().label(self.name.clone()).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+                for pod in &pods {
+                    let (this, own) = (this.clone(), pod.clone());
+                    // The tab can be closed while its menu is open.
+                    menu = menu.item(PopupMenuItem::new(pod.clone()).checked(*pod == current).on_click(move |_, _, cx| _ = this.update(cx, |this, cx| this.select_pod(own.clone(), cx))));
+                }
+                menu.scrollable(true).max_h(px(320.))
+            });
+            div().flex().flex_none().items_center().gap(px(8.)).child("Pod").child(button).into_any_element()
+        };
+        let (containers, current, default) = (self.containers.clone(), self.container.clone(), self.default.clone());
+        let title = |name: &str, default: &str| if name == default { format!("{name} (default)") } else { name.to_owned() };
+        let label = title(&current, &default);
+        let container = Button::new("log-container").outline().compact().label(label).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+            for (head, init) in [("Containers", false), ("Init Containers", true)] {
+                let group: Vec<_> = containers.iter().filter(|(_, i)| *i == init).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                menu = menu.item(PopupMenuItem::label(head));
+                for (name, _) in group {
+                    let (this, own) = (this.clone(), name.clone());
+                    menu = menu.item(PopupMenuItem::new(title(name, &default)).checked(*name == current).on_click(move |_, _, cx| {
+                        _ = this.update(cx, |this, cx| {
+                            this.container.clone_from(&own);
+                            this.restart(cx);
+                        });
+                    }));
+                }
+            }
+            menu.scrollable(true).max_h(px(320.))
+        });
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .items_center()
+            .gap(px(12.))
+            .child(badge("Namespace", self.namespace.clone()))
+            .children(self.owner.clone().map(|o| badge("Owner", o)))
+            .child(pods)
+            .child(div().flex().flex_none().items_center().gap(px(8.)).child("Container").child(container))
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let count = self.matches.len();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .when(self.find.is_some(), |el| el.child(format!("{} / {count}", if count == 0 { 0 } else { self.current + 1 })))
+            .child(ui::icon_button("previous-match", "keyboard_arrow_up", "Previous", ui::ICON_SMALL, cx).on_click(cx.listener(|this, _, _, cx| this.step(false, cx))).test_support())
+            .child(ui::icon_button("next-match", "keyboard_arrow_down", "Next", ui::ICON_SMALL, cx).on_click(cx.listener(|this, _, _, cx| this.step(true, cx))).test_support())
+            .child(div().w(px(200.)).child(Input::new(&self.search).cleanable(true).suffix(ui::material("search", ui::ICON_SMALLEST))))
+    }
+
+    fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = pal(cx);
+        let preferences = &store(cx).read(cx).state.preferences.log_viewer_preferences;
+        let (timestamps, wrap, previous) = (preferences.show_timestamps, preferences.show_word_wrap, self.previous);
+        let this = cx.entity().downgrade();
+        let download = Button::new("download-logs").primary().compact().label("Download").disabled(self.lines.is_empty()).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+            for (title, all) in [("Visible logs", false), ("All logs", true)] {
+                let this = this.clone();
+                menu = menu.item(PopupMenuItem::new(title).on_click(move |_, window, cx| _ = this.update(cx, |this, cx| this.download(all, window, cx))));
+            }
+            menu
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(16.))
+            .px(px(16.))
+            .py(px(6.))
+            .bg(p.dock_info_background)
+            .child(div().flex_1().min_w_0().truncate().children(self.lines.first().map(|l| format!("Logs from {}", format::local_time(l.time.as_second())))))
+            .child(
+                ui::check("log-timestamps", "Show timestamps", timestamps, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_preference(|p| p.show_timestamps = !timestamps, cx)))
+                    .test_support(),
+            )
+            .child(ui::check("log-wrap", "Word wrap", wrap, cx).on_click(cx.listener(move |this, _, _, cx| this.set_preference(|p| p.show_word_wrap = !wrap, cx))).test_support())
+            .child(
+                ui::check("log-previous", "Show previous terminated container", previous, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.previous = !this.previous;
+                        this.restart(cx);
+                    }))
+                    .test_support(),
+            )
+            .child(download)
+    }
+}
+
+impl Render for LogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let preferences = &store(cx).read(cx).state.preferences.log_viewer_preferences;
+        let (wrap, timestamps) = (preferences.show_word_wrap, preferences.show_timestamps);
+        // The font is a part of the app. A failure gives a wide character.
+        let advance = window.text_system().ch_advance(window.text_system().resolve_font(&font(FONT)), px(FONT_SIZE)).unwrap_or(px(FONT_SIZE));
+        let tag = if self.is_workload { self.sources.iter().map(|s| s.len() + 3).max().unwrap_or_default() } else { 0 };
+        let columns = self.longest + tag + if timestamps { 30 } else { 0 };
+        let this = cx.entity().downgrade();
+        self.list.set_scroll_handler(move |event, window, cx| {
+            if event.visible_range.start == 0 {
+                // The list calls this while the view is in use.
+                let this = this.clone();
+                window.defer(cx, move |_, cx| _ = this.update(cx, |this, cx| this.load_more(cx)));
+            }
+        });
+        let note = if self.waiting.is_some() && self.lines.is_empty() {
+            Some("Loading ...".to_owned())
+        } else if self.lines.is_empty() {
+            Some(if self.is_workload && self.pods.is_empty() { "This workload has no pods now.".into() } else { format!("There are no logs available for container {}", self.container) })
+        } else {
+            None
+        };
+        let mut errors: Vec<_> = self.errors.iter().map(|(pod, e)| if self.is_workload && !pod.is_empty() { format!("{pod}: {e}") } else { e.to_string() }).collect();
+        errors.sort();
+        errors.truncate(3);
+        let rows = list(self.list.clone(), cx.processor(|this, ix, _, cx| this.render_line(ix, cx))).size_full();
+        let lines = div()
+            .id("log-lines")
+            .key_context("LogLines")
+            .track_focus(&self.focus)
+            .size_full()
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                this.selected = this.lines.len().checked_sub(1).map(|last| (0, last));
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
+            .map(|el| {
+                if wrap {
+                    el.child(rows)
+                } else {
+                    el.overflow_x_scroll().track_scroll(&self.across).child(div().h_full().min_w_full().w(advance * columns as f32 + px(32.)).child(rows))
+                }
+            });
+        div()
+            .key_context("Logs")
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.search.update(cx, |search, cx| search.focus(window, cx))))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex().flex_none().items_center().gap(px(16.)).px(px(16.)).py(px(8.)).bg(p.dock_info_background).child(self.render_selectors(cx)).child(self.render_search(cx)))
+            .children(errors.into_iter().map(|e| div().flex_none().px(px(16.)).py(px(4.)).text_color(p.color_error).child(e)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(p.logs_background)
+                    .font_family(FONT)
+                    .text_size(px(FONT_SIZE))
+                    .line_height(px(18.))
+                    .children(note.map(|n| div().absolute().inset_0().flex().items_center().justify_center().text_color(p.text_color_secondary).child(n)))
+                    .child(lines)
+                    .vertical_scrollbar(&self.list)
+                    .when(!self.list.is_following_tail() && !self.lines.is_empty(), |el| {
+                        el.child(div().absolute().top(px(12.)).right(px(16.)).child(Button::new("to-bottom").primary().compact().label("To bottom").on_click(cx.listener(|this, _, _, cx| {
+                            this.list.set_follow_mode(FollowMode::Tail);
+                            this.list.scroll_to_end();
+                            cx.notify();
+                        }))))
+                    }),
+            )
+            .child(self.render_controls(cx))
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Style {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    reverse: bool,
+}
+
+/// A line without its escape sequences, and the style of each part of it.
+#[derive(Default)]
+struct Colored {
+    text: String,
+    /// Where a style starts.
+    marks: Vec<(usize, Style)>,
+    style: Style,
+}
+
+impl Handler for Colored {
+    fn input(&mut self, c: char) {
+        if self.marks.last().map_or(Style::default(), |(_, s)| *s) != self.style {
+            self.marks.push((self.text.len(), self.style));
+        }
+        self.text.push(c);
+    }
+
+    fn put_tab(&mut self, _: u16) {
+        self.input('\t');
+    }
+
+    fn terminal_attribute(&mut self, attr: Attr) {
+        let s = &mut self.style;
+        match attr {
+            Attr::Reset => *s = Style::default(),
+            Attr::Bold => s.bold = true,
+            Attr::Dim => s.dim = true,
+            Attr::Italic => s.italic = true,
+            Attr::Underline | Attr::DoubleUnderline | Attr::Undercurl | Attr::DottedUnderline | Attr::DashedUnderline => s.underline = true,
+            Attr::Reverse => s.reverse = true,
+            Attr::CancelBold => s.bold = false,
+            Attr::CancelBoldDim => (s.bold, s.dim) = (false, false),
+            Attr::CancelItalic => s.italic = false,
+            Attr::CancelUnderline => s.underline = false,
+            Attr::CancelReverse => s.reverse = false,
+            Attr::Foreground(color) => s.fg = Some(color).filter(|c| *c != Color::Named(NamedColor::Foreground)),
+            Attr::Background(color) => s.bg = Some(color).filter(|c| *c != Color::Named(NamedColor::Background)),
+            _ => {}
+        }
+    }
+}
+
+impl Colored {
+    fn parse(line: &str) -> Self {
+        let mut out = Self::default();
+        if line.contains('\u{1b}') {
+            Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut out, line.as_bytes());
+        } else {
+            out.text.push_str(line);
+        }
+        out
+    }
+
+    /// The runs of the text, with the found parts marked. `active` is the number of the current one.
+    fn runs(&self, found: &[Range<usize>], active: Option<usize>, plain: &TextRun, palette: &TerminalPalette<Hsla>) -> Vec<TextRun> {
+        let mut cuts: Vec<_> = self.marks.iter().map(|(at, _)| *at).chain(found.iter().flat_map(|r| [r.start, r.end])).chain([0, self.text.len()]).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let resolve = |color| match color {
+            Color::Spec(Rgb { r, g, b }) => rgb(u32::from_be_bytes([0, r, g, b])).into(),
+            Color::Indexed(index) => indexed(usize::from(index), palette),
+            Color::Named(name) => indexed(name as usize, palette),
+        };
+        let run = |(start, end): (usize, usize)| {
+            let style = self.marks.iter().rev().find(|(at, _)| *at <= start).map_or(Style::default(), |(_, s)| *s);
+            let (mut fg, mut bg) = (style.fg.map_or(plain.color, resolve), style.bg.map(resolve));
+            if style.reverse {
+                (fg, bg) = (bg.unwrap_or(palette.background), Some(fg));
+            }
+            if let Some(n) = found.iter().position(|r| r.contains(&start)) {
+                bg = Some(if active == Some(n) { rgb(0xff_a5_00).into() } else { rgba(0x8c_c4_74_b8).into() });
+            }
+            let mut run = TextRun { len: end - start, color: if style.dim { fg.opacity(0.6) } else { fg }, background_color: bg, ..plain.clone() };
+            if style.bold {
+                run.font.weight = FontWeight::BOLD;
+            }
+            if style.italic {
+                run.font.style = FontStyle::Italic;
+            }
+            run.underline = style.underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(fg), wavy: false });
+            run
+        };
+        cuts.iter().copied().zip(cuts.iter().copied().skip(1)).map(run).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    use gpui_kit::{TextRun, font, white};
+    use regex::Regex;
+
+    use super::{Colored, FONT};
+
+    #[test]
+    fn colours_and_matches_make_runs() {
+        let line = Colored::parse("a \u{1b}[1;31mréd\u{1b}[0m \u{1b}[38;5;200mx\u{1b}[2K\ty");
+        assert_eq!(line.text, "a réd x\ty");
+        let marks: Vec<_> = line.marks.iter().map(|(at, s)| (*at, s.bold, s.fg)).collect();
+        assert_eq!(marks, [(2, true, Some(Color::Named(NamedColor::Red))), (6, false, None), (7, false, Some(Color::Indexed(200)))]);
+        let theme = k8r_core::theme::ThemeSource::parse(k8r_core::theme::BUILT_IN[0]).unwrap().resolve(k8r_core::theme::Variant::Dark, None).unwrap();
+        let palette = theme.terminal.map(crate::theme::hsla);
+        let plain = TextRun { len: 0, font: font(FONT), color: white(), background_color: None, underline: None, strikethrough: None };
+        let found: Vec<_> = Regex::new("d x").unwrap().find_iter(&line.text).map(|m| m.range()).collect();
+        let runs = line.runs(&found, Some(0), &plain, &palette);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), line.text.len());
+        assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), [2, 3, 1, 1, 1, 2]);
+        assert!(runs[2..5].iter().all(|r| r.background_color.is_some()) && runs[5].background_color.is_none());
+    }
+}

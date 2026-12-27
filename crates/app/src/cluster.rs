@@ -178,6 +178,8 @@ pub struct ClusterPane {
     /// The last time that the connection was checked.
     checked: Instant,
     checking: bool,
+    /// The last check started because a forward ended.
+    asked: bool,
     _link: Task<()>,
     /// The tabs under the list, while the cluster is connected.
     dock: Option<Entity<Dock>>,
@@ -271,6 +273,7 @@ impl ClusterPane {
             trouble: None,
             checked: Instant::now(),
             checking: false,
+            asked: false,
             _link: Task::ready(()),
             dock: None,
             menu: None,
@@ -604,11 +607,14 @@ impl ClusterPane {
 
     pub fn check_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dock) = self.dock.clone() {
-            if self.trouble.is_some() || self.checking || !dock.update(cx, |dock, _| dock.has_ended_forwards()) {
+            if self.trouble.is_some() || self.checking {
+                self.asked &= self.trouble.is_none();
                 return;
             }
             // A forward often ends before k8r knows that the connection is lost. Then it starts again later.
-            if self.checked.elapsed() > Duration::from_secs(3) {
+            // Only a check that starts after the end can tell.
+            self.asked = !self.asked && dock.update(cx, |dock, _| dock.has_ended_forwards());
+            if self.asked {
                 self.try_link(false, window, cx);
             } else {
                 dock.update(cx, |dock, cx| dock.check_forwards(window, cx));

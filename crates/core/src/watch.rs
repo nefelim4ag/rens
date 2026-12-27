@@ -376,7 +376,7 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
                     continue;
                 }
                 // The app says itself that the connection is lost. The rows stay, and the watcher goes on later.
-                Err(error) if !first && !refused(&error) => continue,
+                Err(error) if !first && lost(&error) => continue,
                 Err(error) => Update::Failed(describe(error)),
             };
             first = false;
@@ -387,10 +387,11 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
     })
 }
 
-/// The API server gave this error itself.
-fn refused(error: &watcher::Error) -> bool {
-    use watcher::Error::{InitialListFailed, WatchError, WatchFailed, WatchStartFailed};
-    matches!(error, WatchError(_) | InitialListFailed(kube::Error::Api(_)) | WatchStartFailed(kube::Error::Api(_)) | WatchFailed(kube::Error::Api(_)))
+/// The connection gave this error, not the API server.
+fn lost(error: &watcher::Error) -> bool {
+    use kube::Error::{HyperError, ReadEvents, Service};
+    use watcher::Error::{InitialListFailed, WatchFailed, WatchStartFailed};
+    matches!(error, InitialListFailed(e) | WatchStartFailed(e) | WatchFailed(e) if matches!(e, HyperError(_) | ReadEvents(_) | Service(_)))
 }
 
 fn forbidden(error: &watcher::Error) -> bool {

@@ -12,6 +12,8 @@ use http::{Method, Request, Response, header};
 use kube::client::Body;
 use kube::config::KubeConfigOptions;
 use kube::{Client, Config};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio::sync::watch::Sender;
 
 use crate::shell_env::Env;
@@ -21,8 +23,9 @@ use crate::{Error, Result, kubeconfig};
 /// How long the API server can take to say its version. It answers this from memory.
 /// A slow network must not look like a lost one, because that ends all requests.
 const ANSWER: Duration = Duration::from_secs(10);
-/// A new connection can need a program that gets the credentials.
-const RESTORE: Duration = Duration::from_secs(20);
+const CONNECT: Duration = Duration::from_secs(10);
+/// A program that gets the credentials can wait for the user in a browser.
+const LOGIN: Duration = Duration::from_secs(120);
 
 /// The client of now, and how many times it changed. There is no client while the connection is broken.
 struct State {
@@ -35,6 +38,8 @@ struct Recipe {
     context: String,
     settings: ClusterSettings,
     env: Env,
+    /// Held while a program gets the credentials. Nobody can stop it, so the next try waits for its end.
+    login: Arc<Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -47,7 +52,7 @@ pub struct Connection {
 impl Connection {
     /// `progress` gets short texts for the connection screen.
     pub async fn open(path: &Path, context: &str, settings: &ClusterSettings, env: &Env, progress: impl Fn(&str)) -> Result<Self> {
-        let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone() };
+        let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone(), login: Arc::default() };
         let (client, namespace) = new_client(&recipe, progress).await?;
         let state = Arc::new(Sender::new(State { client: Some(client), number: 0 }));
         Ok(Self { state, recipe: Arc::new(recipe), namespace })
@@ -62,7 +67,7 @@ impl Connection {
     /// Whether the API server answers. An answer that says no is an answer too.
     pub async fn check(&self) -> Result<()> {
         let client = self.state.borrow().client.clone();
-        answers(&client.ok_or_else(|| Error::Kube("there is no connection".into()))?, ANSWER).await
+        answers(&client.ok_or_else(|| Error::Kube("there is no connection".into()))?).await
     }
 
     /// Ends all streams, also those that are dead and do not know it.
@@ -72,22 +77,19 @@ impl Connection {
 
     /// Connects again with the kubeconfig of now. Then the reads go on.
     pub async fn restore(&self) -> Result<()> {
-        let work = async {
-            let (client, _) = new_client(&self.recipe, |_| ()).await?;
-            answers(&client, RESTORE).await?;
-            Ok::<_, Error>(client)
-        };
-        let client = tokio::time::timeout(RESTORE, work).await.map_err(|_| Error::Kube(format!("the API server did not answer in {} s", RESTORE.as_secs())))??;
+        let login = tokio::time::timeout(LOGIN, new_client(&self.recipe, |_| ())).await;
+        let (client, _) = login.map_err(|_| Error::Kube(format!("the credentials did not come in {} s", LOGIN.as_secs())))??;
+        answers(&client).await?;
         self.state.send_modify(|state| *state = State { client: Some(client), number: state.number + 1 });
         Ok(())
     }
 }
 
-async fn answers(client: &Client, time: Duration) -> Result<()> {
-    match tokio::time::timeout(time, client.apiserver_version()).await {
+async fn answers(client: &Client) -> Result<()> {
+    match tokio::time::timeout(ANSWER, client.apiserver_version()).await {
         Ok(Ok(_) | Err(kube::Error::Api(_))) => Ok(()),
         Ok(Err(error)) => Err(error.into()),
-        Err(_) => Err(Error::Kube(format!("the API server did not answer in {} s", time.as_secs()))),
+        Err(_) => Err(Error::Kube(format!("the API server did not answer in {} s", ANSWER.as_secs()))),
     }
 }
 
@@ -97,7 +99,7 @@ async fn new_client(recipe: &Recipe, progress: impl Fn(&str)) -> Result<(Client,
     kubeconfig::prepare(&mut file, &recipe.env);
     let options = KubeConfigOptions { context: Some(recipe.context.clone()), ..Default::default() };
     let mut config = Config::from_custom_kubeconfig(file, &options).await.map_err(|e| Error::Kubeconfig(e.to_string()))?;
-    config.connect_timeout = Some(Duration::from_secs(10));
+    config.connect_timeout = Some(CONNECT);
     // The cluster writes this name into the managed fields of what the user changes.
     if let (Ok(name), Ok(value)) = ("user-agent".parse(), "k8r".parse()) {
         config.headers.push((name, value));
@@ -108,9 +110,21 @@ async fn new_client(recipe: &Recipe, progress: impl Fn(&str)) -> Result<(Client,
     }
     let namespace = config.default_namespace.clone();
 
+    // Without a network the programs that get the credentials would start again and again for nothing.
+    if config.proxy_url.is_none() && let Some(host) = config.cluster_url.host() {
+        let port = config.cluster_url.port_u16().unwrap_or(if config.cluster_url.scheme_str() == Some("http") { 80 } else { 443 });
+        let connected = tokio::time::timeout(CONNECT, TcpStream::connect((host.trim_matches(['[', ']']), port))).await;
+        connected.map_err(|_| Error::Kube(format!("{host}:{port} did not answer in {} s", CONNECT.as_secs())))?.map_err(|e| Error::Kube(format!("cannot connect to {host}:{port}: {e}")))?;
+    }
+
     progress("Getting credentials ...");
     // A credential plugin is a program, and kube waits for it on the calling thread.
-    let client = tokio::task::spawn_blocking(move || Client::try_from(config)).await.map_err(|e| Error::Kube(format!("the connection stopped: {e}")))??;
+    let login = recipe.login.clone().lock_owned().await;
+    let work = move || {
+        let _login = login;
+        Client::try_from(config)
+    };
+    let client = tokio::task::spawn_blocking(work).await.map_err(|e| Error::Kube(format!("the connection stopped: {e}")))??;
     Ok((client, namespace))
 }
 
@@ -180,7 +194,7 @@ mod tests {
     use crate::cluster::RUNTIME;
 
     fn connection(client: Client) -> Connection {
-        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new() };
+        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new(), login: Arc::default() };
         Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0 })), recipe: Arc::new(recipe), namespace: String::new() }
     }
 

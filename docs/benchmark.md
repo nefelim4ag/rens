@@ -115,4 +115,5 @@ Release build with the UI driver and an open list of 30 pods. No driver command 
 
 k8r checks the connection each 10 s, and each 60 s for a cluster that is not on the screen. It waits 10 s for the answer.
 The tries to connect again start after 2, 5, 10, 20 and then 30 s.
-After the connection came back, a port-forward answered after 3 s.
+After the connection came back, a port-forward answered after 3 to 5 s. The server went away at four different moments of the check period.
+A program that gets the credentials runs only once at a time. It does not run while the API server cannot be reached.

@@ -258,7 +258,8 @@ impl Dock {
             cx.spawn(async move |_, _| {
                 let mut env = Env::clone(&*env.await.map_err(|e| e.to_string())?);
                 set_proxy(&mut env, &proxy, None);
-                Ok((Program { path: shell_of(&own, &env), args: vec!["-l".into()], folder: folder_of("", &env), env }, Keep::default()))
+                let args = if cfg!(windows) { vec![] } else { vec!["-l".into()] };
+                Ok((Program { path: shell_of(&own, &env), args, folder: folder_of("", &env), env }, Keep::default()))
             })
         };
         let title = if self.link.is_some() { "Terminal".into() } else { format!("Terminal {}", self.next) };
@@ -458,13 +459,16 @@ impl Dock {
 }
 
 fn shell_of(own: &str, env: &Env) -> String {
+    if cfg!(windows) {
+        return if own.is_empty() { std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()) } else { own.to_owned() };
+    }
     [own, env.get("SHELL").map_or("", String::as_str)].into_iter().find(|s| !s.is_empty()).unwrap_or("/bin/sh").to_owned()
 }
 
 /// A folder that does not exist would stop the program.
 fn folder_of(own: &str, env: &Env) -> PathBuf {
     let folder = Some(files::expand(own.trim())).filter(|f| !own.trim().is_empty() && f.is_dir());
-    folder.or_else(|| env.get("HOME").map(PathBuf::from)).filter(|f| f.is_dir()).unwrap_or_else(|| "/".into())
+    folder.or_else(|| env.get("HOME").map(PathBuf::from)).filter(|f| f.is_dir()).unwrap_or_else(files::home)
 }
 
 impl Render for Dock {

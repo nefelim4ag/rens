@@ -146,6 +146,8 @@ impl Terminal {
             working_directory: Some(program.folder),
             drain_on_exit: true,
             env,
+            #[cfg(windows)]
+            escape_args: true,
         };
         // The first frame sets the real size.
         let size = Grid { cell: size(px(8.), px(16.)), columns: 80, lines: 24, ..Default::default() };

@@ -3,6 +3,16 @@
 Rens is a native Kubernetes desktop app written in Rust. Browse cluster resources,
 edit manifests, stream logs, open terminals and manage Helm releases.
 
+## Downloads
+
+Download a package and `SHA256SUMS` from [GitHub Releases](https://github.com/rvvg/rens/releases).
+
+| Platform | Package | Getting started |
+| --- | --- | --- |
+| macOS on Apple Silicon | DMG | Open the image and drag Rens to Applications. The app has an ad hoc signature and no Apple notarization. |
+| Windows x64 | ZIP | Extract the archive and run `rens.exe`. The executable is unsigned. Install `kubectl` and `helm` separately and add them to `PATH`. |
+| Linux x64 | tar.gz | Extract the archive and run `./rens` from its directory. The build targets Ubuntu 24.04 with Wayland or X11. |
+
 ## Run and test
 
 Use a Rust toolchain that supports the 2024 edition. From the workspace root,
@@ -26,6 +36,14 @@ The default test run skips live cluster tests. The kind tests expect the
 Run [`scripts/bundle.sh`](scripts/bundle.sh) to build `target/Rens.app` and
 `target/Rens.dmg`. The script signs the app locally by default. Set `SIGN`
 to a Developer ID Application identity for distribution.
+
+## Release builds
+
+The [release workflow](.github/workflows/release.yml) builds all three packages.
+Run it manually on a branch to test packaging without publishing. To publish,
+set the workspace version in `Cargo.toml`, update `Cargo.lock`, and push a
+matching tag such as `v0.1.0`. After all builds succeed, GitHub Actions creates
+the release with the three packages and their SHA-256 checksums.
 
 ## Settings
 

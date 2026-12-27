@@ -127,6 +127,15 @@ impl Cli {
     /// The start files of the user can set `KUBECONFIG` too. A terminal of one cluster would then change another one.
     /// So the value of this cluster is set after them. The same is true for `PATH`.
     pub fn shell(&self, shell: &str) -> Result<(Vec<String>, Env)> {
+        if cfg!(windows) {
+            let mut env = self.env.clone();
+            let dirs = [Some(&self.kubectl), self.helm.as_ref()].into_iter().flatten().filter_map(|p| p.parent()).filter(|p| !p.as_os_str().is_empty());
+            let path = env.get("PATH").map(String::as_str).unwrap_or_default();
+            let joined = std::env::join_paths(dirs.map(Path::to_path_buf).chain(std::env::split_paths(path)))
+                .map_err(|e| Error::Command(e.to_string()))?;
+            env.insert("PATH".into(), joined.to_string_lossy().into_owned());
+            return Ok((Vec::new(), env));
+        }
         let folder = self.kubeconfig.parent().unwrap_or(Path::new("/"));
         let (own, config) = (quote(&folder.display().to_string()), quote(&self.kubeconfig.display().to_string()));
         let mut env = self.env.clone();
@@ -225,7 +234,9 @@ fn quote(text: &str) -> String {
 /// Looks in the `PATH` of `env`, because the one of an app from Finder is short.
 pub fn find(program: &str, env: &Env) -> Option<PathBuf> {
     let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok())?;
-    std::env::split_paths(&path).map(|folder| folder.join(program)).find(|p| p.is_file())
+    #[cfg(windows)]
+    let program = format!("{program}.exe");
+    std::env::split_paths(&path).map(|folder| folder.join(Path::new(&program))).find(|p| p.is_file())
 }
 
 /// The file with one context and full paths, because a relative path starts at the folder of the original file.

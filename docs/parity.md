@@ -12,7 +12,10 @@ This checklist is based on the Freelens source at tag `v2.2.0`.
 - [-] Extensions page, loader, API and settings
 - [-] Marketplace page, index and installation registry
 - [-] `Extensions: Installed` and `Extensions: Marketplace` commands and the `Extensions` menu item
-- [-] Linux and Windows builds are deferred. Settings for the Windows node shell image remain available.
+
+## Desktop builds
+
+- [~] GitHub Actions packages Rens for macOS on Apple Silicon, Windows x64 and Linux x64. Windows and Linux still need UI testing.
 
 ## Resource lists
 

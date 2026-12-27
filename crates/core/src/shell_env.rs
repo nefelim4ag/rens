@@ -2,20 +2,41 @@
 //! so credential plugins such as `aws` would not be found without it.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::process::Command;
 
-use crate::{Error, Result};
+#[cfg(unix)]
+use crate::Error;
+use crate::Result;
 
 pub type Env = BTreeMap<String, String>;
 
+#[cfg(any(unix, test))]
 const MARK: &str = "__rens_env__";
 
+/// Windows GUI apps inherit the user's environment directly.
+#[cfg(windows)]
+pub async fn load(_shell: Option<&str>) -> Result<Env> {
+    let mut env = Env::new();
+    for (name, value) in std::env::vars_os() {
+        if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) {
+            let key = if name.eq_ignore_ascii_case("PATH") { "PATH".to_owned() } else { name };
+            env.insert(key, value);
+        }
+    }
+    Ok(env)
+}
+
 /// Runs the shell of the user once and reads what its start-up files export.
+#[cfg(unix)]
 pub async fn load(shell: Option<&str>) -> Result<Env> {
-    let shell = shell.filter(|s| !s.is_empty()).map_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()), Into::into);
+    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
+    let shell = shell.filter(|s| !s.is_empty()).map_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| fallback.into()), Into::into);
     let mut command = Command::new(&shell);
     command
         // csh and tcsh accept `-l` only without other flags.
@@ -29,7 +50,6 @@ pub async fn load(shell: Option<&str>) -> Result<Env> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     // An interactive shell must not take the terminal that Rens may have been started from.
-    #[cfg(unix)]
     command.process_group(0);
     let output = tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
@@ -39,6 +59,7 @@ pub async fn load(shell: Option<&str>) -> Result<Env> {
 }
 
 /// The shell may print greetings before and after the variables.
+#[cfg(any(unix, test))]
 fn parse(output: &[u8]) -> Option<Env> {
     let text = String::from_utf8_lossy(output);
     let (_, rest) = text.split_once(&format!("{MARK}\n"))?;
@@ -68,6 +89,7 @@ mod tests {
         assert!(parse(b"__rens_env__\nPATH=/a").is_none());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_real_shell() {
         assert!(load(Some("/bin/sh")).await.unwrap().contains_key("PATH"));

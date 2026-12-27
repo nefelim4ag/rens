@@ -172,8 +172,8 @@
 - [~] Logs: контейнер, timestamps, previous, follow, поиск, скачивание, несколько pod. Запись файла проверена тестом, системный диалог нет
 - [x] Create resource с шаблонами
 - [x] Edit resource: managed fields, sort keys, Save / Save & Close
-- [ ] Install chart
-- [ ] Upgrade chart
+- [x] Install chart
+- [x] Upgrade chart
 - [~] Полный экран, сворачивание, изменение высоты и закрытие вкладок. Сворачивание на экране не проверено
 
 Отличия:
@@ -182,43 +182,45 @@
 - Shell в контейнерах Windows не поддерживается.
 - Лог выделяется целыми строками.
 - Возобновлённый Job показывает «Running». В Freelens он остаётся «Suspended».
-- Логи workload читаются не более чем из 20 подов. Настройка появится в M5.
+- Логи workload читаются не более чем из 20 подов. Это число меняется в настройках, как в Freelens.
 
 ## Палитра команд
 
-- [ ] Catalog: Open
-- [ ] Preferences: Open
-- [ ] Clusters: Search ...
-- [ ] Cluster: Open terminal
-- [ ] Terminal: Open
-- [ ] Hotbar: Switch ...
-- [ ] Hotbar: Add Hotbar ...
-- [ ] Hotbar: Remove Hotbar ...
-- [ ] Hotbar: Rename Hotbar ...
-- [ ] Переход к любому пункту сайдбара
+- [x] Catalog: Open
+- [x] Preferences: Open
+- [x] Clusters: Search ...
+- [x] Cluster: Open terminal
+- [x] Terminal: Open
+- [x] Hotbar: Switch ...
+- [x] Hotbar: Add Hotbar ...
+- [x] Hotbar: Remove Hotbar ...
+- [x] Hotbar: Rename Hotbar ...
+- [x] Переход к любому пункту сайдбара
 
 ## Меню приложения
 
-- [ ] Edit
-- [ ] Add Cluster
-- [ ] Close Window
-- [ ] File
-- [ ] Help
-- [ ] Welcome
-- [ ] Documentation
-- [ ] Licenses
-- [ ] Support
-- [ ] What's new
-- [ ] Quit
-- [ ] Back
-- [ ] Forward
-- [ ] Catalog
-- [ ] Command Palette...
-- [ ] Reload
-- [ ] View
-- [ ] Actual Size
-- [ ] Zoom In
-- [ ] Zoom Out
+- [x] Edit
+- [x] Add Cluster
+- [x] Close Window
+- [x] File
+- [x] Help
+- [x] Welcome
+- [-] Documentation. У k8r нет своего сайта
+- [x] Licenses
+- [-] Support. У k8r нет своего сайта
+- [-] What's new. У k8r нет страницы выпусков
+- [x] Quit
+- [x] Back
+- [x] Forward
+- [x] Catalog
+- [x] Command Palette...
+- [x] Reload. Загружает заново страницу кластера, а не всё окно
+- [x] View
+- [x] Actual Size
+- [x] Zoom In
+- [x] Zoom Out
+
+Сочетания клавиш те же, что в Freelens. Нажатия в самом системном меню на экране не проверены.
 
 ## Настройки приложения
 
@@ -290,7 +292,7 @@
 - [~] Добавление кластера из текста и файлов. Системный диалог выбора файлов на экране не проверен
 - [x] Синхронизация kubeconfig
 - [x] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие
-- [ ] Welcome
+- [x] Welcome. Открывается из меню Help
 - [~] Избранное и Favorites Overview. Нет Favorites Overview
 - [~] Поиск по сайдбару и порядок пунктов. Порядок берётся из импорта, поиска нет
 - [x] Фильтр namespace

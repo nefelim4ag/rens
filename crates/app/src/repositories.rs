@@ -63,6 +63,13 @@ struct Shared(Entity<Repositories>);
 
 impl Global for Shared {}
 
+/// A new window needs a new view, because the messages of the old one go to the old window.
+pub fn forget(cx: &mut App) {
+    if cx.has_global::<Shared>() {
+        cx.remove_global::<Shared>();
+    }
+}
+
 /// The one view of the repositories. It stays when its place is closed, so the end of a change is seen in any case.
 pub fn shared(window: &mut Window, cx: &mut App) -> Entity<Repositories> {
     if let Some(shared) = cx.try_global::<Shared>() {

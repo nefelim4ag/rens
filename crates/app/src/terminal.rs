@@ -21,6 +21,7 @@ use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use futures::StreamExt;
 use futures::channel::mpsc;
+use gpui_kit::component::input::{Copy, Paste};
 use gpui_kit::*;
 use k8r_core::shell_env::Env;
 use k8r_core::theme::TerminalPalette;
@@ -421,6 +422,8 @@ impl Render for Terminal {
             .on_action(cx.listener(|this, _: &Tab, _, cx| this.type_bytes(b"\t".to_vec(), cx)))
             .on_action(cx.listener(|this, _: &BackTab, _, cx| this.type_bytes(b"\x1b[Z".to_vec(), cx)))
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.type_bytes(b"\x1b".to_vec(), cx)))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {

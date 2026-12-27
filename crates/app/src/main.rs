@@ -9,6 +9,7 @@ mod cards;
 mod chart;
 mod charts;
 mod cluster;
+mod commands;
 mod dock;
 mod drawer;
 mod edit;
@@ -76,13 +77,37 @@ const FONTS: &[&[u8]] = &[
     include_bytes!("../../../assets/fonts/RobotoMonoNerdFont-Regular.ttf"),
 ];
 
+fn options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("k8r".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(13.))),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Opens the window of the app.
+fn open_main(cx: &mut App) {
+    gpui_kit::open_window(options(cx), cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx))).detach_and_log_err(cx);
+}
+
 fn main() {
-    gpui_kit::application().with_assets(Assets).run(|cx| {
+    let app = gpui_kit::application().with_assets(Assets);
+    // On macOS the app goes on without a window. A click on its icon opens one again.
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            open_main(cx);
+        }
+    });
+    app.run(|cx| {
         gpui_kit::init(cx);
         terminal::bind_keys(cx);
         dock::bind_keys(cx);
         logs::bind_keys(cx);
-        shell::bind_keys(cx);
+        commands::init(cx);
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             eprintln!("k8r: cannot load the fonts: {error}");
         }
@@ -91,19 +116,10 @@ fn main() {
             eprintln!("k8r: {error}");
             std::process::exit(1);
         }
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("k8r".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(13.))),
-            }),
-            ..Default::default()
-        };
         if std::env::args().any(|a| a == "--bench") {
-            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| bench::Bench::new(window, cx))).detach_and_log_err(cx);
+            gpui_kit::open_window(options(cx), cx, |window, cx| cx.new(|cx| bench::Bench::new(window, cx))).detach_and_log_err(cx);
         } else {
-            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx))).detach_and_log_err(cx);
+            open_main(cx);
         }
     });
 }

@@ -17,6 +17,7 @@ use k8r_core::kubeconfig::Entry;
 use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
 use k8r_core::theme::Themes;
 
+use crate::commands::{self, Command, OpenedPalette, Palette};
 use crate::cluster::{ClusterPane, PageLeft, display_name};
 use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
@@ -47,7 +48,7 @@ impl Render for DragName {
 type Act = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
 #[derive(Clone, PartialEq)]
-enum Page {
+pub enum Page {
     Catalog,
     AddCluster,
     /// Terminals without a cluster.
@@ -56,6 +57,7 @@ enum Page {
     Settings(String),
     /// The settings of the app.
     Preferences,
+    Welcome,
 }
 
 /// A page, and for a cluster the page inside it.
@@ -74,27 +76,21 @@ pub struct Shell {
     /// The pointer is at the edge that shows a hidden hotbar.
     hotbar_shown: bool,
     /// The settings, the themes and the accent of the cluster that the windows show now.
+    palette: Option<OpenedPalette>,
     style: Option<(Preferences, Rc<Themes>, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
-actions!(k8r, [OpenPreferences]);
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(secondary!(","), OpenPreferences, None)]);
-}
-
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::commands::set_main(window, cx);
+        crate::repositories::forget(cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search Clusters...").clean_on_escape());
         let _subscriptions = vec![
+            // On macOS the app goes on when its window is closed.
+            cx.on_release(|this, cx| this.stop(cx)),
             cx.on_app_quit(|this, cx| {
-                for pane in this.clusters.values() {
-                    pane.update(cx, |pane, cx| pane.stop(cx));
-                }
-                if let Some(dock) = &this.terminals {
-                    dock.update(cx, |dock, _| dock.stop());
-                }
+                this.stop(cx);
                 // It waits a short time for the pods and the shells that must end in the clusters.
                 k8r_core::cli::finish();
                 async {}
@@ -147,10 +143,137 @@ impl Shell {
             }
         })
         .detach();
-        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, hotbar_shown: false, style: None, _subscriptions }
+        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, hotbar_shown: false, palette: None, style: None, _subscriptions }
     }
 
-    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    fn stop(&mut self, cx: &mut App) {
+        for pane in self.clusters.values() {
+            pane.update(cx, |pane, cx| pane.stop(cx));
+        }
+        if let Some(dock) = &self.terminals {
+            dock.update(cx, |dock, _| dock.stop());
+        }
+    }
+
+    /// Loads the page of the cluster again.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Page::Cluster(id) = &self.page
+            && let Some(pane) = self.clusters.get(id)
+        {
+            pane.update(cx, |pane, cx| pane.reload(window, cx));
+        }
+    }
+
+    pub fn open_cluster_page(&mut self, id: &str, page: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.go(Page::Cluster(id.to_owned()), window, cx);
+        if let Some(pane) = self.clusters.get(id) {
+            pane.update(cx, |pane, cx| pane.navigate(page, window, cx));
+        }
+    }
+
+    pub fn open_palette(&mut self, hint: &'static str, commands: Vec<Command>, window: &mut Window, cx: &mut Context<Self>) {
+        // A second palette takes the place of the first one.
+        let before = self.palette.take().map_or_else(|| window.focused(cx), |(_, _, before)| before);
+        self.palette = Some((Palette::open(commands, window, cx), hint, before));
+        cx.notify();
+    }
+
+    pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, _, before)) = self.palette.take() {
+            match before {
+                Some(before) => window.focus(&before, cx),
+                None => window.blur(cx),
+            }
+            cx.notify();
+        }
+    }
+
+    /// All that the palette offers on this page.
+    pub fn commands(&self, cx: &App) -> Vec<Command> {
+        let mut out = vec![
+            Command::new("Catalog: Open", |shell, window, cx| shell.go(Page::Catalog, window, cx)),
+            Command::new("Preferences: Open", |shell, window, cx| shell.go(Page::Preferences, window, cx)),
+            Command::new("Clusters: Search ...", |shell, window, cx| {
+                let store = store(cx).read(cx);
+                let mut all: Vec<_> = store.entries.iter().map(|e| (display_name(&store.settings(&e.id).preferences.cluster_name, e), e.id.clone())).collect();
+                all.sort_by(|a, b| k8r_core::model::natural(&a.0, &b.0));
+                let all = all.into_iter().map(|(name, id)| Command::new(name, move |shell, window, cx| shell.go(Page::Cluster(id.clone()), window, cx))).collect();
+                shell.open_palette("Activate cluster ...", all, window, cx);
+            }),
+        ];
+        let open = if let Page::Cluster(id) = &self.page { self.clusters.get(id).map(|pane| pane.read(cx)) } else { None };
+        if let Some(pane) = open {
+            let (id, own) = (pane.entry.id.clone(), pane.entry.id.clone());
+            let name = display_name(&store(cx).read(cx).settings(&id).preferences.cluster_name, &pane.entry);
+            out.push(Command::new(format!("KubernetesCluster/{name}: View Settings"), move |shell, window, cx| shell.go(Page::Settings(id.clone()), window, cx)));
+            if pane.is_ready() {
+                out.push(Command::new("Cluster: Open terminal", move |shell, window, cx| {
+                    if let Some(pane) = shell.clusters.get(&own) {
+                        pane.update(cx, |pane, cx| pane.open_shell(window, cx));
+                    }
+                }));
+            }
+        }
+        out.push(Command::new("Terminal: Open", |shell, window, cx| shell.go(Page::Terminal, window, cx)));
+        type Act = fn(&mut Shell, &str, &mut Window, &mut Context<Shell>);
+        let hotbars = |title: &str, hint: &'static str, act: Act| {
+            Command::new(title, move |shell, window, cx| {
+                let all = store(cx).read(cx).state.hotbars.iter().enumerate().map(|(ix, hotbar)| {
+                    let id = hotbar.id.clone();
+                    Command::new(format!("{}: {}", ix + 1, hotbar.name), move |shell, window, cx| act(shell, &id, window, cx))
+                });
+                let all = all.collect();
+                shell.open_palette(hint, all, window, cx);
+            })
+        };
+        out.push(hotbars("Hotbar: Switch ...", "Switch to hotbar", |_, id, _, cx| {
+            store(cx).update(cx, |store, cx| store.change(cx, |state| state.active_hotbar_id = id.to_owned()));
+        }));
+        out.push(Command::new("Hotbar: Add Hotbar ...", |shell, window, cx| {
+            shell.add_hotbar(cx);
+            shell.rename_hotbar(&active_hotbar(cx), window, cx);
+        }));
+        if store(cx).read(cx).state.hotbars.len() > 1 {
+            out.push(hotbars("Hotbar: Remove Hotbar ...", "Remove hotbar", |shell, id, window, cx| shell.remove_hotbar(id, window, cx)));
+        }
+        out.push(hotbars("Hotbar: Rename Hotbar ...", "Rename hotbar", |shell, id, window, cx| shell.rename_hotbar(id, window, cx)));
+        out.extend(open.into_iter().flat_map(ClusterPane::commands));
+        out
+    }
+
+    fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let link = |title: &'static str, icon: &'static str, page: Page| {
+            div()
+                .id(title)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(8.))
+                .cursor_pointer()
+                .role(Role::Button)
+                .aria_label(title)
+                .text_color(p.primary)
+                .on_click(cx.listener(move |this, _, window, cx| this.go(page.clone(), window, cx)))
+                .child(ui::material(icon, ui::ICON))
+                .child(title)
+                .child(ui::material("navigate_next", ui::ICON_SMALL))
+                .test_support()
+        };
+        div().size_full().flex().items_center().justify_center().child(
+            div()
+                .w(px(340.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(div().text_size(px(24.)).text_color(p.text_color_accent).child("Welcome to k8r!"))
+                .child("The contexts of your kubeconfig files are in the catalog. You can add more files and folders there, or paste a kubeconfig.")
+                .child(link("Browse Clusters in Catalog", "view_list", Page::Catalog))
+                .child(link("Open a Terminal", "terminal", Page::Terminal)),
+        )
+    }
+
+    pub fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page && self.show(page.clone(), window, cx) {
             let left = self.leave(page, cx);
             self.back.push(left);
@@ -163,7 +286,7 @@ impl Shell {
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.form = None;
         let id = match page {
-            Page::Catalog => return true,
+            Page::Catalog | Page::Welcome => return true,
             Page::Terminal => {
                 let dock = self.terminals.get_or_insert_with(|| cx.new(|cx| Dock::new(None, cx))).clone();
                 dock.update(cx, |dock, cx| dock.want_shell(window, cx));
@@ -229,7 +352,7 @@ impl Shell {
         cx.refresh_windows();
     }
 
-    fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         while let Some((page, inner)) = if back { self.back.pop() } else { self.forward.pop() } {
             if self.show(page.clone(), window, cx) {
                 let left = self.leave(page.clone(), cx);
@@ -332,9 +455,8 @@ impl Shell {
         });
     }
 
-    fn rename_hotbar(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = &store(cx).read(cx).state;
-        let Some(hotbar) = state.hotbars.iter().find(|h| h.id == state.active_hotbar_id).cloned() else { return };
+    fn rename_hotbar(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hotbar) = store(cx).read(cx).state.hotbars.iter().find(|h| h.id == id).cloned() else { return };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(hotbar.name));
         input.update(cx, |input, cx| input.focus(window, cx));
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -356,9 +478,8 @@ impl Shell {
         });
     }
 
-    fn remove_hotbar(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = &store(cx).read(cx).state;
-        let Some(hotbar) = state.hotbars.iter().find(|h| h.id == state.active_hotbar_id).cloned() else { return };
+    fn remove_hotbar(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hotbar) = store(cx).read(cx).state.hotbars.iter().find(|h| h.id == id).cloned() else { return };
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let id = hotbar.id.clone();
             dialog
@@ -370,7 +491,9 @@ impl Shell {
                         store.change(cx, |state| {
                             if state.hotbars.len() > 1 {
                                 state.hotbars.retain(|h| h.id != id);
-                                state.active_hotbar_id = state.hotbars.first().map(|h| h.id.clone()).unwrap_or_default();
+                                if state.active_hotbar_id == id {
+                                    state.active_hotbar_id = state.hotbars.first().map(|h| h.id.clone()).unwrap_or_default();
+                                }
                             }
                         });
                     });
@@ -391,8 +514,8 @@ impl Shell {
                 PopupMenuItem::new(title).on_click(move |_, window, cx| _ = this.update(cx, |shell, cx| act(shell, window, cx)))
             };
             menu.item(item("Add hotbar", |shell, _, cx| shell.add_hotbar(cx)))
-                .item(item("Rename hotbar", |shell, window, cx| shell.rename_hotbar(window, cx)))
-                .item(item("Remove hotbar", |shell, window, cx| shell.remove_hotbar(window, cx)).disabled(only))
+                .item(item("Rename hotbar", |shell, window, cx| shell.rename_hotbar(&active_hotbar(cx), window, cx)))
+                .item(item("Remove hotbar", |shell, window, cx| shell.remove_hotbar(&active_hotbar(cx), window, cx)).disabled(only))
         });
         div()
             .flex()
@@ -586,6 +709,10 @@ impl Shell {
     }
 }
 
+fn active_hotbar(cx: &App) -> String {
+    store(cx).read(cx).state.active_hotbar_id.clone()
+}
+
 /// Asks for kubeconfig files and folders. The catalog follows them from then on.
 pub fn sync_files(window: &mut Window, cx: &mut App) {
     let options = PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Sync".into()) };
@@ -609,6 +736,7 @@ impl Render for Shell {
             Page::Cluster(id) => self.clusters.get(id).map(|c| c.clone().into_any_element()),
             Page::AddCluster | Page::Settings(_) | Page::Preferences => self.form.clone().map(IntoElement::into_any_element),
             Page::Terminal => self.terminals.clone().map(IntoElement::into_any_element),
+            Page::Welcome => Some(self.render_welcome(cx).into_any_element()),
             Page::Catalog => None,
         };
         let content = content.unwrap_or_else(|| self.render_catalog(cx).into_any_element());
@@ -628,7 +756,6 @@ impl Render for Shell {
         };
         div()
             .relative()
-            .on_action(cx.listener(|this, _: &OpenPreferences, window, cx| this.go(Page::Preferences, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -638,5 +765,6 @@ impl Render for Shell {
             .child(self.render_top_bar(cx))
             .child(div().flex().flex_1().min_h_0().child(hotbar).child(div().flex_1().min_w_0().h_full().child(content)))
             .child(div().flex_none().h(px(21.)).bg(p.primary))
+            .children(self.palette.as_ref().map(|(list, hint, _)| commands::render(list, hint, cx)))
     }
 }

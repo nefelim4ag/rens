@@ -33,6 +33,7 @@ use k8r_core::watch::{self, Items, Query, Update};
 
 use crate::act;
 use crate::charts::{self, ChartDrawer};
+use crate::commands::{Command, short_name};
 use crate::dock::{Dock, Link, ShowRelease};
 use crate::drawer::Drawer;
 use crate::forwards;
@@ -64,6 +65,17 @@ enum Rows {
     Releases,
     Charts,
 }
+
+/// The groups of the sidebar: the order, the kinds, the id of Freelens, the title and the icon.
+const GROUPS: [(i64, Menu, &str, &str, &str); 7] = [
+    (30, Menu::Workloads, "sidebar-item-workloads", "Workloads", "workloads"),
+    (40, Menu::Config, "sidebar-item-config", "Config", "list"),
+    (50, Menu::Network, "sidebar-item-network", "Network", "device_hub"),
+    (60, Menu::Storage, "sidebar-item-storage", "Storage", "storage"),
+    (90, Menu::Helm, "sidebar-item-helm", "Helm", "helm"),
+    (100, Menu::Access, "sidebar-item-user-management", "Access Control", "security"),
+    (110, Menu::Custom, "sidebar-item-custom-resources", "Custom Resources", "extension"),
+];
 
 /// The pages of a group that show no kind of the API.
 fn own_pages(menu: Menu) -> &'static [(&'static str, &'static str)] {
@@ -488,6 +500,40 @@ impl ClusterPane {
         }
     }
 
+    /// Loads the page again, or connects again after a failure.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_ready() { self.reopen(window, cx) } else { self.connect(window, cx) }
+    }
+
+    pub fn open_shell(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dock) = &self.dock {
+            dock.update(cx, |dock, cx| dock.open_shell(window, cx));
+        }
+    }
+
+    /// The pages of the sidebar for the command palette.
+    pub fn commands(&self) -> Vec<Command> {
+        let Status::Ready(cluster) = &self.status else { return Vec::new() };
+        let id = self.entry.id.clone();
+        let command = |titles: &[&str], page: String, api: Option<&ApiResource>| {
+            let id = id.clone();
+            let aliases = api.map(|api| [api.plural.clone(), format!("{}.{}", api.plural, api.group)].into_iter().chain(short_name(&api.kind).map(Into::into)).collect());
+            Command { aliases: aliases.unwrap_or_default(), ..Command::new(titles.join(": "), move |shell, window, cx| shell.open_cluster_page(&id, page.clone(), window, cx)) }
+        };
+        let mut out = Vec::new();
+        if cluster.kind("", "Node").is_some() {
+            out.push(command(&["Cluster"], CLUSTER.into(), None));
+        }
+        let of = |menu: Menu| cluster.kinds.iter().filter(move |k| k.menu == menu);
+        out.extend(of(Menu::Top).map(|k| command(&[&k.title], key(&k.api.group, &k.api.kind), Some(&k.api))));
+        for (_, menu, _, title, _) in GROUPS {
+            out.extend(own_pages(menu).iter().map(|(page, name)| command(&[title, name], (*page).into(), None)));
+            out.extend(of(menu).map(|k| command(&[title, &k.title], key(&k.api.group, &k.api.kind), Some(&k.api))));
+        }
+        out.extend(cluster.custom.iter().map(|c| command(&["Custom Resources", &c.api.group, &c.api.kind], key(&c.api.group, &c.api.kind), Some(&c.api))));
+        out
+    }
+
     fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_page(self.page.clone(), window, cx);
     }
@@ -497,7 +543,7 @@ impl ClusterPane {
     }
 
     /// Opens a page because the user asks for it, so `Back` can return to the page before it.
-    fn navigate(&mut self, page: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn navigate(&mut self, page: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             cx.emit(PageLeft(self.page.clone()));
         }
@@ -956,16 +1002,7 @@ impl ClusterPane {
             };
             items.push((place(id, order), self.render_item(page.clone(), icon, title, Some(page), Vec::new(), cx)));
         }
-        let groups = [
-            (30, Menu::Workloads, "sidebar-item-workloads", "Workloads", "workloads"),
-            (40, Menu::Config, "sidebar-item-config", "Config", "list"),
-            (50, Menu::Network, "sidebar-item-network", "Network", "device_hub"),
-            (60, Menu::Storage, "sidebar-item-storage", "Storage", "storage"),
-            (90, Menu::Helm, "sidebar-item-helm", "Helm", "helm"),
-            (100, Menu::Access, "sidebar-item-user-management", "Access Control", "security"),
-            (110, Menu::Custom, "sidebar-item-custom-resources", "Custom Resources", "extension"),
-        ];
-        for (order, menu, id, title, icon) in groups {
+        for (order, menu, id, title, icon) in GROUPS {
             let mut children = of(menu);
             let own = own_pages(menu).iter().map(|(page, title)| Child::page((*page).into(), *title));
             match menu {

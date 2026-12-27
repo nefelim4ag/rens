@@ -83,6 +83,10 @@ const FONTS: &[&[u8]] = &[
 
 fn options(cx: &App) -> WindowOptions {
     WindowOptions {
+        #[cfg(target_os = "linux")]
+        app_id: Some("rens".into()),
+        #[cfg(target_os = "linux")]
+        icon: Some(std::sync::Arc::new(image::load_from_memory(include_bytes!("../../../assets/app/rens.png")).expect("Rens icon").into_rgba8())),
         window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
         titlebar: Some(TitlebarOptions {
             title: Some("Rens".into()),

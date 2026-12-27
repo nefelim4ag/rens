@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rens
+Comment=Manage Kubernetes clusters
+Exec=rens
+Icon=rens
+Terminal=false
+Categories=Development;System;
+StartupWMClass=rens

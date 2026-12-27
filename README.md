@@ -13,6 +13,15 @@ Download a package and `SHA256SUMS` from [GitHub Releases](https://github.com/rv
 | Windows x64 | ZIP | Extract the archive and run `rens.exe`. The executable is unsigned. Install `kubectl` and `helm` separately and add them to `PATH`. |
 | Linux x64 | tar.gz | Extract the archive and run `./rens` from its directory. The build targets Ubuntu 24.04 with Wayland or X11. |
 
+For a Linux desktop launcher, run these commands from the extracted directory
+with `~/.local/bin` on your `PATH`. Wayland uses the launcher to find the icon.
+
+```sh
+install -Dm755 rens ~/.local/bin/rens
+install -Dm644 rens.png ~/.local/share/icons/hicolor/1024x1024/apps/rens.png
+install -Dm644 rens.desktop ~/.local/share/applications/rens.desktop
+```
+
 ## Run and test
 
 Use a Rust toolchain that supports the 2024 edition. From the workspace root,

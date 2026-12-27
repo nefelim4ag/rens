@@ -98,7 +98,7 @@ jobs:
         if: steps.release.outcome == 'success' && runner.os == 'Linux'
         run: |
           mkdir dist "$PACKAGE"
-          cp target/release/rens README.md NOTICE assets/LICENSE-freelens "$PACKAGE/"
+          cp target/release/rens README.md NOTICE assets/LICENSE-freelens assets/app/rens.png assets/app/rens.desktop "$PACKAGE/"
           tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

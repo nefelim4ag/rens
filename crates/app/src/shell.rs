@@ -23,7 +23,7 @@ use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
 use crate::overview::OpenSettings;
 use crate::preferences::PreferencesPage;
-use crate::store::store;
+use crate::store::{Notice, store};
 use crate::theme::pal;
 use crate::ui::{self, px};
 
@@ -112,6 +112,10 @@ impl Shell {
             cx.observe(&store(cx), |this, _, cx| {
                 this.restyle(cx);
                 cx.notify();
+            }),
+            cx.subscribe_in(&store(cx), window, |_, _, Notice(text, is_problem), window, cx| {
+                let text = text.clone();
+                window.push_notification(if *is_problem { Notification::warning(text).autohide(false) } else { Notification::info(text) }, cx);
             }),
             cx.observe_window_appearance(window, |this, _, cx| {
                 this.style = None;

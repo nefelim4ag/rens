@@ -238,10 +238,10 @@
 - [x] Path to helm binary
 - [x] Server-side apply
 - [x] Synced Items
-- [ ] Kubectl binary download
-- [ ] Directory for binaries
-- [ ] Download mirror
-- [ ] Custom mirror URL
+- [x] Kubectl binary download. Freelens поставляет kubectl и helm вместе с приложением. k8r берёт их из PATH, а если helm там нет, загружает его. Контрольные суммы те же
+- [x] Directory for binaries
+- [x] Download mirror
+- [x] Custom mirror URL
 - [x] Path to kubectl binary
 - [x] Accent color
 - [x] Overview style

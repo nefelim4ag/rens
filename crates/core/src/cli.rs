@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 use crate::json::Json;
+use crate::programs::Loaded;
 use crate::cluster::RUNTIME;
 use crate::shell_env::Env;
 use crate::state::{ClusterSettings, Preferences};
@@ -36,10 +37,10 @@ fn program(own: &[&String], name: &str, env: &Env) -> Option<PathBuf> {
 
 impl Cli {
     /// Blocks on files.
-    pub fn new(path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env) -> Result<Self> {
-        let kubectl = program(&[&settings.preferences.kubectl_path, &preferences.kubectl_binaries_path], "kubectl", env);
-        let kubectl = kubectl.ok_or_else(|| Error::Command("kubectl is not in the PATH of the login shell. Install it, or set its path in the settings.".into()))?;
-        let helm = program(&[&settings.preferences.helm_path, &preferences.helm_binaries_path], "helm", env);
+    pub fn new(path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env, loaded: &Loaded) -> Result<Self> {
+        let kubectl = program(&[&settings.preferences.kubectl_path, &loaded.kubectl, &preferences.kubectl_binaries_path], "kubectl", env);
+        let kubectl = kubectl.ok_or_else(|| Error::Command("k8r has no kubectl. It is not in the PATH of the login shell, and it was not downloaded. Set its path in the settings.".into()))?;
+        let helm = program(&[&settings.preferences.helm_path, &preferences.helm_binaries_path, &loaded.helm], "helm", env);
         let mut config = isolated(kubeconfig::read(path)?, path, context, settings.preferences.https_proxy.trim())?;
         let namespace = settings.preferences.default_namespace.trim();
         if let Some(context) = config.contexts.first_mut().and_then(|c| c.context.as_mut()).filter(|_| !namespace.is_empty()) {
@@ -55,8 +56,8 @@ impl Cli {
     }
 
     /// For the commands of Helm that need no cluster. Blocks on files.
-    pub fn without_cluster(preferences: &Preferences, env: &Env) -> Result<Self> {
-        let helm = program(&[&preferences.helm_binaries_path], "helm", env);
+    pub fn without_cluster(preferences: &Preferences, env: &Env, loaded: &Loaded) -> Result<Self> {
+        let helm = program(&[&preferences.helm_binaries_path, &loaded.helm], "helm", env);
         let mut helm_env = env.clone();
         crate::http::set_proxy(&mut helm_env, &preferences.https_proxy, None);
         Self::with(&Kubeconfig::default(), PathBuf::from("kubectl"), helm, env.clone(), helm_env)
@@ -100,14 +101,23 @@ impl Cli {
         serde_json::from_slice(&output.stdout).map_err(|e| Error::Command(format!("kubectl apply gave no object: {e}")))
     }
 
+    /// The folders of the programs that the `PATH` of the user does not lead to.
+    fn folders(&self) -> Vec<String> {
+        let programs = [("kubectl", Some(&self.kubectl)), ("helm", self.helm.as_ref())];
+        let hidden = programs.into_iter().filter_map(|(name, path)| path.filter(|p| p.ends_with(name) && find(name, &self.env).as_ref() != Some(p)));
+        hidden.filter_map(|p| p.parent()).map(|p| quote(&p.display().to_string())).collect()
+    }
+
     /// How to start `shell` so that it uses this cluster. Blocks on files.
     ///
     /// The start files of the user can set `KUBECONFIG` too. A terminal of one cluster would then change another one.
-    /// So the value of this cluster is set after them.
+    /// So the value of this cluster is set after them. The same is true for `PATH`.
     pub fn shell(&self, shell: &str) -> Result<(Vec<String>, Env)> {
         let folder = self.kubeconfig.parent().unwrap_or(Path::new("/"));
         let (own, config) = (quote(&folder.display().to_string()), quote(&self.kubeconfig.display().to_string()));
         let mut env = self.env.clone();
+        let folders = self.folders();
+        let set = folders.iter().fold(format!("export KUBECONFIG={config}\n"), |set, folder| format!("{set}export PATH={folder}:\"$PATH\"\n"));
         let args = match Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or_default() {
             "zsh" => {
                 // zsh reads its files from ZDOTDIR. Each of these runs the one of the user.
@@ -115,7 +125,7 @@ impl Cli {
                 let back = format!("ZDOTDIR={own}\n");
                 // The global file has put the history into ZDOTDIR.
                 let history = format!("[ \"$HISTFILE\" = {own}/.zsh_history ] && HISTFILE=\"$K8R_ZDOTDIR/.zsh_history\"\n");
-                let last = format!("unset K8R_ZDOTDIR\nexport KUBECONFIG={config}\n");
+                let last = format!("unset K8R_ZDOTDIR\n{set}");
                 for (name, text) in [
                     (".zshenv", run(".zshenv") + &back),
                     (".zprofile", run(".zprofile") + &back),
@@ -132,10 +142,10 @@ impl Cli {
             "bash" => {
                 let file = folder.join("bashrc");
                 let user = "[ -r /etc/profile ] && . /etc/profile\nfor f in ~/.bash_profile ~/.bash_login ~/.profile; do [ -r \"$f\" ] && { . \"$f\"; break; }; done\nunset f\n";
-                files::write_private(&file, format!("{user}export KUBECONFIG={config}\n").as_bytes())?;
+                files::write_private(&file, format!("{user}{set}").as_bytes())?;
                 vec!["--init-file".into(), file.display().to_string()]
             }
-            "fish" => vec!["--login".into(), "--init-command".into(), format!("set -gx KUBECONFIG {config}")],
+            "fish" => vec!["--login".into(), "--init-command".into(), folders.iter().fold(format!("set -gx KUBECONFIG {config}"), |set, folder| format!("{set}; set -gx PATH {folder} $PATH"))],
             _ => vec!["-l".into()],
         };
         Ok((args, env))
@@ -345,7 +355,7 @@ contexts:
         settings.preferences.https_proxy = "http://127.0.0.1:1".into();
         settings.preferences.kubectl_path = "/bin/echo".into();
         let env = Env::from([("PATH".into(), "/bin".into())]);
-        let cli = Cli::new(&path, "one", &settings, &Preferences::default(), &env).unwrap();
+        let cli = Cli::new(&path, "one", &settings, &Preferences::default(), &env, &Loaded::default()).unwrap();
         let own = std::fs::read_to_string(&cli.kubeconfig).unwrap();
         assert!(own.contains("s3cret") && !own.contains("other-secret") && !own.contains("https://two"), "{own}");
         assert!(own.contains(&dir.0.join("ca.crt").display().to_string()) && own.contains("http://127.0.0.1:1") && own.contains(r#""current-context":"one""#), "{own}");
@@ -359,9 +369,30 @@ contexts:
         let file = cli.kubeconfig.clone();
         drop(cli);
         assert!(!file.exists() && !file.parent().unwrap().exists());
-        assert!(Cli::new(&path, "none", &settings, &Preferences::default(), &env).is_err());
+        assert!(Cli::new(&path, "none", &settings, &Preferences::default(), &env, &Loaded::default()).is_err());
         settings.preferences.kubectl_path.clear();
-        assert!(Cli::new(&path, "one", &settings, &Preferences::default(), &Env::from([("PATH".into(), "/none".into())])).is_err());
+        assert!(Cli::new(&path, "one", &settings, &Preferences::default(), &Env::from([("PATH".into(), "/none".into())]), &Loaded::default()).is_err());
+    }
+
+    /// The start files of the user can change `PATH`. The loaded kubectl must still be the first one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_shell_finds_the_loaded_kubectl() {
+        let dir = TempDir::new("cli shell");
+        let loaded = Loaded { kubectl: dir.0.join("own/kubectl").display().to_string(), helm: String::new() };
+        for file in [".zshrc", ".bash_profile"] {
+            std::fs::write(dir.0.join(file), "export PATH=/usr/bin:/bin KUBECONFIG=/wrong\n").unwrap();
+        }
+        let path = dir.0.join("config");
+        std::fs::write(&path, "{contexts: [{name: one, context: {cluster: c, user: u}}], clusters: [{name: c, cluster: {server: 'https://one'}}]}").unwrap();
+        let env = Env::from([("PATH".into(), "/bin".into()), ("HOME".into(), dir.0.display().to_string())]);
+        let cli = Cli::new(&path, "one", &ClusterSettings::default(), &Preferences::default(), &env, &loaded).unwrap();
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let (args, env) = cli.shell(shell).unwrap();
+            let output = std::process::Command::new(shell).args(args).args(["-i", "-c", "echo \"$PATH $KUBECONFIG\""]).env_clear().envs(env).output().unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert_eq!(said.trim(), format!("{}/own:/usr/bin:/bin {}", dir.0.display(), cli.kubeconfig.display()), "{shell}: {}", String::from_utf8_lossy(&output.stderr));
+        }
     }
 
     #[test]

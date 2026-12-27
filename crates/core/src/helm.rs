@@ -344,7 +344,7 @@ pub struct Helm {
 
 impl Helm {
     pub fn new(cli: Arc<Cli>, server_side: bool) -> Result<Self> {
-        let program = cli.helm.clone().ok_or_else(|| Error::Command("helm is not in the PATH of the login shell. Install it, or set its path in the settings.".into()))?;
+        let program = cli.helm.clone().ok_or_else(|| Error::Command("k8r has no helm. It is not in the PATH of the login shell, and it could not be downloaded. Set its path in the settings.".into()))?;
         Ok(Self { program, cli, server_side })
     }
 

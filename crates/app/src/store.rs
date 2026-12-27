@@ -6,13 +6,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use futures::future::Shared;
 use gpui_kit::*;
 use k8r_core::cluster::RUNTIME;
 use k8r_core::format::set_zone;
 use k8r_core::http::{self, Net};
 use k8r_core::kubeconfig::{self, Entry};
+use k8r_core::programs::{self, Loaded};
 use k8r_core::shell_env::{self, Env};
 use k8r_core::state::{self, ClusterSettings, ClusterView, State};
 use k8r_core::theme::{self, Themes};
@@ -33,6 +34,11 @@ pub struct Store {
     save: Option<Task<()>>,
     _sync: Task<()>,
 }
+
+/// What the user must know now, and if it is a problem.
+pub struct Notice(pub String, pub bool);
+
+impl EventEmitter<Notice> for Store {}
 
 struct Handle(Entity<Store>);
 
@@ -62,6 +68,23 @@ pub fn init(cx: &mut App) -> Result<()> {
     .detach();
     cx.set_global(Handle(store));
     Ok(())
+}
+
+/// Loads the programs that are missing. `version` is the one of the cluster, `own` its kubectl from the settings.
+pub fn programs(version: Option<String>, own: String, cx: &App) -> Task<std::result::Result<Loaded, String>> {
+    let entity = store(cx);
+    let store = entity.read(cx);
+    let (net, env, preferences) = (store.net(cx), store.env(), store.state.preferences.clone());
+    let folder = store.path.parent().map(Path::to_path_buf).unwrap_or_default();
+    cx.spawn(async move |cx| {
+        let (net, env) = (net.await?, env.await.map_err(|e| e.to_string())?);
+        let (say, mut said) = futures::channel::mpsc::unbounded();
+        let work = RUNTIME.spawn(async move { programs::load(version.as_deref(), &own, &preferences, &env, &net, &folder, &say).await });
+        while let Some((text, is_problem)) = said.next().await {
+            entity.update(cx, |_, cx| cx.emit(Notice(text, is_problem)));
+        }
+        work.await.map_err(|e| e.to_string())
+    })
 }
 
 fn report(result: Result<()>) {

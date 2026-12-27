@@ -14,6 +14,8 @@ use crate::shell_env::Env;
 use crate::{Error, Result};
 
 const REDIRECTS: usize = 5;
+/// A server that sends nothing for this time is lost.
+const STALL: Duration = Duration::from_secs(30);
 
 /// How the app reaches the internet. The clusters have their own settings.
 #[derive(Clone)]
@@ -68,7 +70,8 @@ async fn step(url: &Uri, net: &Net, limit: usize) -> Result<Step> {
     let path = url.path_and_query().map_or("/", |p| p.as_str());
     // Some servers, such as the one of GitHub, refuse a request without a name of the client.
     let request = Request::get(path).header(header::USER_AGENT, "k8r").body(Body::empty()).map_err(|e| Error::Invalid(e.to_string()))?;
-    let answer = client.send(request).await?;
+    let lost = |_| Error::Invalid(format!("{url} sends nothing for {} s", STALL.as_secs()));
+    let answer = tokio::time::timeout(STALL, client.send(request)).await.map_err(lost)??;
     let status = answer.status();
     if status.is_redirection() {
         let to = answer.headers().get(header::LOCATION).and_then(|v| v.to_str().ok());
@@ -78,7 +81,7 @@ async fn step(url: &Uri, net: &Net, limit: usize) -> Result<Step> {
         return Err(Error::Invalid(format!("{url} answers {status}")));
     }
     let (mut body, mut bytes) = (answer.into_body(), Vec::new());
-    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+    while let Some(frame) = tokio::time::timeout(STALL, poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))).await.map_err(lost)? {
         if let Ok(data) = frame?.into_data() {
             if bytes.len() + data.len() > limit {
                 return Err(Error::Invalid(format!("{url} is larger than {limit} bytes")));

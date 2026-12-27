@@ -130,14 +130,17 @@ impl Dock {
         let Some(Link { entry, .. }) = self.link.clone() else { return Task::ready(Err("This terminal has no cluster.".into())) };
         let store = store(cx).read(cx);
         let (settings, preferences, env) = (store.settings(&entry.id), store.state.preferences.clone(), store.env());
+        let version = self.link.as_ref().map(|l| l.cluster.version.clone());
         // Another path or proxy needs new tools. The old ones stay for the programs that use them.
         if let Some((_, _, cli)) = self.cli.as_ref().filter(|(s, p, _)| *s == settings && *p == preferences) {
             return Task::ready(Ok(cli.clone()));
         }
+        let loaded = crate::store::programs(version, settings.preferences.kubectl_path.clone(), cx);
         cx.spawn(async move |this, cx| {
+            let loaded = loaded.await?;
             let env = env.await.map_err(|e| e.to_string())?;
             let made = cx.background_spawn(async move {
-                let made = Cli::new(&entry.path, &entry.context, &settings, &preferences, &env);
+                let made = Cli::new(&entry.path, &entry.context, &settings, &preferences, &env, &loaded);
                 made.map(|cli| (settings, preferences, Arc::new(cli)))
             });
             let made = made.await.map_err(|e| e.to_string())?;

@@ -36,7 +36,7 @@ async fn test_cluster() -> (Cluster, Cli) {
     let settings = ClusterSettings::default();
     let cluster = connect(&path, CONTEXT, &settings, &env, |_| ()).await.unwrap();
     assert!(cluster.version.starts_with('v'));
-    (cluster, Cli::new(&path, CONTEXT, &settings, &Preferences::default(), &env).unwrap())
+    (cluster, Cli::new(&path, CONTEXT, &settings, &Preferences::default(), &env, &Default::default()).unwrap())
 }
 
 fn target(cluster: &Cluster, group: &str, kind: &str, namespace: Option<&str>, name: &str) -> Target {

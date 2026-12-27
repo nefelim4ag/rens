@@ -130,9 +130,10 @@ impl Repositories {
     fn with_helm<T: Send + 'static, F: Future<Output = k8r_core::Result<T>> + Send + 'static>(&self, work: impl FnOnce(Helm) -> F + Send + 'static, cx: &mut Context<Self>) -> Task<Result<T, String>> {
         let store = store(cx).read(cx);
         let (env, preferences) = (store.env(), store.state.preferences.clone());
+        let loaded = crate::store::programs(None, String::new(), cx);
         cx.background_spawn(async move {
-            let env = env.await.map_err(|e| e.to_string())?;
-            let cli = Cli::without_cluster(&preferences, &env).map_err(|e| e.to_string())?;
+            let (env, loaded) = (env.await.map_err(|e| e.to_string())?, loaded.await?);
+            let cli = Cli::without_cluster(&preferences, &env, &loaded).map_err(|e| e.to_string())?;
             run(async move { work(Helm::new(Arc::new(cli), preferences.helm_server_side)?).await }).await.map_err(|e| e.to_string())
         })
     }

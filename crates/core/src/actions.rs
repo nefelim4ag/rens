@@ -179,40 +179,55 @@ impl Target {
     pub async fn set_data(&self, values: &[(String, String, String)]) -> Result<()> {
         let is_secret = self.api.kind == "Secret";
         let data: serde_json::Map<_, _> = values.iter().map(|(k, _, v)| (k.clone(), Value::from(v.as_str()))).collect();
-        self.change(|now| {
-            let other = values.iter().find(|(key, seen, _)| {
-                let value = now.at("/data").get(key).and_then(Value::as_str).unwrap_or_default();
-                let text = if is_secret { crate::details::decode(value).unwrap_or_else(|| value.to_owned()) } else { value.to_owned() };
-                text != *seen
-            });
+        let value_of = |now: &Value, key: &str| {
+            let value = now.at("/data").get(key).and_then(Value::as_str)?;
+            Some(if is_secret { crate::details::decode(value).unwrap_or_else(|| value.to_owned()) } else { value.to_owned() })
+        };
+        let make = |now: &Value| {
+            let other = values.iter().find(|(key, seen, _)| value_of(now, key).unwrap_or_default() != *seen);
             if let Some((key, ..)) = other {
-                return Err(Error::Conflict(format!("Somebody else changed the value {key} in the cluster. Nothing was saved. Copy your text, then open the object again.")));
+                return Err(Error::Conflict(format!("The value {key} changed in the cluster after you opened it. k8r did not save your text.")));
             }
             Ok((None, Patch::Merge(json!({"metadata": {"resourceVersion": now.at("/metadata/resourceVersion")}, if is_secret { "stringData" } else { "data" }: data}))))
-        })
-        .await
+        };
+        self.change(make, |now| values.iter().all(|(key, _, new)| value_of(now, key).as_ref() == Some(new))).await
     }
 
-    /// Sends the patch that `make` gives for the object of now. The patch must fail for a newer version of the object.
-    /// The status of an object changes often, so this tries again with the newer version.
-    async fn change(&self, make: impl Fn(&Value) -> Result<(Option<&'static str>, Patch<Value>)>) -> Result<()> {
-        let mut now = self.get().await?;
-        for tries in 1.. {
+    /// Sends the patch that `make` gives for the object of now. The patch must have the version of that object.
+    /// The status of an object changes often, so a patch for an old version goes out again with the newer one. No other error has a second try.
+    async fn change(&self, make: impl Fn(&Value) -> Result<(Option<&'static str>, Patch<Value>)>, is_done: impl Fn(&Value) -> bool) -> Result<()> {
+        let mut refused = String::new();
+        for _ in 0..5 {
+            let now = self.get().await?;
+            // The answer to an earlier try of the user can be lost.
+            if is_done(&now) {
+                return Ok(());
+            }
             let (part, patch) = make(&now)?;
             let (api, params) = (self.api(), PatchParams::default());
-            let sent = match part {
-                Some(part) => timed(api.patch_subresource(part, &self.name, &params, &patch)).await,
-                None => timed(api.patch(&self.name, &params, &patch)).await,
+            let request = async {
+                match part {
+                    Some(part) => api.patch_subresource(part, &self.name, &params, &patch).await,
+                    None => api.patch(&self.name, &params, &patch).await,
+                }
             };
-            let Err(error) = sent else { break };
-            let version = now.str("/metadata/resourceVersion").to_owned();
-            now = self.get().await?;
-            // The same version means that the patch itself is wrong.
-            if tries == 5 || now.str("/metadata/resourceVersion") == version {
-                return Err(error);
+            let lost = match tokio::time::timeout(Duration::from_secs(30), request).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(kube::Error::Api(status))) if status.code == 409 => {
+                    refused = status.message;
+                    continue;
+                }
+                Ok(Err(kube::Error::Api(status))) if (400..500).contains(&status.code) => return Err(kube::Error::Api(status).into()),
+                Ok(Err(error)) => Error::from(error).to_string(),
+                Err(_) => "the API server did not answer in 30 s".to_owned(),
+            };
+            // The server can have done its work before the answer was lost.
+            if self.get().await.is_ok_and(|now| is_done(&now)) {
+                return Ok(());
             }
+            return Err(Error::Kube(format!("k8r does not know if the change is saved, because the answer of the cluster was lost: {lost}. Your text is still here. Save again to check it.")));
         }
-        Ok(())
+        Err(Error::Kube(format!("The object changes all the time, so k8r could not save. {refused}")))
     }
 
     /// Makes a new object: `body` has the fields that its kind needs.
@@ -227,17 +242,18 @@ impl Target {
 
     /// `save` is what the user changed in `first`. A change of the same places by somebody else is a conflict.
     pub async fn save(&self, first: &Value, save: &Save) -> Result<()> {
-        self.change(|now| {
+        let make = |now: &Value| {
             let places = edit::conflicts(first, now, save);
             if !places.is_empty() {
-                return Err(Error::Conflict(format!("Somebody else changed {} in the cluster after you opened it. Nothing was saved.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
+                return Err(Error::Conflict(format!("The cluster has other changes in {} since you opened the object. k8r did not save your text.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
             }
             let version = now.at("/metadata/resourceVersion").clone();
             Ok(match save.clone() {
                 Save::Patch(patch) => {
                     let mut patch = edit::patch_for(now, &patch)?;
+                    // With an old version the server answers 409. A `test` operation would give the code of any wrong patch.
                     let path = json_patch::jsonptr::PointerBuf::from_tokens(["metadata", "resourceVersion"]);
-                    patch.0.insert(0, json_patch::PatchOperation::Test(json_patch::TestOperation { path, value: version }));
+                    patch.0.push(json_patch::PatchOperation::Add(json_patch::AddOperation { path, value: version }));
                     (None, Patch::Json(patch))
                 }
                 Save::Resize(mut value) => {
@@ -247,8 +263,8 @@ impl Target {
                     (Some("resize"), Patch::Strategic(value))
                 }
             })
-        })
-        .await
+        };
+        self.change(make, |now| edit::is_saved(first, now, save)).await
     }
 }
 
@@ -575,5 +591,82 @@ mod tests {
         assert_eq!(node_shell_requests(409), ["GET", "POST"]);
         // The server can have made the pod before this error.
         assert_eq!(node_shell_requests(500), ["GET", "POST", "GET", "DELETE", "own"]);
+    }
+
+    /// What the server does with a patch.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answer {
+        Saves,
+        SavesAndIsLost,
+        IsLost,
+        /// The object also gets a new version.
+        Refuses(u16),
+    }
+
+    /// Changes the value `a` of a config map from 1 to 2, once with the editor and once with a field. The last answer comes again for each later patch.
+    fn save_requests(answers: &'static [Answer]) -> [(usize, Result<()>); 2] {
+        use kube::client::Body;
+        [true, false].map(|with_editor| {
+            let first = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "uid": "u", "resourceVersion": "1"}, "data": {"a": "1"}});
+            let state = std::sync::Arc::new(std::sync::Mutex::new((first.clone(), 0)));
+            let server = state.clone();
+            let service = tower::service_fn(move |request: http::Request<Body>| {
+                let mut state = server.lock().unwrap();
+                let (object, patches) = &mut *state;
+                let mut code = 200;
+                let mut lost = false;
+                if request.method() == "PATCH" {
+                    let answer = answers[(*patches).min(answers.len() - 1)];
+                    *patches += 1;
+                    object["metadata"]["resourceVersion"] = (*patches + 1).to_string().into();
+                    match answer {
+                        Answer::Saves | Answer::SavesAndIsLost => object["data"]["a"] = "2".into(),
+                        Answer::IsLost => {}
+                        Answer::Refuses(refusal) => code = refusal,
+                    }
+                    lost = matches!(answer, Answer::SavesAndIsLost | Answer::IsLost);
+                }
+                let body = if code == 200 { object.clone() } else { json!({"kind": "Status", "status": "Failure", "message": "no", "reason": "x", "code": code}) };
+                async move {
+                    if lost {
+                        return Err(kube::Error::Service("lost".into()));
+                    }
+                    Ok(http::Response::builder().status(code).body(Body::from(body.to_string().into_bytes())).unwrap())
+                }
+            });
+            let result = RUNTIME.block_on(async {
+                let api = ApiResource { group: String::new(), version: "v1".into(), api_version: "v1".into(), kind: "ConfigMap".into(), plural: "configmaps".into() };
+                let map = Target { client: Client::new(service, "default"), api, namespace: Some("n".into()), name: "c".into(), uid: Some("u".into()) };
+                if with_editor {
+                    let mut mine = first.clone();
+                    mine["data"]["a"] = "2".into();
+                    map.save(&first, &edit::changes(&first, &mine).unwrap().unwrap()).await
+                } else {
+                    map.set_data(&[("a".into(), "1".into(), "2".into())]).await
+                }
+            });
+            let patches = state.lock().unwrap().1;
+            (patches, result)
+        })
+    }
+
+    #[test]
+    fn only_an_old_version_is_sent_again() {
+        use Answer::*;
+        for (patches, result) in save_requests(&[Saves]).into_iter().chain(save_requests(&[SavesAndIsLost])) {
+            assert!(patches == 1 && result.is_ok(), "{patches} {result:?}");
+        }
+        for (patches, result) in save_requests(&[Refuses(409), Refuses(409), Saves]) {
+            assert!(patches == 3 && result.is_ok(), "{patches} {result:?}");
+        }
+        for (patches, result) in save_requests(&[Refuses(403)]) {
+            assert!(patches == 1 && matches!(result, Err(Error::Forbidden(_))), "{patches} {result:?}");
+        }
+        for (patches, result) in save_requests(&[Refuses(409)]) {
+            assert!(patches == 5 && matches!(result, Err(Error::Kube(_))), "{patches} {result:?}");
+        }
+        for (patches, result) in save_requests(&[IsLost]).into_iter().chain(save_requests(&[Refuses(500)])) {
+            assert!(patches == 1 && result.as_ref().unwrap_err().to_string().contains("does not know"), "{patches} {result:?}");
+        }
     }
 }

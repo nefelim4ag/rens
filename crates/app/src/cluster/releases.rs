@@ -33,20 +33,22 @@ impl ClusterPane {
         }
         let lists: Vec<_> = kinds.into_iter().map(|(name, kind)| (name, watch::follow(cluster.client.clone(), kind, query.clone(), move |object| Release::read(name, object)))).collect();
         self._watch = cx.spawn_in(window, async move |this, cx| {
-            // The first list has the default place of releases, so only its problems are shown.
+            // The first list has the default place of releases, so the screen waits for it.
             let mut lists: Vec<_> = lists.into_iter().map(|(_, list)| (list, Items::default(), false)).collect();
             loop {
                 let next = lists.iter_mut().enumerate().map(|(ix, (list, ..))| Box::pin(async move { (ix, list.updates.next().await) }));
                 let ((ix, update), ..) = futures::future::select_all(next).await;
                 let (Some(update), Some((_, items, loaded))) = (update, lists.get_mut(ix)) else { return };
-                let error = items.apply(update).err();
+                // Each list keeps its errors.
+                _ = items.apply(update);
                 *loaded = true;
-                if ix > 0 && (error.is_some() || !lists.first().is_some_and(|l| l.2)) {
+                if !lists.first().is_some_and(|l| l.2) {
                     continue;
                 }
                 let all = latest(lists.iter().flat_map(|(_, items, _)| items.iter()));
                 // An empty list of ConfigMaps does not mean that there are no releases.
-                let error = error.or_else(|| hidden.filter(|_| all.is_empty()).map(str::to_owned));
+                let errors: Vec<_> = lists.iter().filter_map(|(_, items, _)| items.error()).collect();
+                let error = Some(errors.join("\n")).filter(|e| !e.is_empty()).or_else(|| hidden.filter(|_| all.is_empty()).map(str::to_owned));
                 if this.update_in(cx, |this, window, cx| this.show_releases(all, error, window, cx)).is_err() {
                     return;
                 }

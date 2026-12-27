@@ -108,7 +108,13 @@ pub fn follow(client: Client, namespace: &str, sources: Vec<Source>, tail: i64, 
                         }
                         Update::Loaded
                     }
-                    Ok(Some(Item::Failed(source, text))) => Update::Failed(source, text),
+                    Ok(Some(Item::Failed(source, text))) => {
+                        // Lines after an error mean that the log works again, so the lines before it go first.
+                        if !batch.is_empty() && out.send(Update::Lines(std::mem::take(&mut batch))).await.is_err() {
+                            return;
+                        }
+                        Update::Failed(source, text)
+                    }
                     Err(()) => Update::Lines(std::mem::take(&mut batch)),
                 };
                 if out.send(update).await.is_err() {
@@ -423,5 +429,13 @@ mod tests {
             assert!(std::fs::read_to_string(&path).unwrap() == format!("[p] one\n[p] {long}\n[p] last\n[q] one\n[q] {long}\n[q] last\n"));
         });
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_error_of_an_old_log_comes_last() {
+        let broken = crate::connection::tests::server(|_| futures::stream::iter([log_line(1), Err(kube::Error::Service("lost".into()))]).boxed());
+        let all: Vec<_> = crate::cluster::RUNTIME.block_on(follow(broken, "ns", vec![source("p")], 500, true).updates.by_ref().collect());
+        let failed = all.iter().position(|u| matches!(u, Update::Failed(_, text) if text.contains("not complete"))).unwrap();
+        assert_eq!((count(&all[..failed]), count(&all[failed..])), (1, 0));
     }
 }

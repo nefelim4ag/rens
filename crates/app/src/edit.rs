@@ -39,16 +39,6 @@ struct Loaded {
     object: Value,
 }
 
-/// Somebody else changed the same places of the object.
-struct Conflict {
-    /// The object as it is now.
-    now: Value,
-    /// The object with the text of the user in the changed places.
-    merged: Value,
-    /// These places in the cluster, and in the text of the user.
-    texts: [SharedString; 2],
-}
-
 pub struct EditView {
     editor: Entity<EditorState>,
     dock: WeakEntity<Dock>,
@@ -59,7 +49,8 @@ pub struct EditView {
     managed: bool,
     busy: bool,
     error: Option<SharedString>,
-    conflict: Option<Conflict>,
+    /// The object of now, when the cluster has other changes in the places that the user changed.
+    conflict: Option<Value>,
     _work: Task<()>,
 }
 
@@ -148,7 +139,11 @@ impl EditView {
         if !sorted && self.sorted {
             object = ordered_as(object, &loaded.object);
         }
-        (self.sorted, self.managed, self.error) = (sorted, managed, None);
+        (self.sorted, self.managed) = (sorted, managed);
+        // The text of a conflict belongs to its buttons.
+        if self.conflict.is_none() {
+            self.error = None;
+        }
         self.set_text(&object, window, cx);
     }
 
@@ -181,7 +176,7 @@ impl EditView {
                 let saved = target.save(&first, &save).await;
                 let conflict = match &saved {
                     // Without the object of now there is nothing to compare.
-                    Err(Error::Conflict(_)) => target.get().await.ok().and_then(|now| conflict(&first, now, &current, &save)),
+                    Err(Error::Conflict(_)) => target.get().await.ok(),
                     _ => None,
                 };
                 Ok((saved, conflict))
@@ -274,21 +269,47 @@ impl EditView {
 
     /// Takes the object of now from the cluster, with or without the changes of the user.
     fn resolve(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(conflict), Some(loaded)) = (self.conflict.take(), &mut self.loaded) else { return };
-        loaded.object = conflict.now;
-        self.error = None;
-        if keep {
-            let merged = if self.managed { conflict.merged } else { edit::without_managed_fields(conflict.merged) };
-            self.set_text(&merged, window, cx);
-        } else {
-            self.show(window, cx);
-        }
         cx.notify();
+        let merged = if keep {
+            // The user can have changed the text after the conflict.
+            match self.merge(cx) {
+                Ok(merged) => Some(merged),
+                Err(error) => return self.error = Some(error),
+            }
+        } else {
+            None
+        };
+        let (Some(now), Some(loaded)) = (self.conflict.take(), &mut self.loaded) else { return };
+        loaded.object = now;
+        self.error = None;
+        let Some((merged, lost)) = merged else { return self.show(window, cx) };
+        if !lost.is_empty() {
+            self.error = Some(format!("Look at these places before you save. Your text replaces a newer change of the cluster there: {}", lost.join(", ")).into());
+        }
+        let merged = if self.managed { merged } else { edit::without_managed_fields(merged) };
+        self.set_text(&merged, window, cx);
     }
 
-    fn compare(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(conflict) = &self.conflict else { return };
-        let [cluster, own] = conflict.texts.clone().map(|text| cx.new(|cx| ui::yaml_editor(window, cx).default_value(text)));
+    /// The object of now with the changes of the user, and the places where these replace a change of the cluster.
+    fn merge(&self, cx: &App) -> Result<(Value, Vec<String>), SharedString> {
+        let (Some(first), Some(now)) = (self.first(), &self.conflict) else { return Err("The object is not loaded.".into()) };
+        let current = edit::parse(&self.editor.read(cx).value()).map_err(|e| format!("Correct the YAML first: {e}"))?;
+        Ok(edit::merge(&first, now, &current))
+    }
+
+    fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(first), Some(now)) = (self.first(), &self.conflict) else { return };
+        let current = match edit::parse(&self.editor.read(cx).value()) {
+            Ok(current) => current,
+            Err(error) => {
+                cx.notify();
+                return self.error = Some(format!("Correct the YAML first: {error}").into());
+            }
+        };
+        // Without a change of the user there is no place to compare.
+        let places = edit::changes(&first, &current).ok().flatten().map(|save| edit::conflicts(&first, now, &save)).unwrap_or_default();
+        let text = |object: &Value| edit::text(&edit::excerpt(object, &places), false).unwrap_or_else(|e| e.to_string());
+        let [cluster, own] = [text(now), text(&current)].map(|text| cx.new(|cx| ui::yaml_editor(window, cx).default_value(text)));
         window.open_dialog(cx, move |dialog, _, _| {
             let side = |title: &'static str, editor: &Entity<EditorState>| div().flex_1().min_w_0().flex().flex_col().gap(px(8.)).child(title).child(div().h(px(420.)).child(Editor::new(editor).readonly(true).h(relative(1.))));
             dialog.title("Compare the changed places").width(px(1000.)).child(div().flex().gap(px(16.)).child(side("In the cluster", &cluster)).child(side("Your text", &own)))
@@ -312,13 +333,6 @@ impl EditView {
             menu.scrollable(true).max_h(px(320.))
         })
     }
-}
-
-/// `None` when the places are equal now.
-fn conflict(first: &Value, now: Value, current: &Value, save: &Save) -> Option<Conflict> {
-    let places = edit::conflicts(first, &now, save);
-    let text = |object: &Value| edit::text(&edit::excerpt(object, &places), false).unwrap_or_else(|e| e.to_string()).into();
-    (!places.is_empty()).then(|| Conflict { merged: edit::rebase(first, &now, current), texts: [text(&now), text(current)], now })
 }
 
 /// Puts the keys of maps into the order that they have in `model`. New keys go to the end.

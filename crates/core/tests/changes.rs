@@ -429,10 +429,11 @@ fn nobody_changes_the_object_of_somebody_else() {
         let now = deployment.get().await.unwrap();
         assert_eq!(now["spec"]["template"]["spec"]["containers"][0]["image"], "sidecar:1");
         // The user looks at the new object and saves again.
-        let merged = edit::rebase(&first, &now, &mine);
+        let (merged, lost) = edit::merge(&first, &now, &mine);
+        assert!(lost.is_empty(), "{lost:?}");
         deployment.save(&now, &edit::changes(&now, &merged).unwrap().unwrap()).await.unwrap();
         let images = deployment.get().await.unwrap()["spec"]["template"]["spec"]["containers"].as_array().unwrap().iter().map(|c| c["image"].clone()).collect::<Vec<_>>();
-        assert_eq!(images, ["web:2"]);
+        assert_eq!(images, ["sidecar:1", "web:2"]);
         deployment.delete(Delete::Normal).await.unwrap();
     });
 }

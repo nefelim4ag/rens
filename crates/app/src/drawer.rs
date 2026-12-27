@@ -22,7 +22,7 @@ use k8r_core::model::{Cell, Meter, ObjectRef, Row, Tone};
 use k8r_core::overview::fill_pod;
 use k8r_core::prometheus::Prometheus;
 use k8r_core::usage::{self, Usages};
-use k8r_core::watch::{self, Query, Update};
+use k8r_core::watch::{self, Errors, Query, Update};
 use k8r_core::{format, json::Json, menu};
 use serde_json::Value;
 
@@ -45,8 +45,35 @@ const USAGE_TIME: Duration = Duration::from_secs(120);
 /// A value of a config map or of a secret that the user can change.
 struct Field {
     state: Entity<TextareaState>,
-    /// The value in the cluster.
+    value: Seen,
+}
+
+/// The value that the text of the user started from. It stays while the text is different, because saving compares it with the cluster.
+struct Seen {
     saved: String,
+    /// What the cluster has now, when that is another value. The user chooses between it and the text.
+    newer: Option<String>,
+}
+
+impl Seen {
+    /// Notes the `value` of the cluster. `true` when the field must show it, because the user has not changed the `text`.
+    fn update(&mut self, value: String, text: &str) -> bool {
+        let is_old = text == self.saved && text != value;
+        if is_old || text == value {
+            *self = Self { saved: value, newer: None };
+        } else {
+            self.newer = Some(value).filter(|v| *v != self.saved);
+        }
+        is_old
+    }
+
+    /// `sent` is saved. The watcher can have brought it, and even a later value, before this.
+    fn done(&mut self, seen: &str, sent: String) {
+        if self.saved == seen {
+            self.newer.take_if(|v| *v == sent);
+            self.saved = sent;
+        }
+    }
 }
 
 pub struct Drawer {
@@ -92,7 +119,7 @@ struct RelatedList {
     query: Related,
     kind: Arc<Kind>,
     rows: HashMap<Arc<str>, Arc<Row>>,
-    error: Option<SharedString>,
+    errors: Errors,
     _watch: Task<()>,
 }
 
@@ -181,11 +208,9 @@ impl Drawer {
         for (key, value) in details.iter().filter_map(value_of) {
             let field = match old.remove(&key) {
                 Some(mut field) => {
-                    if field.saved != value {
-                        if *field.state.read(cx).value() == *field.saved {
-                            field.state.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
-                        }
-                        field.saved = value;
+                    let text = field.state.read(cx).value();
+                    if field.value.update(value.clone(), &text) {
+                        field.state.update(cx, |state, cx| state.set_value(value, window, cx));
                     }
                     field
                 }
@@ -193,7 +218,7 @@ impl Drawer {
                     let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 20).default_value(value.clone()));
                     // The button for saving is active only after a change.
                     cx.observe(&state, |_, _, cx| cx.notify()).detach();
-                    Field { state, saved: value }
+                    Field { state, value: Seen { saved: value, newer: None } }
                 }
             };
             self.fields.insert(key, field);
@@ -279,11 +304,11 @@ impl Drawer {
         .detach();
     }
 
-    /// The key, the value in the cluster and the new one.
+    /// The key, the value that the user started from and the new one.
     fn changed_fields(&self, cx: &App) -> Vec<(String, String, String)> {
         let changed = |(key, field): (&String, &Field)| {
             let text = field.state.read(cx).value().to_string();
-            (text != field.saved).then(|| (key.clone(), field.saved.clone(), text))
+            (text != field.value.saved).then(|| (key.clone(), field.value.saved.clone(), text))
         };
         self.fields.iter().filter_map(changed).collect()
     }
@@ -304,9 +329,9 @@ impl Drawer {
                 this.saving = false;
                 let note = match result {
                     Ok(()) => {
-                        for (key, _, value) in values {
+                        for (key, seen, value) in values {
                             if let Some(field) = this.fields.get_mut(&key) {
-                                field.saved = value;
+                                field.value.done(&seen, value);
                             }
                         }
                         Notification::success(format!("{} successfully updated.", this.target.kind))
@@ -318,6 +343,35 @@ impl Drawer {
             });
         })
         .detach();
+    }
+
+    /// Ends the choice between the text of the user and the newer value of the cluster.
+    fn choose(&mut self, key: &str, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.fields.get_mut(key) else { return };
+        let Some(newer) = field.value.newer.take() else { return };
+        if !keep {
+            field.state.update(cx, |state, cx| state.set_value(newer.clone(), window, cx));
+        }
+        field.value.saved = newer;
+        cx.notify();
+    }
+
+    fn render_field(&self, key: &str, field: &Field, cx: &mut Context<Self>) -> AnyElement {
+        let choice = field.value.newer.as_ref().map(|newer| {
+            let button = |keep: bool, label: &'static str| {
+                let name = key.to_owned();
+                Button::new(SharedString::from(format!("value-{keep}/{key}"))).outline().compact().label(label).on_click(cx.listener(move |this, _, window, cx| this.choose(&name, keep, window, cx)))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .pt(px(8.))
+                .child(div().text_color(pal(cx).color_warning).child("This value changed in the cluster while you edited it. The cluster has now:"))
+                .child(text_block(newer, cx))
+                .child(div().flex().gap(px(8.)).child(button(true, "Keep my text")).child(button(false, "Use the value of the cluster")))
+        });
+        field_input(&field.state).children(choice).into_any_element()
     }
 
     /// Starts a watcher for each new list. A change of the object keeps the lists that stay the same.
@@ -357,7 +411,7 @@ impl Drawer {
                     }
                 }
             });
-            self.related.push(RelatedList { query, kind, rows: HashMap::new(), error: None, _watch });
+            self.related.push(RelatedList { query, kind, rows: HashMap::new(), errors: Errors::default(), _watch });
         }
     }
 
@@ -478,7 +532,7 @@ impl Drawer {
             }
             Detail::Code(name, text, _) | Detail::ConfigValue { key: name, value: text } => {
                 let field = if matches!(detail, Detail::ConfigValue { .. }) { self.fields.get(name) } else { None };
-                let body = field.map_or_else(|| text_block(text, cx).into_any_element(), |f| field_input(&f.state).into_any_element());
+                let body = if let Some(field) = field { self.render_field(name, field, cx) } else { text_block(text, cx).into_any_element() };
                 div().py(px(8.)).child(div().pb(px(4.)).child(name.clone())).child(body).into_any_element()
             }
             Detail::SecretValue { key, base64 } => {
@@ -488,7 +542,7 @@ impl Drawer {
                 let decoded = if shown { details::decode(base64) } else { None };
                 let text = if shown { decoded.unwrap_or_else(|| base64.clone()) } else { "•".repeat(12) };
                 let field = self.fields.get(key).filter(|_| shown);
-                let body = field.map_or_else(|| text_block(&text, cx).into_any_element(), |f| field_input(&f.state).into_any_element());
+                let body = if let Some(field) = field { self.render_field(key, field, cx) } else { text_block(&text, cx).into_any_element() };
                 let (icon, tip) = if shown { ("visibility_off", "Hide") } else { ("visibility", "Show") };
                 div()
                     .py(px(8.))
@@ -775,7 +829,7 @@ impl Drawer {
     fn render_related(&self, query: &Related, now: i64, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let Some(list) = self.related.iter().find(|r| r.query == *query) else { return Empty.into_any_element() };
-        if list.rows.is_empty() && list.error.is_none() && query.kind != "Event" {
+        if list.rows.is_empty() && list.errors.text().is_none() && query.kind != "Event" {
             return Empty.into_any_element();
         }
         let columns: Vec<_> = query.columns.iter().filter_map(|id| list.kind.column(id)).collect();
@@ -834,8 +888,8 @@ impl Drawer {
                     .children(cells),
             );
         }
-        let note = match &list.error {
-            Some(error) => Some(div().text_color(p.color_error).child(error.clone())),
+        let note = match list.errors.text() {
+            Some(error) => Some(div().text_color(p.color_error).child(error)),
             None if rows.is_empty() => Some(div().text_color(p.text_color_secondary).child("No items found")),
             None if hidden > 0 => Some(div().text_color(p.text_color_secondary).child(format!("{hidden} more are not shown"))),
             None => None,
@@ -858,6 +912,7 @@ impl RelatedList {
     }
 
     fn apply(&mut self, update: Update) {
+        self.errors.see(&update);
         let wanted = |row: &Arc<Row>| {
             let has = |list: &[Arc<str>], item: &Option<String>| item.as_ref().is_none_or(|i| list.iter().any(|x| **x == **i));
             // A column that the kind does not have matches nothing, or the list would show the whole cluster.
@@ -870,10 +925,8 @@ impl RelatedList {
                 (rows, Vec::new())
             }
             Update::Change(rows, deleted) => (rows, deleted),
-            Update::Complete => return,
-            Update::Failed(_, error) => return self.error = Some(error.into()),
+            Update::Complete | Update::Failed(..) => return,
         };
-        self.error = None;
         let (keep, drop): (Vec<_>, Vec<_>) = rows.into_iter().partition(wanted);
         for uid in deleted.into_iter().chain(drop.into_iter().map(|r| r.uid.clone())) {
             self.rows.remove(&uid);
@@ -980,5 +1033,32 @@ impl Render for Drawer {
         let title = format!("{}: {}", self.target.kind, self.target.name);
         let actions = self.render_actions(cx);
         frame(title, actions, self.note.clone(), &self.scroll, content, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Seen;
+
+    #[test]
+    fn a_newer_value_does_not_hide_a_conflict() {
+        let mut value = Seen { saved: "a".into(), newer: None };
+        // Not touched: the field shows the new value.
+        assert!(value.update("b".into(), "a"));
+        assert!(!value.update("c".into(), "mine"));
+        assert_eq!((&*value.saved, value.newer.as_deref()), ("b", Some("c")));
+        // The old value is back.
+        assert!(!value.update("b".into(), "mine"));
+        assert_eq!((&*value.saved, value.newer.as_deref()), ("b", None));
+
+        // The watcher brings the saved value before the answer, while the user types more.
+        assert!(!value.update("mine".into(), "mine more"));
+        value.done("b", "mine".into());
+        assert_eq!((&*value.saved, value.newer.as_deref()), ("mine", None));
+        // It also brings a later change of somebody else before the answer.
+        assert!(!value.update("sent".into(), "sent"));
+        assert!(value.update("other".into(), "sent"));
+        value.done("mine", "sent".into());
+        assert_eq!((&*value.saved, value.newer.as_deref()), ("other", None));
     }
 }

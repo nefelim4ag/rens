@@ -1,6 +1,6 @@
 //! The YAML of one object: how it is shown, and what is sent when the user saves it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use json_patch::{Patch, PatchOperation};
 use serde_json::{Value, json};
@@ -172,13 +172,12 @@ fn join([first, now, current]: [Option<&Value>; 3], place: &mut Vec<String>, los
         (None | Some(Value::Array(_)), Some(Value::Array(now)), Some(Value::Array(current))) => {
             let first = first.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
             if let [Some(old), Some(theirs), Some(own)] = [first, now, current].map(|list| ids(place, list)) {
-                let find = |ids: &[String], id: &String| ids.iter().position(|i| i == id);
+                let items = [old.iter().zip(first), theirs.iter().zip(now), own.iter().zip(current)].map(|items| items.collect::<HashMap<_, _>>());
                 let (all, is_clash) = order(&old, &theirs, &own);
                 let mut out = Vec::new();
                 for id in all {
                     place.push(id.clone());
-                    let item = [find(&old, &id).and_then(|ix| first.get(ix)), find(&theirs, &id).and_then(|ix| now.get(ix)), find(&own, &id).and_then(|ix| current.get(ix))];
-                    out.extend(join(item, place, lost));
+                    out.extend(join(items.each_ref().map(|items| items.get(id).copied()), place, lost));
                     place.pop();
                 }
                 if is_clash {
@@ -227,25 +226,31 @@ fn ids(place: &[String], list: &[Value]) -> Option<Vec<String>> {
 
 /// All items of the two new lists, and whether both people changed the order in different ways. Then the order of the user stays.
 /// The order of init containers and of variables has a meaning, so a new item stays behind the one before it.
-fn order(old: &[String], theirs: &[String], own: &[String]) -> (Vec<String>, bool) {
-    let same_order = |a: &[String], b: &[String]| a.iter().filter(|id| b.contains(id)).eq(b.iter().filter(|id| a.contains(id)));
-    // A new item that both people added, but not between the same items.
-    let before = |a: &[String], b: &[String], id: &String| a.iter().take_while(|i| *i != id).filter(|i| b.contains(i)).cloned().collect::<HashSet<_>>();
-    let is_apart = own.iter().filter(|id| !old.contains(id) && theirs.contains(id)).any(|id| before(own, theirs, id) != before(theirs, own, id));
-    let is_moved = is_apart || !same_order(own, old);
-    let (base, extra) = if is_moved { (own, theirs) } else { (theirs, own) };
-    let mut out = base.to_vec();
-    let mut place = 0;
+fn order<'a>(old: &'a [String], theirs: &'a [String], own: &'a [String]) -> (Vec<&'a String>, bool) {
+    let [old_ids, their_ids, own_ids] = [old, theirs, own].map(|list| list.iter().collect::<HashSet<_>>());
+    let same_order = |a: &[String], a_ids: &HashSet<&String>, b: &[String], b_ids: &HashSet<&String>| a.iter().filter(|id| b_ids.contains(id)).eq(b.iter().filter(|id| a_ids.contains(id)));
+    // A new item that both people added, but not between the same items: another place, or an item before it that is behind it in the other list.
+    let places: HashMap<_, _> = theirs.iter().filter(|id| own_ids.contains(id)).enumerate().map(|(ix, id)| (id, ix)).collect();
+    let mut end = 0;
+    let is_apart = own.iter().filter_map(|id| Some((id, *places.get(id)?))).enumerate().any(|(ix, (id, place))| {
+        let is_apart = !old_ids.contains(id) && (place != ix || end > ix);
+        end = end.max(place + 1);
+        is_apart
+    });
+    let is_moved = is_apart || !same_order(own, &own_ids, old, &old_ids);
+    let (base, base_ids, extra) = if is_moved { (own, &own_ids, theirs) } else { (theirs, &their_ids, own) };
+    // The extra items by the item before them.
+    let mut behind: HashMap<_, Vec<_>> = HashMap::new();
+    let mut last = None;
     for id in extra {
-        match out.iter().position(|i| i == id) {
-            Some(ix) => place = ix + 1,
-            None => {
-                out.insert(place, id.clone());
-                place += 1;
-            }
-        }
+        if base_ids.contains(id) { last = Some(id) } else { behind.entry(last).or_default().push(id) }
     }
-    (out, is_apart || is_moved && !same_order(theirs, old) && !same_order(theirs, own))
+    let mut out = behind.remove(&None).unwrap_or_default();
+    for id in base {
+        out.push(id);
+        out.extend(behind.remove(&Some(id)).into_iter().flatten());
+    }
+    (out, is_apart || is_moved && !same_order(theirs, &their_ids, old, &old_ids) && !same_order(theirs, &their_ids, own, &own_ids))
 }
 
 /// `now` has everything that `save` changes in `first`. A normal form that only the server knows can look like a difference.
@@ -506,6 +511,15 @@ mod tests {
         let one = |list: &str, name: &str| json!({list: [{"name": name}]});
         assert_eq!(merge(&one("env", "a"), &twice, &one("env", "b")), (one("env", "b"), vec!["env".to_owned()]));
         assert_eq!(merge(&one("subjects", "a"), &one("subjects", "b"), &one("subjects", "c")), (one("subjects", "c"), vec!["subjects".to_owned()]));
+    }
+
+    #[test]
+    fn a_long_list() {
+        // Both people add the same items. This takes minutes when the time grows with the square or the cube of the length.
+        let list = |n: usize| json!({"env": (0..n).map(|n| json!({"name": n.to_string()})).collect::<Vec<_>>()});
+        let (now, mut mine) = (list(50_000), list(50_000));
+        mine["env"].as_array_mut().unwrap().push(json!({"name": "mine"}));
+        assert_eq!(merge(&json!({"env": []}), &now, &mine), (mine, vec![]));
     }
 
     #[test]

@@ -19,6 +19,33 @@ pub type Env = BTreeMap<String, String>;
 #[cfg(any(unix, test))]
 const MARK: &str = "__rens_env__";
 
+/// Use the same shell for environment discovery and both kinds of local terminal.
+pub fn shell_path(configured: &str) -> String {
+    if !configured.is_empty() {
+        return configured.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "cmd.exe".into())
+    }
+    #[cfg(unix)]
+    {
+        use nix::unistd::{Uid, User};
+        unix_shell(std::env::var_os("SHELL").map(Into::into), || {
+            User::from_uid(Uid::current()).ok().flatten().map(|user| user.shell)
+        })
+    }
+}
+
+#[cfg(unix)]
+fn unix_shell(inherited: Option<std::path::PathBuf>, account: impl FnOnce() -> Option<std::path::PathBuf>) -> String {
+    use nix::unistd::{AccessFlags, access};
+    let executable = |path: &std::path::PathBuf| path.is_absolute() && path.is_file() && access(path, AccessFlags::X_OK).is_ok();
+    inherited.filter(executable).or_else(|| account().filter(executable))
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
 /// Windows GUI apps inherit the user's environment directly.
 #[cfg(windows)]
 pub async fn load(_shell: Option<&str>) -> Result<Env> {
@@ -35,8 +62,7 @@ pub async fn load(_shell: Option<&str>) -> Result<Env> {
 /// Runs the shell of the user once and reads what its start-up files export.
 #[cfg(unix)]
 pub async fn load(shell: Option<&str>) -> Result<Env> {
-    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
-    let shell = shell.filter(|s| !s.is_empty()).map_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| fallback.into()), Into::into);
+    let shell = shell_path(shell.unwrap_or_default());
     let mut command = Command::new(&shell);
     command
         // csh and tcsh accept `-l` only without other flags.
@@ -90,8 +116,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn shell_selection_respects_the_account_and_missing_executables() {
+        assert_eq!(shell_path("/custom/shell"), "/custom/shell");
+        let valid = std::env::current_exe().unwrap();
+        let fallback = || Some(valid.clone());
+        assert_eq!(unix_shell(Some(valid.clone()), || panic!("unexpected lookup")), valid.to_str().unwrap());
+        assert_eq!(unix_shell(None, fallback), valid.to_str().unwrap());
+        assert_eq!(unix_shell(Some("/no/such/shell".into()), fallback), valid.to_str().unwrap());
+        assert_eq!(unix_shell(None, || None), "/bin/sh");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_real_shell() {
+        assert!(load(None).await.unwrap().contains_key("PATH"));
         assert!(load(Some("/bin/sh")).await.unwrap().contains_key("PATH"));
         assert!(load(Some("/no/such/shell")).await.is_err());
     }

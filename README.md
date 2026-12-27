@@ -53,6 +53,11 @@ the release with the three packages and their SHA-256 checksums.
 
 ## Settings
 
+Local terminals use the shell selected in Preferences. With that field empty,
+Rens uses `$SHELL` on macOS and Linux. If the executable is missing, Rens
+checks the account's login shell and falls back to `/bin/sh`. Windows uses
+`COMSPEC`. No particular Unix shell needs to be installed beyond the system shell.
+
 On macOS, Rens stores settings in
 `~/Library/Application Support/Rens/state.json`. To reuse an existing profile,
 set `RENS_STATE` to the full path of its `state.json` before launching Rens.

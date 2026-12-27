@@ -15,7 +15,7 @@ use rens_core::{files, json::Json as _, menu};
 use serde_json::Value;
 use rens_core::http::set_proxy;
 use rens_core::kubeconfig::Entry;
-use rens_core::shell_env::Env;
+use rens_core::shell_env::{Env, shell_path};
 use rens_core::state::{ClusterSettings, Preferences};
 
 use crate::edit::{EditView, Saved};
@@ -247,7 +247,7 @@ impl Dock {
             cx.spawn(async move |_, cx| {
                 let cli = cli.await?;
                 cx.background_spawn(async move {
-                    let path = shell_of(&own, &cli.env);
+                    let path = shell_path(&own);
                     let (args, env) = cli.shell(&path).map_err(|e| e.to_string())?;
                     let folder = folder_of(&folder, &env);
                     Ok((Program { path, args, env, folder }, Keep { _files: Some(Box::new(cli)), hang_up: None }))
@@ -259,7 +259,7 @@ impl Dock {
                 let mut env = Env::clone(&*env.await.map_err(|e| e.to_string())?);
                 set_proxy(&mut env, &proxy, None);
                 let args = if cfg!(windows) { vec![] } else { vec!["-l".into()] };
-                Ok((Program { path: shell_of(&own, &env), args, folder: folder_of("", &env), env }, Keep::default()))
+                Ok((Program { path: shell_path(&own), args, folder: folder_of("", &env), env }, Keep::default()))
             })
         };
         let title = if self.link.is_some() { "Terminal".into() } else { format!("Terminal {}", self.next) };
@@ -456,13 +456,6 @@ impl Dock {
         let view = cx.new(|cx| EditView::create(dock, window, cx));
         self.open_view(None, "Create resource".into(), "edit", view, window, cx);
     }
-}
-
-fn shell_of(own: &str, env: &Env) -> String {
-    if cfg!(windows) {
-        return if own.is_empty() { std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()) } else { own.to_owned() };
-    }
-    [own, env.get("SHELL").map_or("", String::as_str)].into_iter().find(|s| !s.is_empty()).unwrap_or("/bin/sh").to_owned()
 }
 
 /// A folder that does not exist would stop the program.

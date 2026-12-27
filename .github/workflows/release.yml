@@ -56,7 +56,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang cmake pkg-config zsh libfontconfig1-dev libfreetype-dev libssl-dev \
+            clang cmake pkg-config libfontconfig1-dev libfreetype-dev libssl-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libvulkan-dev libasound2-dev libdbus-1-dev

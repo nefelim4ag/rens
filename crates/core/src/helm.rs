@@ -21,7 +21,7 @@ use crate::json::{Json, seconds};
 use crate::model::{ObjectRef, natural};
 use crate::shell_env::Env;
 use crate::watch::Item;
-use crate::{Error, Result, details, files};
+use crate::{Error, Result, details, files, http};
 
 /// Finds the objects where Helm keeps its releases. Each revision has one, and an upgrade marks the old ones.
 pub const RELEASES: &str = "owner=helm,status!=superseded";
@@ -560,6 +560,32 @@ impl Helm {
         all.sort_by(|(_, a), (_, b)| order(&b.version, &a.version));
         Ok(all)
     }
+}
+
+/// A name that Helm accepts, that cannot be an option and that names one file.
+pub fn is_repository_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// The repositories that Artifact Hub knows, by name.
+pub async fn public_repositories(env: &Env) -> Result<Vec<Repository>> {
+    #[derive(Deserialize)]
+    struct Answer {
+        data: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        attributes: Attributes,
+    }
+    #[derive(Deserialize)]
+    struct Attributes {
+        repo: Repository,
+    }
+    // The answer has all charts and no way to ask for less. It has 8 MB now.
+    let bytes = http::get("https://hub.helm.sh/api/chartsvc/v1/charts/search?q=", env, 64 << 20, Duration::from_secs(30)).await?;
+    let answer: Answer = serde_json::from_slice(&bytes).map_err(|e| Error::Invalid(format!("the list of public repositories cannot be read: {e}")))?;
+    let all: BTreeMap<_, _> = answer.data.into_iter().map(|i| i.attributes.repo).filter(|r| !r.name.is_empty()).map(|r| (r.name.clone(), r)).collect();
+    Ok(all.into_values().collect())
 }
 
 enum Failure {

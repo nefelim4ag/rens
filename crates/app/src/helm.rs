@@ -455,7 +455,7 @@ impl Render for ReleaseDrawer {
             })
         };
         let buttons: Vec<_> = actions(&release).into_iter().map(|(icon, title, f)| action(SharedString::from(format!("act-{title}")), icon, title).on_click(act(f)).test_support().into_any_element()).collect();
-        let upgrade = Button::new("upgrade").primary().label("Upgrade").min_w(px(150.)).on_click(act(|dock, release, window, cx| charts::upgrade(dock, release, window, cx)));
+        let upgrade = Button::new("upgrade").primary().label("Upgrade").min_w(px(150.)).on_click(act(charts::upgrade));
         let (status, color) = status(&release);
         let badge = div().flex().child(div().px(px(6.)).py(px(3.)).rounded(px(3.)).map(|el| if color == Tone::Plain { el.bg(p.color_vague) } else { el.bg(tone(color, cx)).text_color(white()) }).child(status));
         let updated = format!("{} ago ({})", format::age(now() - release.updated), format::local_time(release.updated));

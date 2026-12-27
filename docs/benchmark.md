@@ -59,3 +59,16 @@ Release build with the UI driver, the same machine and the same kind cluster. Th
 | 635 s, after the user left the page | 81 MB |
 
 CPU time is 7.4 s in 600 s, with the UI driver.
+
+# M4 measurements
+
+Release build with the UI driver, the same machine and the same kind cluster. Three repositories with 51 charts. Date: 2026-12-27.
+
+| State | Footprint |
+|---|---|
+| Charts page with icons, 10 s after the start | 104 MB |
+| After the dialog with 6,600 public repositories | 109 MB |
+| Panel of kube-prometheus-stack with its README | 111 MB |
+
+CPU time is 1.3 s in 38 s.
+A separate program read 55 real index files with 64,758 versions one after another. It took 1.6 s, and the slowest file took 0.58 s.

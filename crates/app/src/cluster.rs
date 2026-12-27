@@ -37,8 +37,10 @@ use crate::dock::{Dock, Link, ShowRelease};
 use crate::drawer::Drawer;
 use crate::forwards;
 use crate::helm::{self, ReleaseDrawer};
+use crate::icons::Icons;
 use crate::list::{Layout, ListEvent, ListView, now};
 use crate::overview::{ClusterOverview, OpenSettings, WorkloadsOverview};
+use crate::repositories::{self, Repositories};
 use crate::store::store;
 use crate::theme::pal;
 use crate::ui;
@@ -131,6 +133,19 @@ pub struct ClusterPane {
 }
 
 struct ResizeSidebar;
+
+struct OpenRepositories;
+
+/// Sits in the head of the list of charts.
+struct RepositoriesButton;
+
+impl EventEmitter<OpenRepositories> for RepositoriesButton {}
+
+impl Render for RepositoriesButton {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Button::new("repositories").outline().label("Repositories").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenRepositories)))
+    }
+}
 struct ResizeDrawer;
 
 /// A line under a group of the sidebar.
@@ -349,14 +364,32 @@ impl ClusterPane {
 
     fn open_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.layout(charts::TABLE, cx);
+        let button = cx.new(|_| RepositoriesButton);
+        let asked = cx.subscribe_in(&button, window, |this, _, OpenRepositories, window, cx| this.open_repositories(window, cx));
         let list = cx.new(|cx| {
             let mut list = ListView::new("Charts", charts::columns(), layout, window, cx);
             list.acts = false;
+            let icons = cx.new(|cx| Icons::new(48, cx));
+            cx.observe(&icons, |_, _, cx| cx.notify()).detach();
+            list.icons = Some(icons);
+            list.filters = Some(button.into());
             list.set_placeholder("Search Helm Charts...", window, cx);
             list
         });
         self.show_list(list, charts::TABLE.into(), Rows::Charts, window, cx);
+        self._list_events.push(asked);
         self.load_charts(window, cx);
+    }
+
+    fn open_repositories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dock) = self.dock.as_ref().map(Entity::downgrade) else { return };
+        let view = cx.new(|cx| Repositories::new(dock, window, cx));
+        self._list_events.push(cx.subscribe_in(&view, window, |this, _, _: &repositories::Changed, window, cx| {
+            if this.page == CHARTS {
+                this.load_charts(window, cx);
+            }
+        }));
+        window.open_dialog(cx, move |dialog, _, _| dialog.title("Helm Repositories").width(px(640.)).child(view.clone()));
     }
 
     /// Shows the charts of the files on this computer. Once in a run of the app the files are loaded again.

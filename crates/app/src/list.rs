@@ -16,6 +16,7 @@ use k8r_core::kinds::Column;
 use k8r_core::model::{Brick, Cell, Meter, ObjectRef, Row};
 use k8r_core::watch::Update;
 
+use crate::icons::Icons;
 use crate::theme::{pal, tone};
 use crate::ui;
 
@@ -60,6 +61,8 @@ pub struct ListView {
     pub layout: Layout,
     /// Only the head and at most this many rows: no title, no search, no marks and no menus.
     pub compact: Option<usize>,
+    /// For the lists that have a column with pictures.
+    pub icons: Option<Entity<Icons>>,
     /// The rows have marks and a menu.
     pub acts: bool,
     selected: HashSet<Arc<str>>,
@@ -96,6 +99,7 @@ impl ListView {
             filters: None,
             layout,
             compact: None,
+            icons: None,
             acts: true,
             selected: HashSet::new(),
             open: None,
@@ -163,7 +167,7 @@ impl ListView {
 
     fn sorted(&self) -> (usize, bool) {
         let by = |(id, ascending): &(String, bool)| Some((self.columns.iter().position(|c| c.id == *id)?, *ascending));
-        self.layout.sort.as_ref().and_then(by).unwrap_or((0, true))
+        self.layout.sort.as_ref().and_then(by).unwrap_or_else(|| (self.columns.iter().position(|c| c.sortable).unwrap_or_default(), true))
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -383,7 +387,7 @@ impl ListView {
                             let content = match (&*column.id, cell) {
                                 ("warning", Cell::Bool(true)) => div().text_color(p.color_warning).child(ui::material("warning_amber", ui::ICON_SMALLEST)).into_any_element(),
                                 ("warning", _) => Empty.into_any_element(),
-                                ("icon", _) => ui::svg_icon("helm", ui::ICON_SMALL).text_color(p.text_color_secondary).into_any_element(),
+                                ("icon", _) => self.icons.as_ref().map_or_else(|| Empty.into_any_element(), |icons| crate::charts::picture(&cell.plain(), ui::ICON_SMALL, icons, cx)),
                                 ("repository", Cell::Text(name)) if ["stable", "incubator"].contains(&&**name) => {
                                     div().text_color(if &**name == "stable" { p.helm_stable_repo } else { p.helm_incubator_repo }).child(SharedString::from(name.clone())).into_any_element()
                                 }

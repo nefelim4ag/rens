@@ -14,7 +14,8 @@ driver = ["gpui-kit/driver"]
 k8r-core = { path = "../core" }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "assets", "tree-sitter-yaml"] }
 futures = "0.3"
-tokio = { version = "1", default-features = false }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 serde_json = "1"
 alacritty_terminal = "=0.26.0"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }

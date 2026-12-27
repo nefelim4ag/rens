@@ -76,7 +76,7 @@
 - [~] endpoint-slice-details
 - [~] event-details
 - [-] extension-details
-- [ ] helm-chart-details
+- [x] helm-chart-details
 - [~] ingress-class-details
 - [~] ingress-details
 - [~] job-details
@@ -233,7 +233,7 @@
 - [ ] Minimap
 - [ ] Tab size
 - [ ] Pods in a combined logs tab
-- [ ] Path to helm binary
+- [~] Path to helm binary. Значение из импорта действует, поля в настройках нет до M5
 - [ ] Server-side apply
 - [ ] Synced Items
 - [ ] Kubectl binary download
@@ -259,7 +259,7 @@
 
 - [x] Accessible Namespaces
 - [ ] Path to kubectl binary
-- [ ] Path to helm binary
+- [~] Path to helm binary. Значение из импорта действует, поля в настройках нет до M5
 - [ ] Label
 - [ ] Icon Color
 - [ ] Accent Color
@@ -299,7 +299,7 @@
 - [x] Обзор кластера
 - [x] Обзор workloads
 - [x] Port Forwarding
-- [ ] Helm: Charts, Releases
+- [x] Helm: Charts, Releases, репозитории
 - [x] Автономный терминал. Открывается кнопкой справа в верхней панели
 - [ ] Трей
 - [x] Импорт данных Freelens
@@ -309,6 +309,7 @@
 Проверено на кластере kind с Prometheus (чарт `prometheus-community/prometheus` 31.3.1) и metrics-server. Переключатель Control plane / Worker проверен с временным поддельным узлом.
 
 Не проверено:
+
 - Настоящие установки Lens, OpenShift, Stacklight, Prometheus Operator и Google Managed Prometheus. Проверено только то, что Prometheus принимает все их запросы.
 - Числа на графиках PersistentVolumeClaim и Ingress: в тестовом кластере их нет, панель показывает «Metrics not available at the moment».
 - Предупреждение «Specified limits are higher than node capacity!» и значок предупреждения о версии kubelet на экране. Правило для версий kubelet проверяет unit-тест.
@@ -319,3 +320,22 @@
 - Ширина и сортировка колонок в таблицах обзоров не сохраняются, меню колонок в них нет.
 - Прямой URL и токен Prometheus действуют только для провайдера OpenShift. Freelens применяет их и после выбора другого провайдера, хотя поля уже скрыты.
 - Кластер, которого нет на экране, не запрашивает метрики. Проверено по счётчику запросов API-сервера: 0 запросов в Prometheus за 110 с.
+
+## Helm
+
+Проверено на кластере kind с Helm 4.3.0 и отдельным списком репозиториев: установка, обновление, изменение values, откат, удаление одного и нескольких релизов, добавление и удаление репозитория.
+
+Не проверено:
+
+- Helm 3. Для него k8r не передаёт аргументы server-side apply, но на настоящем Helm 3 это не запускалось.
+- Репозиторий с паролем, со своим CA и с сертификатом клиента.
+- Кластер, в котором нет права читать Secret.
+- Выбор файла ключа и сертификата в системном диалоге.
+
+Отличия:
+
+- Репозитории открываются кнопкой Repositories на странице Charts. В настройках они появятся в M5.
+- Релизы приходят через watch, поэтому список обновляется сам. Freelens опрашивает Helm.
+- Если закрыть вкладку во время установки, Helm закончит работу, а результат придёт уведомлением.
+- Иконка чарта в формате SVG заменяется иконкой Helm, как в Freelens.
+- В README не показываются вложенные ссылки вида `[[текст](адрес)](адрес)`.

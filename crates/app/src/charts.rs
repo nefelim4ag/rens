@@ -22,6 +22,7 @@ use crate::dock::{Dock, ShowRelease};
 use crate::drawer::{frame, item, link};
 use crate::edit::Saved;
 use crate::helm::{column, text, uid};
+use crate::icons::Icons;
 use crate::list::ListEvent;
 use crate::theme::{ActiveTheme, pal};
 use crate::ui;
@@ -51,7 +52,7 @@ pub fn row(chart: &Chart) -> Arc<Row> {
         namespace: None,
         search: format!("{} {} {}", version.version, own(&version.app_version), keywords.join(" ")).to_lowercase().into(),
         cells: [
-            Cell::Empty,
+            Cell::text(own(&version.icon)),
             Cell::text(version.name.as_str()),
             // A line of the list has no place for more.
             Cell::text(own(&version.description).lines().next().unwrap_or_default()),
@@ -67,10 +68,12 @@ pub fn row(chart: &Chart) -> Arc<Row> {
 }
 
 /// One line of a list to choose from.
-#[derive(Clone)]
-struct Choice {
-    title: SharedString,
-    deprecated: bool,
+#[derive(Clone, Default)]
+pub struct Choice {
+    pub title: SharedString,
+    /// It is only shown, such as a deprecated version.
+    pub off: bool,
+    pub checked: bool,
 }
 
 impl SearchableListItem for Choice {
@@ -81,7 +84,8 @@ impl SearchableListItem for Choice {
     }
 
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div().when(self.deprecated, |el| el.line_through()).child(self.title.clone())
+        let check = self.checked.then(|| div().ml_auto().child(ui::material("check", ui::ICON_SMALLEST)));
+        div().w_full().flex().items_center().gap(px(8.)).when(self.off, |el| el.line_through()).child(self.title.clone()).children(check)
     }
 
     fn value(&self) -> &SharedString {
@@ -89,20 +93,20 @@ impl SearchableListItem for Choice {
     }
 
     fn disabled(&self) -> bool {
-        self.deprecated
+        self.off
     }
 }
 
-type Choices = SelectState<SearchableVec<Choice>>;
+pub type Choices = SelectState<SearchableVec<Choice>>;
 
-fn choices<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> Entity<Choices> {
+pub fn choices<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> Entity<Choices> {
     cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true))
 }
 
-fn fill(state: &Entity<Choices>, items: Vec<Choice>, chosen: usize, window: &mut Window, cx: &mut App) {
+pub fn fill(state: &Entity<Choices>, items: Vec<Choice>, chosen: Option<usize>, window: &mut Window, cx: &mut App) {
     state.update(cx, |state, cx| {
         state.set_items(SearchableVec::new(items), window, cx);
-        state.set_selected_index(Some(IndexPath::default().row(chosen)), window, cx);
+        state.set_selected_index(chosen.map(|row| IndexPath::default().row(row)), window, cx);
     });
 }
 
@@ -116,6 +120,7 @@ pub struct ChartDrawer {
     versions: Vec<Version>,
     choices: Entity<Choices>,
     readme: Option<Result<SharedString, SharedString>>,
+    icons: Entity<Icons>,
     note: Option<SharedString>,
     scroll: ScrollHandle,
     _versions: Task<()>,
@@ -144,15 +149,17 @@ impl ChartDrawer {
                 match result {
                     Ok(versions) => {
                         this.versions = versions.into_iter().map(|(_, v)| v).collect();
-                        let items = this.versions.iter().map(|v| Choice { title: v.version.clone().into(), deprecated: v.is_deprecated() }).collect();
+                        let items = this.versions.iter().map(|v| Choice { title: v.version.clone().into(), off: v.is_deprecated(), ..Choice::default() }).collect();
                         let chosen = this.versions.iter().position(|v| v.version == this.shown.version).unwrap_or_default();
-                        fill(&this.choices, items, chosen, window, cx);
+                        fill(&this.choices, items, Some(chosen), window, cx);
                     }
                     Err(error) => this.note = Some(error.into()),
                 }
                 cx.notify();
             });
         });
+        let icons = cx.new(|cx| Icons::new(200, cx));
+        cx.observe(&icons, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             dock,
             repository,
@@ -161,6 +168,7 @@ impl ChartDrawer {
             versions: Vec::new(),
             choices,
             readme: None,
+            icons,
             note: None,
             scroll: ScrollHandle::new(),
             _versions,
@@ -214,7 +222,7 @@ impl Render for ChartDrawer {
             .flex()
             .items_start()
             .gap(px(16.))
-            .child(logo(version, px(100.), cx))
+            .child(div().flex_none().p(px(8.)).rounded(px(3.)).bg(p.helm_logo_background).child(picture(version.icon.as_deref().unwrap_or_default(), 100., &self.icons, cx)))
             .child(
                 div()
                     .flex_1()
@@ -259,10 +267,12 @@ fn open_url(url: &str, cx: &mut App) {
     }
 }
 
-/// The picture of a chart on its background.
-fn logo(_: &Version, size: Pixels, cx: &App) -> Div {
-    let p = pal(cx);
-    div().flex_none().p(px(8.)).rounded(px(3.)).bg(p.helm_logo_background).child(ui::svg_icon("helm", f32::from(size)).text_color(p.text_color_secondary))
+/// The picture of a chart, or the one of Helm.
+pub fn picture(url: &str, size: f32, icons: &Entity<Icons>, cx: &mut App) -> AnyElement {
+    match icons.update(cx, |icons, cx| icons.get(url, cx)) {
+        Some(image) => img(image).flex_none().size(px(size)).object_fit(ObjectFit::Contain).into_any_element(),
+        None => ui::svg_icon("helm", size).text_color(pal(cx).text_color_secondary).into_any_element(),
+    }
 }
 
 enum Mode {
@@ -337,8 +347,8 @@ impl ChartTab {
                     }
                     Ok(versions) => {
                         let title = |(repository, v): &(Arc<str>, Version)| if with_repository { format!("{repository}/{}-{}", v.name, v.version) } else { v.version.clone() };
-                        let items = versions.iter().map(|v| Choice { title: title(v).into(), deprecated: v.1.is_deprecated() }).collect();
-                        fill(&this.choices, items, first(&versions), window, cx);
+                        let items = versions.iter().map(|v| Choice { title: title(v).into(), off: v.1.is_deprecated(), ..Choice::default() }).collect();
+                        fill(&this.choices, items, Some(first(&versions)), window, cx);
                         this.versions = versions;
                     }
                     Err(error) => this.error = Some(error.into()),
@@ -546,7 +556,7 @@ pub fn install(dock: &mut Dock, repository: Arc<str>, version: Version, window: 
         }
         let namespace = choices(window, cx);
         let chosen = names.iter().position(|n| n == "default").unwrap_or_default();
-        fill(&namespace, names.into_iter().map(|n| Choice { title: n.into(), deprecated: false }).collect(), chosen, window, cx);
+        fill(&namespace, names.into_iter().map(|n| Choice { title: n.into(), ..Choice::default() }).collect(), Some(chosen), window, cx);
         // Helm refuses a name of more than 53 letters. Freelens allows 50.
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name (optional)").validate(|text, _| text.len() <= 50));
         let mode = Mode::Install { namespace, name, done: None, _version };

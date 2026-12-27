@@ -132,11 +132,8 @@ impl ClusterOverview {
                     cx.emit(ListEvent::Follow((**target).clone()));
                 }
             }),
-            // The user chose another range, role, resource or style.
-            cx.observe(&store(cx), |this, _, cx| {
-                this.tick(cx);
-                this.show_chart(cx);
-            }),
+            // The user chose another resource or style. The next `tick` sees another range or role.
+            cx.observe(&store(cx), |this, _, cx| this.show_chart(cx)),
         ];
         let all = Query { fallback: cluster.namespaces.clone(), ..Query::default() };
         let warnings = Query { fields: "type=Warning".into(), ..all.clone() };
@@ -168,7 +165,6 @@ impl ClusterOverview {
             let rows = core::issues(&self.nodes.items, &self.pods.items, &self.warnings.items);
             self.issues.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
         }
-        self.tick(cx);
         cx.notify();
     }
 
@@ -179,7 +175,7 @@ impl ClusterOverview {
         (if wanted { has[0] } else { !has[1] }, has)
     }
 
-    /// Runs each second while the page is on the screen.
+    /// Runs each second while the page is on the screen. Only this function asks for metrics, so a hidden page asks nothing.
     pub fn tick(&mut self, cx: &mut Context<Self>) {
         self.issues.update(cx, |_, cx| cx.notify());
         if self.nodes.items.is_empty() || self.is_hidden(cx) {
@@ -537,6 +533,7 @@ pub struct WorkloadsOverview {
     pods: List<Pod>,
     /// In the order of `WORKLOADS`.
     lists: [List<Workload>; 6],
+    counts: Vec<Count>,
     events: Entity<ListView>,
     _watches: Vec<Task<()>>,
     _events: Subscription,
@@ -576,10 +573,11 @@ impl WorkloadsOverview {
                 }
             }));
         }
-        Self { cluster, filter, chosen, pods: List::default(), lists: Default::default(), events, _watches, _events }
+        Self { cluster, filter, chosen, pods: List::default(), lists: Default::default(), counts: Vec::new(), events, _watches, _events }
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.counts = self.count();
         cx.notify();
     }
 
@@ -587,7 +585,7 @@ impl WorkloadsOverview {
         self.events.update(cx, |_, cx| cx.notify());
     }
 
-    fn counts(&self) -> Vec<Count> {
+    fn count(&self) -> Vec<Count> {
         let mut out = vec![("v1", "Pod", "Pods", self.pods.items.len(), self.pods.loaded, core::pod_statuses(&self.pods.items))];
         for ((group, kind, title, idle), list) in WORKLOADS.into_iter().zip(&self.lists) {
             let statuses = if kind == "CronJob" { core::cron_job_statuses(&list.items) } else { core::workload_statuses(&list.items, &self.pods.items, idle) };
@@ -656,9 +654,9 @@ impl Render for WorkloadsOverview {
         };
         let as_cards = has_cards(cx);
         let items: Vec<_> = self
-            .counts()
-            .into_iter()
-            .map(|(version, kind, title, total, loaded, statuses)| {
+            .counts
+            .iter()
+            .map(|&(version, kind, title, total, loaded, ref statuses)| {
                 let this = cx.entity().downgrade();
                 let open = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let target = ObjectRef { api_version: version.into(), kind: kind.into(), namespace: None, name: "".into() };
@@ -666,7 +664,7 @@ impl Render for WorkloadsOverview {
                     _ = this.update(cx, |_, cx| cx.emit(ListEvent::Follow(target)));
                 };
                 let empty = if loaded { empty } else { "Loading ..." };
-                if as_cards { cards::status(title, total, &statuses, empty, open, cx) } else { status_ring(title, total, &statuses, empty, open, cx) }
+                if as_cards { cards::status(title, total, statuses, empty, open, cx) } else { status_ring(title, total, statuses, empty, open, cx) }
             })
             .collect();
         let statuses = div().flex().flex_none().flex_wrap();

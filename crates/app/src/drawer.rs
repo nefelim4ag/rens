@@ -277,10 +277,10 @@ impl Drawer {
             let id = self.cluster_id.clone();
             self.charts.push(cx.new(|cx| Charts::new(id, metrics, feed, cx)));
         }
-        self.tick(cx);
+        cx.notify();
     }
 
-    /// Runs each second while the panel is on the screen.
+    /// Runs each second while the panel is on the screen. Only this function asks for metrics, so a hidden panel asks nothing.
     pub fn tick(&mut self, cx: &mut Context<Self>) {
         let range = metrics::range(&self.cluster_id, cx);
         for chart in &self.charts {

@@ -288,7 +288,6 @@ impl ClusterPane {
         self.open_page(self.page.clone(), window, cx);
     }
 
-    /// Opens the list of a built-in or a custom kind.
     pub fn page(&self) -> &str {
         &self.page
     }
@@ -323,6 +322,7 @@ impl ClusterPane {
         }
     }
 
+    /// Opens an overview, or the list of a built-in or a custom kind.
     pub fn open_page(&mut self, page: String, window: &mut Window, cx: &mut Context<Self>) {
         let Status::Ready(cluster) = &self.status else { return };
         let cluster = cluster.clone();

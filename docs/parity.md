@@ -306,18 +306,16 @@
 
 ## Метрики и обзоры
 
-Проверено на кластере kind с Prometheus (чарт `prometheus-community/prometheus` 31.3.1) и metrics-server.
+Проверено на кластере kind с Prometheus (чарт `prometheus-community/prometheus` 31.3.1) и metrics-server. Переключатель Control plane / Worker проверен с временным поддельным узлом.
 
 Не проверено:
-
-- Переключатель Control plane / Worker и фильтр по узлам: в тестовом кластере один узел.
 - Настоящие установки Lens, OpenShift, Stacklight, Prometheus Operator и Google Managed Prometheus. Проверено только то, что Prometheus принимает все их запросы.
 - Числа на графиках PersistentVolumeClaim и Ingress: в тестовом кластере их нет, панель показывает «Metrics not available at the moment».
-- Предупреждение «Specified limits are higher than node capacity!» и предупреждение о разных версиях kubelet: в кластере нет таких данных.
+- Предупреждение «Specified limits are higher than node capacity!» и значок предупреждения о версии kubelet на экране. Правило для версий kubelet проверяет unit-тест.
 
 Отличия:
 
 - Линии графиков прямые. Freelens рисует сглаженные кривые.
 - Ширина и сортировка колонок в таблицах обзоров не сохраняются, меню колонок в них нет.
 - Прямой URL и токен Prometheus действуют только для провайдера OpenShift. Freelens применяет их и после выбора другого провайдера, хотя поля уже скрыты.
-- Кластер, которого нет на экране, не запрашивает метрики.
+- Кластер, которого нет на экране, не запрашивает метрики. Проверено по счётчику запросов API-сервера: 0 запросов в Prometheus за 110 с.

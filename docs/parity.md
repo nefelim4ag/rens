@@ -144,7 +144,7 @@
 Все действия проверены через интерфейс на кластере kind.
 
 - [x] Edit
-- [x] Delete, force delete, снятие finalizers
+- [x] Delete, force delete, снятие finalizers. Отличие: k8r передаёт UID, поэтому новый объект с тем же именем остаётся
 - [x] Массовое удаление
 - [x] Pod: Shell, Attach, Logs, Debug
 - [x] Workload: Logs, Scale, Restart
@@ -165,8 +165,8 @@
 
 - [x] Terminal (kubectl shell кластера)
 - [~] Logs: контейнер, timestamps, previous, follow, поиск, скачивание, несколько pod. Запись файла проверена тестом, системный диалог нет
-- [x] Create resource с шаблонами
-- [x] Edit resource: managed fields, sort keys, Save / Save & Close
+- [x] Create resource с шаблонами. Отличие: k8r сначала выполняет `kubectl create`. Для объектов, которые уже есть, он спрашивает и затем выполняет `kubectl apply`
+- [x] Edit resource: managed fields, sort keys, Save / Save & Close. Отличие: если те же места в кластере изменил кто-то другой, k8r не сохраняет и предлагает сравнить версии
 - [x] Install chart
 - [x] Upgrade chart
 - [~] Полный экран, сворачивание, изменение высоты и закрытие вкладок. Сворачивание на экране не проверено

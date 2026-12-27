@@ -2,11 +2,12 @@
 
 use std::time::Duration;
 
-use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::{Api, Client};
 use serde_json::{Value, json};
 
 use crate::cluster::{RUNTIME, timed};
+use crate::edit::{self, Save};
 use crate::json::Json;
 use crate::watch::{Object, api};
 use crate::{Error, Result};
@@ -18,6 +19,8 @@ pub struct Target {
     pub api: ApiResource,
     pub namespace: Option<String>,
     pub name: String,
+    /// The object that the user saw. Another object can have its name now. `None` means any object with the name.
+    pub uid: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +66,11 @@ impl Target {
     }
 
     pub async fn get(&self) -> Result<Value> {
-        Ok(timed(self.api().get(&self.name)).await?.value)
+        let object = timed(self.api().get(&self.name)).await?.value;
+        if self.uid.as_deref().is_some_and(|uid| uid != object.str("/metadata/uid")) {
+            return Err(Error::Conflict(format!("{} {} is another object now. The one that you chose was deleted.", self.api.kind, self.name)));
+        }
+        Ok(object)
     }
 
     /// The object without the values of a secret. Their names stay.
@@ -88,11 +95,18 @@ impl Target {
     }
 
     pub async fn delete(&self, how: Delete) -> Result<()> {
-        let mut params = DeleteParams::background();
+        let mut params = DeleteParams { preconditions: self.uid.clone().map(|uid| Preconditions { uid: Some(uid), resource_version: None }), ..DeleteParams::background() };
         match how {
             Delete::Normal => {}
             Delete::Force => params.grace_period_seconds = Some(0),
-            Delete::Finalize => return self.patch(Patch::Merge(json!({"metadata": {"finalizers": []}}))).await,
+            Delete::Finalize => {
+                let mut metadata = json!({"finalizers": []});
+                // A uid cannot change, so the API server refuses this for another object.
+                if let (Some(metadata), Some(uid)) = (metadata.as_object_mut(), &self.uid) {
+                    metadata.insert("uid".into(), uid.as_str().into());
+                }
+                return self.patch(Patch::Merge(json!({ "metadata": metadata }))).await;
+            }
         }
         timed(self.api().delete(&self.name, &params)).await.map(drop)
     }
@@ -161,11 +175,44 @@ impl Target {
         Ok((self, object))
     }
 
-    /// Changes values of a secret or of a config map. The other keys stay as they are.
-    pub async fn set_data(&self, values: &[(String, String)]) -> Result<()> {
-        let field = if self.api.kind == "Secret" { "stringData" } else { "data" };
-        let data: serde_json::Map<_, _> = values.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect();
-        self.patch(Patch::Merge(json!({ field: data }))).await
+    /// Changes values of a secret or of a config map: the key, the value that the user saw and the new one. The other keys stay as they are.
+    pub async fn set_data(&self, values: &[(String, String, String)]) -> Result<()> {
+        let is_secret = self.api.kind == "Secret";
+        let data: serde_json::Map<_, _> = values.iter().map(|(k, _, v)| (k.clone(), Value::from(v.as_str()))).collect();
+        self.change(|now| {
+            let other = values.iter().find(|(key, seen, _)| {
+                let value = now.at("/data").get(key).and_then(Value::as_str).unwrap_or_default();
+                let text = if is_secret { crate::details::decode(value).unwrap_or_else(|| value.to_owned()) } else { value.to_owned() };
+                text != *seen
+            });
+            if let Some((key, ..)) = other {
+                return Err(Error::Conflict(format!("Somebody else changed the value {key} in the cluster. Nothing was saved. Copy your text, then open the object again.")));
+            }
+            Ok((None, Patch::Merge(json!({"metadata": {"resourceVersion": now.at("/metadata/resourceVersion")}, if is_secret { "stringData" } else { "data" }: data}))))
+        })
+        .await
+    }
+
+    /// Sends the patch that `make` gives for the object of now. The patch must fail for a newer version of the object.
+    /// The status of an object changes often, so this tries again with the newer version.
+    async fn change(&self, make: impl Fn(&Value) -> Result<(Option<&'static str>, Patch<Value>)>) -> Result<()> {
+        let mut now = self.get().await?;
+        for tries in 1.. {
+            let (part, patch) = make(&now)?;
+            let (api, params) = (self.api(), PatchParams::default());
+            let sent = match part {
+                Some(part) => timed(api.patch_subresource(part, &self.name, &params, &patch)).await,
+                None => timed(api.patch(&self.name, &params, &patch)).await,
+            };
+            let Err(error) = sent else { break };
+            let version = now.str("/metadata/resourceVersion").to_owned();
+            now = self.get().await?;
+            // The same version means that the patch itself is wrong.
+            if tries == 5 || now.str("/metadata/resourceVersion") == version {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Makes a new object: `body` has the fields that its kind needs.
@@ -178,14 +225,30 @@ impl Target {
         self.patch(Patch::Merge(json!({"metadata": {"resourceVersion": binding.at("/metadata/resourceVersion")}, "subjects": subjects}))).await
     }
 
-    pub async fn save(&self, save: crate::edit::Save) -> Result<()> {
-        match save {
-            crate::edit::Save::Patch(patch) => self.patch(Patch::Json(patch)).await,
-            crate::edit::Save::Resize(value) => {
-                let request = self.api();
-                timed(request.patch_subresource("resize", &self.name, &PatchParams::default(), &Patch::Strategic(value))).await.map(drop)
+    /// `save` is what the user changed in `first`. A change of the same places by somebody else is a conflict.
+    pub async fn save(&self, first: &Value, save: &Save) -> Result<()> {
+        self.change(|now| {
+            let places = edit::conflicts(first, now, save);
+            if !places.is_empty() {
+                return Err(Error::Conflict(format!("Somebody else changed {} in the cluster after you opened it. Nothing was saved.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
             }
-        }
+            let version = now.at("/metadata/resourceVersion").clone();
+            Ok(match save.clone() {
+                Save::Patch(patch) => {
+                    let mut patch = edit::patch_for(now, &patch)?;
+                    let path = json_patch::jsonptr::PointerBuf::from_tokens(["metadata", "resourceVersion"]);
+                    patch.0.insert(0, json_patch::PatchOperation::Test(json_patch::TestOperation { path, value: version }));
+                    (None, Patch::Json(patch))
+                }
+                Save::Resize(mut value) => {
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.insert("metadata".into(), json!({ "resourceVersion": version }));
+                    }
+                    (Some("resize"), Patch::Strategic(value))
+                }
+            })
+        })
+        .await
     }
 }
 
@@ -274,7 +337,21 @@ pub fn unique_name(prefix: &str) -> String {
 pub struct NodeShell {
     pods: Api<Object>,
     pub name: String,
+    made: Made,
 }
+
+/// What is known about the pod of a node shell.
+#[derive(Clone)]
+enum Made {
+    /// The API server did not make it. Another pod can have its name.
+    No,
+    /// The answer did not come. If the pod has this mark, it is the right one.
+    Perhaps(String),
+    Yes(String),
+}
+
+/// Has a value that no other pod has.
+const MARK: &str = "k8r/node-shell";
 
 pub const NODE_SHELL_NAMESPACE: &str = "kube-system";
 pub const DEFAULT_IMAGE: &str = "docker.io/library/alpine";
@@ -285,10 +362,18 @@ impl NodeShell {
         let object = node.get().await?;
         let resource = ApiResource { group: String::new(), version: "v1".into(), api_version: "v1".into(), kind: "Pod".into(), plural: "pods".into() };
         let pods = api(&node.client, &resource, Some(NODE_SHELL_NAMESPACE));
-        let shell = Self { pods, name: unique_name("node-shell") };
-        let pod = node_shell_pod(&shell.name, &object, images, pull_secret);
+        let name = unique_name("node-shell");
+        let mark = format!("{}-{}", std::process::id(), jiff::Timestamp::now().as_nanosecond());
+        let pod = serde_json::from_value(node_shell_pod(&name, &mark, &object, images, pull_secret)).map_err(|e| Error::Invalid(e.to_string()))?;
         // From here a failure drops `shell`, and that deletes the pod if the request made it.
-        create(&shell.pods, pod).await?;
+        let mut shell = Self { pods, name, made: Made::Perhaps(mark) };
+        let made = timed(async { Ok(shell.pods.create(&PostParams::default(), &pod).await) }).await?;
+        match &made {
+            Ok(pod) => shell.made = Made::Yes(pod.value.str("/metadata/uid").to_owned()),
+            Err(kube::Error::Api(status)) if (400..500).contains(&status.code) => shell.made = Made::No,
+            Err(_) => {}
+        }
+        made?;
         // An image of some megabytes has to come first.
         for _ in 0..240 {
             let pod = timed(shell.pods.get(&shell.name)).await?.value;
@@ -308,16 +393,26 @@ impl NodeShell {
 
 impl Drop for NodeShell {
     fn drop(&mut self) {
-        let (pods, name) = (self.pods.clone(), self.name.clone());
+        let (pods, name, made) = (self.pods.clone(), self.name.clone(), self.made.clone());
         crate::cli::before_quit(async move {
-            if let Err(error) = timed(pods.delete(&name, &DeleteParams::default())).await {
+            let uid = match made {
+                Made::No => return,
+                Made::Yes(uid) => uid,
+                Made::Perhaps(mark) => match timed(pods.get_opt(&name)).await {
+                    Ok(Some(pod)) if pod.value.at("/metadata/annotations").get(MARK).and_then(Value::as_str) == Some(&mark) => pod.value.str("/metadata/uid").to_owned(),
+                    Ok(_) => return,
+                    Err(error) => return eprintln!("k8r: perhaps the pod {NODE_SHELL_NAMESPACE}/{name} is still there: {error}"),
+                },
+            };
+            let params = DeleteParams { preconditions: Some(Preconditions { uid: Some(uid), resource_version: None }), ..DeleteParams::default() };
+            if let Err(error) = timed(pods.delete(&name, &params)).await {
                 eprintln!("k8r: cannot delete the pod {NODE_SHELL_NAMESPACE}/{name}: {error}");
             }
         });
     }
 }
 
-fn node_shell_pod(name: &str, node: &Value, images: [&str; 2], pull_secret: &str) -> Value {
+fn node_shell_pod(name: &str, mark: &str, node: &Value, images: [&str; 2], pull_secret: &str) -> Value {
     let windows = node.str("/status/nodeInfo/operatingSystem") == "windows";
     let bottlerocket = node.str("/status/nodeInfo/osImage").starts_with("Bottlerocket OS");
     let image = match images[usize::from(windows)] {
@@ -343,7 +438,7 @@ fn node_shell_pod(name: &str, node: &Value, images: [&str; 2], pull_secret: &str
     json!({
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": name, "namespace": NODE_SHELL_NAMESPACE},
+        "metadata": {"name": name, "namespace": NODE_SHELL_NAMESPACE, "annotations": {MARK: mark}},
         "spec": {
             "nodeName": node.at("/metadata/name"),
             "restartPolicy": "Never",
@@ -423,12 +518,62 @@ mod tests {
     #[test]
     fn the_pod_of_a_node_shell() {
         let node = |os: &str, image: &str| json!({"metadata": {"name": "n1"}, "status": {"nodeInfo": {"operatingSystem": os, "osImage": image}}});
-        let pod = node_shell_pod("s", &node("linux", "Debian"), ["", "windows"], "");
+        let pod = node_shell_pod("s", "m", &node("linux", "Debian"), ["", "windows"], "");
         assert_eq!((pod.str("/spec/containers/0/command/0"), pod.str("/spec/nodeName")), ("nsenter", "n1"));
         assert_eq!(pod.str("/spec/containers/0/image"), DEFAULT_IMAGE);
-        assert_eq!(node_shell_pod("s", &node("linux", "Bottlerocket OS 1"), ["", "windows"], "").str("/spec/containers/0/args/8"), "apiclient");
-        let pod = node_shell_pod("s", &node("windows", ""), ["linux", "own"], "secret");
+        assert_eq!(node_shell_pod("s", "m", &node("linux", "Bottlerocket OS 1"), ["", "windows"], "").str("/spec/containers/0/args/8"), "apiclient");
+        let pod = node_shell_pod("s", "m", &node("windows", ""), ["linux", "own"], "secret");
         assert_eq!((pod.str("/spec/containers/0/command/0"), pod.str("/spec/containers/0/image")), ("cmd.exe", "own"));
         assert_eq!(pod.str("/spec/imagePullSecrets/0/name"), "secret");
+    }
+
+    /// Starts a node shell against a server that answers the creation with `code`. Gives the requests.
+    fn node_shell_requests(code: u16) -> Vec<String> {
+        use kube::client::Body;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let (method, path) = (request.method().to_string(), request.uri().path().to_owned());
+            log.lock().unwrap().push(method.clone());
+            let log = log.clone();
+            async move {
+                let (code, body) = match &*method {
+                    "GET" if path.contains("/nodes/") => (200, json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n"}})),
+                    "POST" => {
+                        let sent: Value = serde_json::from_slice(&request.into_body().collect_bytes().await?).unwrap();
+                        log.lock().unwrap().push(sent.at("/metadata/annotations").get(MARK).unwrap().as_str().unwrap().to_owned());
+                        (code, json!({"kind": "Status", "status": "Failure", "message": "no", "reason": "AlreadyExists", "code": code}))
+                    }
+                    "GET" => {
+                        let mark = log.lock().unwrap()[2].clone();
+                        (200, json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "uid": "own", "annotations": {MARK: mark}}}))
+                    }
+                    _ => {
+                        let sent: Value = serde_json::from_slice(&request.into_body().collect_bytes().await?).unwrap();
+                        log.lock().unwrap().push(sent.str("/preconditions/uid").to_owned());
+                        (200, json!({"kind": "Status", "status": "Success"}))
+                    }
+                };
+                Ok::<_, kube::Error>(http::Response::builder().status(code).body(Body::from(body.to_string().into_bytes())).unwrap())
+            }
+        });
+        RUNTIME.block_on(async {
+            let api = ApiResource { group: String::new(), version: "v1".into(), api_version: "v1".into(), kind: "Node".into(), plural: "nodes".into() };
+            let node = Target { client: Client::new(service, "default"), api, namespace: None, name: "n".into(), uid: None };
+            assert!(NodeShell::start(&node, ["", ""], "").await.is_err());
+        });
+        crate::cli::finish();
+        let mut seen = seen.lock().unwrap().clone();
+        if seen.len() > 2 {
+            seen.remove(2);
+        }
+        seen
+    }
+
+    #[test]
+    fn a_node_shell_deletes_only_its_own_pod() {
+        assert_eq!(node_shell_requests(409), ["GET", "POST"]);
+        // The server can have made the pod before this error.
+        assert_eq!(node_shell_requests(500), ["GET", "POST", "GET", "DELETE", "own"]);
     }
 }

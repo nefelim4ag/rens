@@ -8,6 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use k8r_core::connection::Kubeconfig;
 use k8r_core::cli::Cli;
 use k8r_core::cluster::Cluster;
 use k8r_core::{files, json::Json as _, menu};
@@ -61,8 +62,8 @@ pub struct Dock {
     /// `None` for terminals without a cluster.
     pub link: Option<Link>,
     pub forwards: Forwards,
-    /// The tools, and the settings they were made with.
-    cli: Option<(ClusterSettings, Preferences, Arc<Cli>)>,
+    /// The tools, and what they were made of.
+    cli: Option<(Arc<Kubeconfig>, ClusterSettings, Preferences, Arc<Cli>)>,
     tabs: Vec<Tab>,
     active: u64,
     next: u64,
@@ -132,12 +133,12 @@ impl Dock {
 
     /// The command line tools of the cluster. The first call writes their kubeconfig.
     pub fn cli(&self, cx: &mut Context<Self>) -> Task<Result<Arc<Cli>, String>> {
-        let Some(Link { entry, .. }) = self.link.clone() else { return Task::ready(Err("This terminal has no cluster.".into())) };
+        let Some(Link { entry, cluster }) = self.link.clone() else { return Task::ready(Err("This terminal has no cluster.".into())) };
         let store = store(cx).read(cx);
         let (settings, preferences, env) = (store.settings(&entry.id), store.state.preferences.clone(), store.env());
-        let version = self.link.as_ref().map(|l| l.cluster.version.clone());
-        // Another path or proxy needs new tools. The old ones stay for the programs that use them.
-        if let Some((_, _, cli)) = self.cli.as_ref().filter(|(s, p, _)| *s == settings && *p == preferences) {
+        let (version, config) = (Some(cluster.version.clone()), cluster.connection.kubeconfig());
+        // Another kubeconfig, path or proxy needs new tools. The old ones stay for the programs that use them.
+        if let Some((.., cli)) = self.cli.as_ref().filter(|(c, s, p, _)| Arc::ptr_eq(c, &config) && *s == settings && *p == preferences) {
             return Task::ready(Ok(cli.clone()));
         }
         let loaded = crate::store::programs(version, settings.preferences.kubectl_path.clone(), cx);
@@ -145,11 +146,11 @@ impl Dock {
             let loaded = loaded.await?;
             let env = env.await.map_err(|e| e.to_string())?;
             let made = cx.background_spawn(async move {
-                let made = Cli::new(&entry.path, &entry.context, &settings, &preferences, &env, &loaded);
-                made.map(|cli| (settings, preferences, Arc::new(cli)))
+                let made = Cli::new(&config, &entry.path, &entry.context, &settings, &preferences, &env, &loaded);
+                made.map(|cli| (config, settings, preferences, Arc::new(cli)))
             });
             let made = made.await.map_err(|e| e.to_string())?;
-            let cli = made.2.clone();
+            let cli = made.3.clone();
             // Without the dock nobody needs to keep it.
             _ = this.update(cx, |this, _| this.cli = Some(made));
             Ok(cli)

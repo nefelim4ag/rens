@@ -249,7 +249,7 @@ impl Drawer {
 
     fn source(&self, object: &ObjectRef) -> Option<Target> {
         let api = self.cluster.api(&object.api_version, &object.kind)?.clone();
-        Some(Target { client: self.cluster.client.clone(), api, namespace: object.namespace.as_deref().map(Into::into), name: object.name.to_string() })
+        Some(Target { client: self.cluster.client.clone(), api, namespace: object.namespace.as_deref().map(Into::into), name: object.name.to_string(), uid: None })
     }
 
     /// Shows or hides one value of a secret.
@@ -279,10 +279,11 @@ impl Drawer {
         .detach();
     }
 
-    fn changed_fields(&self, cx: &App) -> Vec<(String, String)> {
+    /// The key, the value in the cluster and the new one.
+    fn changed_fields(&self, cx: &App) -> Vec<(String, String, String)> {
         let changed = |(key, field): (&String, &Field)| {
             let text = field.state.read(cx).value().to_string();
-            (text != field.saved).then(|| (key.clone(), text))
+            (text != field.saved).then(|| (key.clone(), field.saved.clone(), text))
         };
         self.fields.iter().filter_map(changed).collect()
     }
@@ -303,7 +304,7 @@ impl Drawer {
                 this.saving = false;
                 let note = match result {
                     Ok(()) => {
-                        for (key, value) in values {
+                        for (key, _, value) in values {
                             if let Some(field) = this.fields.get_mut(&key) {
                                 field.saved = value;
                             }
@@ -869,7 +870,8 @@ impl RelatedList {
                 (rows, Vec::new())
             }
             Update::Change(rows, deleted) => (rows, deleted),
-            Update::Failed(error) => return self.error = Some(error.into()),
+            Update::Complete => return,
+            Update::Failed(_, error) => return self.error = Some(error.into()),
         };
         self.error = None;
         let (keep, drop): (Vec<_>, Vec<_>) = rows.into_iter().partition(wanted);

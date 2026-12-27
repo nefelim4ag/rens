@@ -1,6 +1,11 @@
 //! What happens when the user chooses an action for an object: its menu, the dialogs and the tabs of the dock.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::future::Either;
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant};
@@ -91,12 +96,67 @@ fn full_name(target: &Target) -> String {
     target.namespace.as_ref().map_or_else(|| target.name.clone(), |n| format!("{n}/{}", target.name))
 }
 
+/// The first five of the texts, and how many more there are.
+fn some_of(all: impl ExactSizeIterator<Item = String>) -> String {
+    let count = all.len();
+    let names = all.take(5).collect::<Vec<_>>().join(", ");
+    match count {
+        0 | 1 => names,
+        2..=5 => format!("({count} objects): {names}"),
+        _ => format!("({count} objects): {names} and {} more", count - 5),
+    }
+}
+
+/// Deletes the objects, a few at one time, and shows how many are done. The end has one message for all errors.
+fn remove(targets: Vec<Target>, window: &mut Window, cx: &mut Context<Dock>) {
+    struct Removal;
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    // Each removal has a message of its own.
+    let id = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let (count, done) = (targets.len(), Arc::new(AtomicUsize::new(0)));
+    let work = run({
+        let done = done.clone();
+        async move {
+            let one = |target: Target| {
+                let done = done.clone();
+                async move {
+                    let result = target.delete(Delete::Normal).await;
+                    done.fetch_add(1, Ordering::Relaxed);
+                    result.err().map(|error| format!("{}: {error}", full_name(&target)))
+                }
+            };
+            Ok(futures::stream::iter(targets).map(one).buffer_unordered(8).filter_map(std::future::ready).collect::<Vec<_>>().await)
+        }
+    });
+    cx.spawn_in(window, async move |_, cx| {
+        let mut work = std::pin::pin!(work);
+        let errors = loop {
+            let timer = cx.background_executor().timer(Duration::from_secs(1));
+            match futures::future::select(work.as_mut(), timer).await {
+                Either::Left((result, _)) => break result.unwrap_or_else(|error| vec![error.to_string()]),
+                Either::Right(_) => {
+                    let text = format!("Removing: {} of {count} are done ...", done.load(Ordering::Relaxed));
+                    // Without a window nobody can read the message.
+                    _ = cx.update(|window, cx| window.push_notification(Notification::info(text).id1::<Removal>(id).autohide(false), cx));
+                }
+            }
+        };
+        let note = match errors.as_slice() {
+            [] => Notification::success(if count == 1 { "The object is removed.".to_owned() } else { format!("{count} objects are removed.") }),
+            some => Notification::error(format!("{} of {count} objects were not removed.\n{}", some.len(), some.iter().take(5).cloned().collect::<Vec<_>>().join("\n"))).autohide(false),
+        };
+        _ = cx.update(|window, cx| window.push_notification(note.id1::<Removal>(id), cx));
+    })
+    .detach();
+}
+
 impl Dock {
     pub fn target(&self, object: &Value) -> Option<Target> {
         let cluster = &self.link.as_ref()?.cluster;
         let api = cluster.api(object.str("/apiVersion"), object.str("/kind"))?.clone();
         let namespace = Some(object.str("/metadata/namespace").to_owned()).filter(|n| !n.is_empty());
-        Some(Target { client: cluster.client.clone(), api, namespace, name: object.str("/metadata/name").to_owned() })
+        let uid = Some(object.str("/metadata/uid").to_owned()).filter(|uid| !uid.is_empty());
+        Some(Target { client: cluster.client.clone(), api, namespace, name: object.str("/metadata/name").to_owned(), uid })
     }
 
     pub fn act(&mut self, object: &Value, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -148,7 +208,7 @@ impl Dock {
             Action::Trigger => self.trigger_dialog(target, window, cx),
             Action::Scale => self.scale_dialog(target, window, cx),
             Action::Delete(how) => {
-                let cluster = crate::cluster::display_name(&store(cx).read(cx).settings(&link.entry.id).preferences.cluster_name, &link.entry);
+                let cluster = self.cluster_name(cx);
                 let text = format!("{} {kind} {} from {cluster}?", how.title(), full_name(&target));
                 self.confirm(text, how.title(), window, cx, move |dock, window, cx| {
                     let target = target.clone();
@@ -158,22 +218,15 @@ impl Dock {
         }
     }
 
+    fn cluster_name(&self, cx: &App) -> String {
+        self.link.as_ref().map(|link| crate::cluster::display_name(&store(cx).read(cx).settings(&link.entry.id).preferences.cluster_name, &link.entry)).unwrap_or_default()
+    }
+
     /// Deletes the marked rows of a list.
     pub fn remove_all(&mut self, targets: Vec<Target>, window: &mut Window, cx: &mut Context<Self>) {
-        let text = match targets.as_slice() {
-            [] => return,
-            [one] => format!("Remove item {}?", one.name),
-            many => {
-                let names: Vec<_> = many.iter().take(5).map(|t| t.name.as_str()).collect();
-                let tail = if many.len() > 5 { format!(", and {} more", many.len() - 5) } else { String::new() };
-                format!("Remove {} items {}{tail}?", many.len(), names.join(", "))
-            }
-        };
-        self.confirm(text, "Remove", window, cx, move |dock, window, cx| {
-            for target in targets.clone() {
-                dock.change(async move { target.delete(Delete::Normal).await }, window, cx);
-            }
-        });
+        let Some(first) = targets.first() else { return };
+        let text = format!("Remove {} {} from {}?", first.api.kind, some_of(targets.iter().map(full_name)), self.cluster_name(cx));
+        self.confirm(text, "Remove", window, cx, move |_, window, cx| remove(targets.clone(), window, cx));
     }
 
     pub fn confirm(&self, text: String, ok: &'static str, window: &mut Window, cx: &mut Context<Self>, then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) {

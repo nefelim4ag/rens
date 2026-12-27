@@ -36,12 +36,13 @@ async fn test_cluster() -> (Cluster, Cli) {
     let settings = ClusterSettings::default();
     let cluster = connect(&path, CONTEXT, &settings, &env, |_| ()).await.unwrap();
     assert!(cluster.version.starts_with('v'));
-    (cluster, Cli::new(&path, CONTEXT, &settings, &Preferences::default(), &env, &Default::default()).unwrap())
+    let cli = Cli::new(&cluster.connection.kubeconfig(), &path, CONTEXT, &settings, &Preferences::default(), &env, &Default::default()).unwrap();
+    (cluster, cli)
 }
 
 fn target(cluster: &Cluster, group: &str, kind: &str, namespace: Option<&str>, name: &str) -> Target {
     let kind = cluster.kind(group, kind).unwrap();
-    Target { client: cluster.client.clone(), api: kind.api.clone(), namespace: namespace.map(Into::into), name: name.into() }
+    Target { client: cluster.client.clone(), api: kind.api.clone(), namespace: namespace.map(Into::into), name: name.into(), uid: None }
 }
 
 async fn until(what: &str, target: &Target, test: impl Fn(&Value) -> bool) -> Value {
@@ -70,7 +71,10 @@ fn a_deployment_from_apply_to_delete() {
         let object = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": "demo", "resourceVersion": "1"},
             "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels},
                 "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("sleep 600")}}}, "status": {"x": 1}});
-        let made = cli.apply(object.clone()).await.unwrap();
+        let made = cli.create(object.clone()).await.unwrap();
+        assert!(matches!(cli.create(object.clone()).await, Err(k8r_core::Error::Conflict(_))));
+        // Without a warning about a missing configuration.
+        cli.apply(object.clone()).await.unwrap();
         assert_eq!(made["metadata"]["name"], name.as_str());
         let deployment = target(&cluster, "apps", "Deployment", Some("demo"), &name);
         assert_eq!(deployment.replicas().await.unwrap(), 1);
@@ -84,7 +88,7 @@ fn a_deployment_from_apply_to_delete() {
         let yaml = edit::text(&first, false).unwrap().replace("replicas: 2", "replicas: 1");
         deployment.restart().await.unwrap();
         let save = edit::changes(&first, &edit::parse(&yaml).unwrap()).unwrap().unwrap();
-        deployment.save(save).await.unwrap();
+        deployment.save(&first, &save).await.unwrap();
         let now = deployment.get().await.unwrap();
         assert_eq!((&now["spec"]["replicas"], &now["metadata"]["annotations"][edit::VERSION_ANNOTATION]), (&json!(1), &json!("v1")));
 
@@ -132,7 +136,7 @@ fn a_pod_with_logs_resize_and_forward() {
         let first = pod.get().await.unwrap();
         let mut now = first.clone();
         now["spec"]["containers"][0]["resources"]["requests"]["cpu"] = "20m".into();
-        pod.save(edit::changes(&first, &now).unwrap().unwrap()).await.unwrap();
+        pod.save(&first, &edit::changes(&first, &now).unwrap().unwrap()).await.unwrap();
         assert_eq!(pod.get().await.unwrap()["spec"]["containers"][0]["resources"]["requests"]["cpu"], "20m");
 
         let mut forward = Forward::start(&cli, "demo", &format!("pod/{name}"), "8080", 0, "127.0.0.1").await.unwrap();
@@ -362,7 +366,7 @@ fn streams_go_on_after_a_lost_connection() {
             loop {
                 match rows.updates.next().await.unwrap() {
                     watch::Update::Change(rows, _) | watch::Update::Reset(_, rows) if rows.iter().any(|r| *r.name == *name) => return,
-                    watch::Update::Failed(error) => panic!("{error}"),
+                    watch::Update::Failed(_, error) => panic!("{error}"),
                     _ => {}
                 }
             }
@@ -371,5 +375,64 @@ fn streams_go_on_after_a_lost_connection() {
         let all = read(20).await;
         futures::join!(pod.delete(Delete::Force), map.delete(Delete::Normal)).0.unwrap();
         assert!(all.windows(2).all(|w| w[1] == w[0] + 1), "lines are lost or doubled: {all:?}");
+    });
+}
+
+#[test]
+#[ignore = "changes the kind cluster k8r-test"]
+fn nobody_changes_the_object_of_somebody_else() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let name = unique_name("k8r-two");
+        let map = target(&cluster, "", "ConfigMap", Some("default"), &name);
+        let body = || json!({"data": {"a": "1", "b": "1"}, "metadata": {"finalizers": ["example.com/hold"]}});
+        map.create(body()).await.unwrap();
+        let old = map.get().await.unwrap();
+        let seen = Target { uid: Some(old["metadata"]["uid"].as_str().unwrap().into()), ..map.clone() };
+
+        // Values: another key can change at the same time, and the same key cannot.
+        let value = |key: &str, seen: &str, new: &str| (key.to_owned(), seen.to_owned(), new.to_owned());
+        map.set_data(&[value("b", "1", "2")]).await.unwrap();
+        seen.set_data(&[value("a", "1", "2")]).await.unwrap();
+        assert!(matches!(seen.set_data(&[value("b", "1", "3")]).await, Err(k8r_core::Error::Conflict(_))));
+        assert_eq!(map.get().await.unwrap()["data"], json!({"a": "2", "b": "2"}));
+
+        // An object with the same name and another uid.
+        map.delete(Delete::Normal).await.unwrap();
+        map.delete(Delete::Finalize).await.unwrap();
+        until("the first one is gone", &map, Value::is_null).await;
+        map.create(body()).await.unwrap();
+        assert!(seen.get().await.is_err());
+        for how in [Delete::Normal, Delete::Finalize] {
+            assert!(seen.delete(how).await.is_err(), "{how:?}");
+        }
+        let new = map.get().await.unwrap();
+        assert!(new["metadata"]["deletionTimestamp"].is_null() && new["metadata"]["finalizers"][0] == "example.com/hold");
+        let seen = Target { uid: Some(new["metadata"]["uid"].as_str().unwrap().into()), ..map.clone() };
+        seen.delete(Delete::Normal).await.unwrap();
+        seen.delete(Delete::Finalize).await.unwrap();
+        until("the second one is gone", &map, Value::is_null).await;
+
+        // Another client adds a container before the one that the user edits.
+        let labels = json!({"app": name});
+        let deployment = target(&cluster, "apps", "Deployment", Some("default"), &name);
+        deployment.create(json!({"spec": {"replicas": 0, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": {"containers": containers("sleep 1")}}}})).await.unwrap();
+        let first = deployment.get().await.unwrap();
+        let mut other = first.clone();
+        other["spec"]["template"]["spec"]["containers"] = json!([{"name": "sidecar", "image": "sidecar:1"}, first["spec"]["template"]["spec"]["containers"][0]]);
+        deployment.save(&first, &edit::changes(&first, &other).unwrap().unwrap()).await.unwrap();
+        let mut mine = first.clone();
+        mine["spec"]["template"]["spec"]["containers"][0]["image"] = "web:2".into();
+        let save = edit::changes(&first, &mine).unwrap().unwrap();
+        let error = deployment.save(&first, &save).await.unwrap_err();
+        assert!(matches!(&error, k8r_core::Error::Conflict(text) if text.contains("spec.template.spec.containers")), "{error}");
+        let now = deployment.get().await.unwrap();
+        assert_eq!(now["spec"]["template"]["spec"]["containers"][0]["image"], "sidecar:1");
+        // The user looks at the new object and saves again.
+        let merged = edit::rebase(&first, &now, &mine);
+        deployment.save(&now, &edit::changes(&now, &merged).unwrap().unwrap()).await.unwrap();
+        let images = deployment.get().await.unwrap()["spec"]["template"]["spec"]["containers"].as_array().unwrap().iter().map(|c| c["image"].clone()).collect::<Vec<_>>();
+        assert_eq!(images, ["web:2"]);
+        deployment.delete(Delete::Normal).await.unwrap();
     });
 }

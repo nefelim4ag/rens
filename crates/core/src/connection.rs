@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use http::{Method, Request, Response, header};
+use http::{Method, Request, Response, Uri, header};
 use kube::client::Body;
 use kube::config::KubeConfigOptions;
+pub use kube::config::Kubeconfig;
 use kube::{Client, Config};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -31,6 +32,16 @@ const LOGIN: Duration = Duration::from_secs(120);
 struct State {
     client: Option<Client>,
     number: u64,
+    /// The file that the client was made of.
+    file: Arc<Kubeconfig>,
+    server: Uri,
+}
+
+struct Made {
+    client: Client,
+    file: Arc<Kubeconfig>,
+    server: Uri,
+    namespace: String,
 }
 
 struct Recipe {
@@ -53,8 +64,8 @@ impl Connection {
     /// `progress` gets short texts for the connection screen.
     pub async fn open(path: &Path, context: &str, settings: &ClusterSettings, env: &Env, progress: impl Fn(&str)) -> Result<Self> {
         let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone(), login: Arc::default() };
-        let (client, namespace) = new_client(&recipe, progress).await?;
-        let state = Arc::new(Sender::new(State { client: Some(client), number: 0 }));
+        let Made { client, file, server, namespace } = new_client(&recipe, None, progress).await?;
+        let state = Arc::new(Sender::new(State { client: Some(client), number: 0, file, server }));
         Ok(Self { state, recipe: Arc::new(recipe), namespace })
     }
 
@@ -62,6 +73,11 @@ impl Connection {
     pub fn client(&self) -> Client {
         let state = self.state.clone();
         Client::new(tower::service_fn(move |request| send(state.clone(), request)), self.namespace.clone())
+    }
+
+    /// The kubeconfig that the client was made of. The programs must use the same one, or they can change another cluster.
+    pub fn kubeconfig(&self) -> Arc<Kubeconfig> {
+        self.state.borrow().file.clone()
     }
 
     /// Whether the API server answers. An answer that says no is an answer too.
@@ -72,15 +88,17 @@ impl Connection {
 
     /// Ends all streams, also those that are dead and do not know it.
     pub fn close(&self) {
-        self.state.send_modify(|state| *state = State { client: None, number: state.number + 1 });
+        self.state.send_modify(|state| (state.client, state.number) = (None, state.number + 1));
     }
 
     /// Connects again with the kubeconfig of now. Then the reads go on.
+    /// With another address in the file this is an error, because what is open on the screen would change another cluster.
     pub async fn restore(&self) -> Result<()> {
-        let login = tokio::time::timeout(LOGIN, new_client(&self.recipe, |_| ())).await;
-        let (client, _) = login.map_err(|_| Error::Kube(format!("the credentials did not come in {} s", LOGIN.as_secs())))??;
+        let server = self.state.borrow().server.clone();
+        let login = tokio::time::timeout(LOGIN, new_client(&self.recipe, Some(&server), |_| ())).await;
+        let Made { client, file, server, .. } = login.map_err(|_| Error::Kube(format!("the credentials did not come in {} s", LOGIN.as_secs())))??;
         answers(&client).await?;
-        self.state.send_modify(|state| *state = State { client: Some(client), number: state.number + 1 });
+        self.state.send_modify(|state| *state = State { client: Some(client), number: state.number + 1, file, server });
         Ok(())
     }
 }
@@ -93,12 +111,18 @@ async fn answers(client: &Client) -> Result<()> {
     }
 }
 
-async fn new_client(recipe: &Recipe, progress: impl Fn(&str)) -> Result<(Client, String)> {
+/// `known` is the address that the cluster must have.
+async fn new_client(recipe: &Recipe, known: Option<&Uri>, progress: impl Fn(&str)) -> Result<Made> {
     progress("Reading kubeconfig ...");
     let mut file = kubeconfig::read(&recipe.path)?;
+    let original = Arc::new(file.clone());
     kubeconfig::prepare(&mut file, &recipe.env);
     let options = KubeConfigOptions { context: Some(recipe.context.clone()), ..Default::default() };
     let mut config = Config::from_custom_kubeconfig(file, &options).await.map_err(|e| Error::Kubeconfig(e.to_string()))?;
+    let server = config.cluster_url.clone();
+    if let Some(known) = known.filter(|known| **known != server) {
+        return Err(Error::Moved(format!("the kubeconfig has the address {server} for this cluster now, and it was {known}")));
+    }
     config.connect_timeout = Some(CONNECT);
     // The cluster writes this name into the managed fields of what the user changes.
     if let (Ok(name), Ok(value)) = ("user-agent".parse(), "k8r".parse()) {
@@ -125,7 +149,7 @@ async fn new_client(recipe: &Recipe, progress: impl Fn(&str)) -> Result<(Client,
         Client::try_from(config)
     };
     let client = tokio::task::spawn_blocking(work).await.map_err(|e| Error::Kube(format!("the connection stopped: {e}")))??;
-    Ok((client, namespace))
+    Ok(Made { client, file: original, server, namespace })
 }
 
 /// Sends a request through the client of now. A read starts again when the connection breaks before the answer.
@@ -186,16 +210,40 @@ impl http_body::Body for Cut {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use futures::AsyncBufReadExt;
     use futures::StreamExt;
+    use futures::stream::BoxStream;
 
     use super::*;
     use crate::cluster::RUNTIME;
 
     fn connection(client: Client) -> Connection {
         let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new(), login: Arc::default() };
-        Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0 })), recipe: Arc::new(recipe), namespace: String::new() }
+        Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), namespace: String::new() }
+    }
+
+    /// The parts of an answer, which come one after another.
+    struct Parts(BoxStream<'static, kube::Result<String>>);
+
+    impl http_body::Body for Parts {
+        type Data = <Body as http_body::Body>::Data;
+        type Error = kube::Error;
+        fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<kube::Result<http_body::Frame<Self::Data>>>> {
+            self.0.poll_next_unpin(cx).map(|part| part.map(|text| text.map(|text| http_body::Frame::data(text.into_bytes().into()))))
+        }
+    }
+
+    /// A server that gives `answer` for the path and the query of a request.
+    pub fn server(answer: impl Fn(&str) -> BoxStream<'static, kube::Result<String>> + Send + 'static) -> Client {
+        let _context = RUNTIME.enter();
+        Client::new(
+            tower::service_fn(move |request: Request<Body>| {
+                let parts = Parts(answer(&request.uri().to_string()));
+                async move { Ok::<_, kube::Error>(Response::new(parts)) }
+            }),
+            "",
+        )
     }
 
     fn silent() -> Client {
@@ -211,7 +259,7 @@ mod tests {
     }
 
     fn replace(connection: &Connection, client: Client) {
-        connection.state.send_modify(|s| *s = State { client: Some(client), number: s.number + 1 });
+        connection.state.send_modify(|s| (s.client, s.number) = (Some(client), s.number + 1));
     }
 
     #[test]

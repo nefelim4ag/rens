@@ -26,6 +26,9 @@ use crate::ui::{self, px};
 #[derive(Default)]
 pub struct Forwards {
     running: HashMap<String, Forward>,
+    /// The starts that are not ready, with their numbers. The result of any other start is old.
+    starts: HashMap<String, (u64, PortForward)>,
+    next: u64,
 }
 
 /// Names a port of an object. A cluster has one forward for each.
@@ -100,11 +103,15 @@ impl Dock {
     }
 
     pub fn start_forward(&mut self, forward: PortForward, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Two programs cannot have the same local port.
+        if self.forwards.starts.get(&key(&forward)).is_some_and(|(_, other)| *other == forward) {
+            return;
+        }
         let work = self.launch(forward.clone(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             _ = this.update_in(cx, |_, window, cx| match result {
-                Ok(started) if open => cx.open_url(&url(&started)),
+                Ok(Some(started)) if open => cx.open_url(&url(&started)),
                 Ok(_) => {}
                 Err(error) => {
                     let port = if forward.local == 0 { "the local port".into() } else { format!("the local port {}", forward.local) };
@@ -117,10 +124,14 @@ impl Dock {
     }
 
     /// Runs kubectl for a forward and saves it with the local port that it got.
-    fn launch(&mut self, forward: PortForward, window: &mut Window, cx: &mut Context<Self>) -> Task<Result<PortForward, String>> {
+    /// `None` when the user stopped it, removed it or started it again before it was ready.
+    fn launch(&mut self, forward: PortForward, window: &mut Window, cx: &mut Context<Self>) -> Task<Result<Option<PortForward>, String>> {
         let id = key(&forward);
         // The old program can hold the port.
         self.forwards.running.remove(&id);
+        self.forwards.next += 1;
+        let number = self.forwards.next;
+        self.forwards.starts.insert(id.clone(), (number, forward.clone()));
         let cli = self.cli(cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut forward = forward;
@@ -141,23 +152,30 @@ impl Dock {
             }
             let saved = forward.clone();
             let kept = this.update(cx, |this, cx| {
+                if this.forwards.starts.get(&id).is_none_or(|(own, _)| *own != number) {
+                    // This also ends the program.
+                    return Ok(false);
+                }
+                this.forwards.starts.remove(&id);
                 let result = started.map(|running| _ = this.forwards.running.insert(id.clone(), running));
                 this.change_forwards(cx, |all| match all.iter_mut().find(|f| key(f) == id) {
                     Some(old) => *old = saved,
                     None => all.push(saved),
                 });
-                result
+                result.map(|()| true)
             });
-            kept.unwrap_or_else(|_| Err("The cluster is disconnected.".into())).map(|()| forward)
+            kept.unwrap_or_else(|_| Err("The cluster is disconnected.".into())).map(|is_new| is_new.then_some(forward))
         })
     }
 
     pub fn stop_forward(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.forwards.starts.remove(id);
         self.forwards.running.remove(id);
         self.change_forwards(cx, |all| all.iter_mut().filter(|f| key(f) == id).for_each(|f| f.active = false));
     }
 
     pub fn remove_forward(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.forwards.starts.remove(id);
         self.forwards.running.remove(id);
         self.change_forwards(cx, |all| all.retain(|f| key(f) != id));
     }
@@ -186,8 +204,9 @@ impl Dock {
 
     /// Starts all forwards again after the connection was lost.
     pub fn renew_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let all: Vec<_> = self.forwards.running.keys().filter_map(|id| self.forward(id, cx)).collect();
-        for (forward, _) in all {
+        let mut all: Vec<_> = self.forwards.running.keys().filter_map(|id| self.forward(id, cx)).map(|(forward, _)| forward).collect();
+        all.extend(self.forwards.starts.drain().map(|(_, (_, forward))| forward));
+        for forward in all {
             self.start_forward(forward, false, window, cx);
         }
     }

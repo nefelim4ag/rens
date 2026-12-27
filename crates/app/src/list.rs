@@ -14,7 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use k8r_core::kinds::Column;
 use k8r_core::model::{Brick, Cell, Meter, ObjectRef, Row};
-use k8r_core::watch::Update;
+use k8r_core::watch::{Errors, Update};
 
 use crate::icons::Icons;
 use crate::theme::{pal, tone};
@@ -73,9 +73,11 @@ pub struct ListView {
     pub add: Option<SharedString>,
     selected: HashSet<Arc<str>>,
     open: Option<Arc<str>>,
+    /// All namespaces have sent their rows.
     loaded: bool,
     /// See `set_fill`.
     fill: Option<Fill>,
+    errors: Errors,
     error: Option<SharedString>,
     /// Left edges and widths of the head cells in the last frame.
     edges: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
@@ -112,6 +114,7 @@ impl ListView {
             open: None,
             loaded: false,
             fill: None,
+            errors: Errors::default(),
             error: None,
             edges: Rc::default(),
             scroll: UniformListScrollHandle::new(),
@@ -120,22 +123,39 @@ impl ListView {
     }
 
     pub fn update_rows(&mut self, update: Update, cx: &mut Context<Self>) {
+        self.errors.see(&update);
+        self.error = self.errors.text().map(Into::into);
         match update {
             Update::Reset(scope, rows) => {
                 self.rows.retain(|_, row| scope.is_some() && row.namespace != scope);
+                self.loaded |= scope.is_none();
                 self.insert(rows);
-                (self.loaded, self.error) = (true, None);
+            }
+            // A list has thousands of rows, and most changes are of a few of them.
+            Update::Change(rows, deleted) if self.compact.is_none() && rows.len() + deleted.len() <= 1000 => {
+                let (by, new) = (self.sorted(), rows.iter().map(|r| r.uid.clone()).collect::<HashSet<_>>());
+                let mut is_right = true;
+                for uid in deleted.iter().chain(&new) {
+                    if let Some(old) = self.rows.remove(uid) {
+                        is_right &= take(&mut self.visible, &old, by) || !self.is_found(&old);
+                    }
+                }
+                self.insert(rows);
+                let shown: Vec<_> = new.iter().filter_map(|uid| self.rows.get(uid)).filter(|r| self.is_found(r)).cloned().collect();
+                shown.into_iter().for_each(|row| put(&mut self.visible, row, by));
+                if is_right {
+                    self.selected.retain(|uid| self.rows.contains_key(uid));
+                    return cx.notify();
+                }
             }
             Update::Change(rows, deleted) => {
                 for uid in deleted {
                     self.rows.remove(&uid);
                 }
                 self.insert(rows);
-                self.error = None;
             }
-            Update::Failed(text) => {
-                (self.loaded, self.error) = (true, Some(text.into()));
-            }
+            Update::Complete => self.loaded = true,
+            Update::Failed(..) => {}
         }
         self.selected.retain(|uid| self.rows.contains_key(uid));
         self.refresh(cx);
@@ -182,17 +202,15 @@ impl ListView {
         self.layout.sort.as_ref().and_then(by).unwrap_or_else(|| (self.columns.iter().position(|c| c.sortable).unwrap_or_default(), true))
     }
 
+    /// The text in the search field is in the row.
+    fn is_found(&self, row: &Row) -> bool {
+        self.filter.is_empty() || row.matches(&self.filter)
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (column, ascending) = self.sorted();
-        self.visible = self.rows.values().filter(|r| self.filter.is_empty() || r.matches(&self.filter)).cloned().collect();
-        self.visible.sort_unstable_by(|a, b| {
-            let order = match (a.cells.get(column), b.cells.get(column)) {
-                (Some(a), Some(b)) => a.compare(b),
-                _ => std::cmp::Ordering::Equal,
-            };
-            let order = if ascending { order } else { order.reverse() };
-            order.then_with(|| a.uid.cmp(&b.uid))
-        });
+        let by = self.sorted();
+        self.visible = self.rows.values().filter(|r| self.is_found(r)).cloned().collect();
+        self.visible.sort_unstable_by(|a, b| order(a, b, by));
         self.visible.truncate(self.compact.unwrap_or(usize::MAX));
         cx.notify();
     }
@@ -554,6 +572,32 @@ pub fn brick(brick: &Brick, cx: &App) -> Div {
     div().size(px(8.)).rounded(px(2.)).map(|el| if brick.filled { el.bg(color) } else { el.border_1().border_color(color) })
 }
 
+/// `by` is a column and whether the smallest value comes first. No two rows are equal.
+fn order(a: &Row, b: &Row, (column, ascending): (usize, bool)) -> std::cmp::Ordering {
+    let order = match (a.cells.get(column), b.cells.get(column)) {
+        (Some(a), Some(b)) => a.compare(b),
+        _ => std::cmp::Ordering::Equal,
+    };
+    let order = if ascending { order } else { order.reverse() };
+    order.then_with(|| a.uid.cmp(&b.uid))
+}
+
+/// Removes a row from a sorted list. `false` when it is not there.
+fn take(rows: &mut Vec<Arc<Row>>, old: &Row, by: (usize, bool)) -> bool {
+    let at = rows.partition_point(|row| order(row, old, by).is_lt());
+    let is_there = rows.get(at).is_some_and(|row| row.uid == old.uid);
+    if is_there {
+        rows.remove(at);
+    }
+    is_there
+}
+
+/// Adds a row to a sorted list.
+fn put(rows: &mut Vec<Arc<Row>>, new: Arc<Row>, by: (usize, bool)) {
+    let at = rows.partition_point(|row| order(row, &new, by).is_lt());
+    rows.insert(at, new);
+}
+
 fn link(ix: usize, text: &Arc<str>, color: Hsla) -> Stateful<Div> {
     div().id(("link", ix)).truncate().underline().text_color(color).child(SharedString::from(text.clone()))
 }
@@ -608,5 +652,41 @@ impl Render for ListView {
                 .min_h_0(),
             )
             .children(self.render_buttons(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use k8r_core::model::{Cell, Row};
+
+    use super::{order, put, take};
+
+    fn row(uid: usize, value: usize) -> Arc<Row> {
+        let kind = k8r_core::kinds::KINDS.iter().find(|k| k.api.kind == "Namespace").unwrap();
+        let mut row = kind.row(&serde_json::json!({"metadata": {"name": "n", "uid": uid.to_string()}}));
+        row.cells = [Cell::text(format!("pod-{value}")), Cell::int(value as i64 % 3)].into();
+        Arc::new(row)
+    }
+
+    #[test]
+    fn changed_rows_go_to_their_place() {
+        for by in [(0, true), (0, false), (1, true), (1, false), (9, true)] {
+            let mut all: Vec<_> = (0..50).map(|i| row(i, i * 7 % 50)).collect();
+            let mut sorted = all.clone();
+            sorted.sort_by(|a, b| order(a, b, by));
+            for i in 0..200 {
+                let at = i * 13 % 50;
+                let new = row(at, i * 31 % 70);
+                assert!(take(&mut sorted, &all[at], by));
+                assert!(!take(&mut sorted, &all[at], by));
+                put(&mut sorted, new.clone(), by);
+                all[at] = new;
+                let mut wanted = all.clone();
+                wanted.sort_by(|a, b| order(a, b, by));
+                assert!(sorted == wanted);
+            }
+        }
     }
 }

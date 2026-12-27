@@ -147,6 +147,8 @@ enum Status {
 pub struct Trouble {
     pub since: i64,
     pub error: SharedString,
+    /// The kubeconfig has another address. What is open here must not change the cluster there.
+    pub moved: bool,
     tries: usize,
 }
 
@@ -304,7 +306,7 @@ impl ClusterPane {
         matches!(self.status, Status::Ready(_))
     }
 
-    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
         self._refresh = Task::ready(());
         self._link = Task::ready(());
@@ -320,6 +322,10 @@ impl ClusterPane {
         self.menu = None;
         self.dock = None;
         let store = store(cx).read(cx);
+        // The address in the kubeconfig can be another one now.
+        if let Some(entry) = store.entries.iter().find(|e| e.id == self.entry.id) {
+            self.entry = entry.clone();
+        }
         let (settings, env, entry) = (store.settings(&self.entry.id), store.env(), self.entry.clone());
         let (progress, mut texts) = mpsc::unbounded::<String>();
         self._connect = cx.spawn_in(window, async move |this, cx| {
@@ -595,7 +601,7 @@ impl ClusterPane {
 
     fn target_of(&self, api: &ApiResource, row: &Row) -> Option<Target> {
         let Status::Ready(cluster) = &self.status else { return None };
-        Some(Target { client: cluster.client.clone(), api: api.clone(), namespace: row.namespace.as_deref().map(Into::into), name: row.name.to_string() })
+        Some(Target { client: cluster.client.clone(), api: api.clone(), namespace: row.namespace.as_deref().map(Into::into), name: row.name.to_string(), uid: Some(row.uid.to_string()).filter(|uid| !uid.is_empty()) })
     }
 
     /// Ends all programs of the cluster, because the app quits.
@@ -671,7 +677,7 @@ impl ClusterPane {
                     // The user sees this while k8r connects again.
                     _ = this.update(cx, |this, cx| {
                         let since = this.trouble.as_ref().map_or_else(now, |t| t.since);
-                        this.trouble = Some(Trouble { since, error: error.into(), tries: 0 });
+                        this.trouble = Some(Trouble { since, error: error.into(), moved: false, tries: 0 });
                         cx.notify();
                     });
                 }
@@ -690,7 +696,7 @@ impl ClusterPane {
                 (this.checking, this.checked) = (false, Instant::now());
                 let old = this.trouble.take();
                 let changed = old.is_some() || result.is_err();
-                this.trouble = result.err().map(|error| Trouble { since: old.as_ref().map_or_else(now, |t| t.since), error: error.to_string().into(), tries: old.map_or(0, |t| t.tries + 1) });
+                this.trouble = result.err().map(|error| Trouble { since: old.as_ref().map_or_else(now, |t| t.since), moved: matches!(error, k8r_core::Error::Moved(_)), error: error.to_string().into(), tries: old.map_or(0, |t| t.tries + 1) });
                 if changed {
                     cx.notify();
                 }

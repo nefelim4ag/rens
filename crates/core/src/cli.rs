@@ -17,7 +17,7 @@ use crate::programs::Loaded;
 use crate::cluster::RUNTIME;
 use crate::shell_env::Env;
 use crate::state::{ClusterSettings, Preferences};
-use crate::{Error, Result, edit, files, kubeconfig};
+use crate::{Error, Result, edit, files};
 
 /// A running program that is found with the environment of the login shell. Its kubeconfig is deleted when this is dropped.
 pub struct Cli {
@@ -36,12 +36,12 @@ fn program(own: &[&String], name: &str, env: &Env) -> Option<PathBuf> {
 }
 
 impl Cli {
-    /// Blocks on files.
-    pub fn new(path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env, loaded: &Loaded) -> Result<Self> {
+    /// `config` is the content of the file at `path`. Blocks on files.
+    pub fn new(config: &Kubeconfig, path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env, loaded: &Loaded) -> Result<Self> {
         let kubectl = program(&[&settings.preferences.kubectl_path, &loaded.kubectl, &preferences.kubectl_binaries_path], "kubectl", env);
         let kubectl = kubectl.ok_or_else(|| Error::Command("k8r has no kubectl. It is not in the PATH of the login shell, and it was not downloaded. Set its path in the settings.".into()))?;
         let helm = program(&[&settings.preferences.helm_path, &preferences.helm_binaries_path, &loaded.helm], "helm", env);
-        let mut config = isolated(kubeconfig::read(path)?, path, context, settings.preferences.https_proxy.trim())?;
+        let mut config = isolated(config.clone(), path, context, settings.preferences.https_proxy.trim())?;
         let namespace = settings.preferences.default_namespace.trim();
         if let Some(context) = config.contexts.first_mut().and_then(|c| c.context.as_mut()).filter(|_| !namespace.is_empty()) {
             context.namespace = Some(namespace.to_owned());
@@ -82,10 +82,20 @@ impl Cli {
         command
     }
 
+    /// Creates one object. It is a conflict when the object exists already.
+    pub async fn create(&self, object: Value) -> Result<Value> {
+        // A later `apply` needs the saved configuration.
+        self.send(&["create", "--save-config", "-o", "json", "-f", "-"], object).await
+    }
+
     /// Creates or changes one object. Returns it as the API server keeps it.
     pub async fn apply(&self, object: Value) -> Result<Value> {
+        self.send(&["apply", "-o", "json", "-f", "-"], object).await
+    }
+
+    async fn send(&self, args: &[&str], object: Value) -> Result<Value> {
         let input = serde_json::to_vec(&edit::for_apply(object)).map_err(|e| Error::Invalid(e.to_string()))?;
-        let mut child = self.command(&["apply", "-o", "json", "-f", "-"]).stdin(Stdio::piped()).spawn().map_err(|e| self.not_started(&e))?;
+        let mut child = self.command(args).stdin(Stdio::piped()).spawn().map_err(|e| self.not_started(&e))?;
         let mut stdin = child.stdin.take();
         let write = async move {
             if let Some(stdin) = &mut stdin {
@@ -94,11 +104,12 @@ impl Cli {
             }
         };
         let work = async { tokio::join!(write, child.wait_with_output()).1 };
-        let output = tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| Error::Command("kubectl apply did not finish in 60 s".into()))??;
+        let output = tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| Error::Command(format!("kubectl {} did not finish in 60 s", args[0])))??;
         if !output.status.success() {
-            return Err(Error::Command(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+            let text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if text.contains("(AlreadyExists)") { Error::Conflict(text) } else { Error::Command(text) });
         }
-        serde_json::from_slice(&output.stdout).map_err(|e| Error::Command(format!("kubectl apply gave no object: {e}")))
+        serde_json::from_slice(&output.stdout).map_err(|e| Error::Command(format!("kubectl gave no object: {e}")))
     }
 
     /// The folders of the programs that the `PATH` of the user does not lead to.
@@ -306,6 +317,7 @@ pub fn finish() {
 mod tests {
     use super::*;
     use crate::files::tests::TempDir;
+    use crate::kubeconfig;
 
     #[test]
     fn a_shell_keeps_the_cluster() {
@@ -355,7 +367,7 @@ contexts:
         settings.preferences.https_proxy = "http://127.0.0.1:1".into();
         settings.preferences.kubectl_path = "/bin/echo".into();
         let env = Env::from([("PATH".into(), "/bin".into())]);
-        let cli = Cli::new(&path, "one", &settings, &Preferences::default(), &env, &Loaded::default()).unwrap();
+        let cli = Cli::new(&kubeconfig::read(&path).unwrap(), &path, "one", &settings, &Preferences::default(), &env, &Loaded::default()).unwrap();
         let own = std::fs::read_to_string(&cli.kubeconfig).unwrap();
         assert!(own.contains("s3cret") && !own.contains("other-secret") && !own.contains("https://two"), "{own}");
         assert!(own.contains(&dir.0.join("ca.crt").display().to_string()) && own.contains("http://127.0.0.1:1") && own.contains(r#""current-context":"one""#), "{own}");
@@ -369,9 +381,9 @@ contexts:
         let file = cli.kubeconfig.clone();
         drop(cli);
         assert!(!file.exists() && !file.parent().unwrap().exists());
-        assert!(Cli::new(&path, "none", &settings, &Preferences::default(), &env, &Loaded::default()).is_err());
+        assert!(Cli::new(&kubeconfig::read(&path).unwrap(), &path, "none", &settings, &Preferences::default(), &env, &Loaded::default()).is_err());
         settings.preferences.kubectl_path.clear();
-        assert!(Cli::new(&path, "one", &settings, &Preferences::default(), &Env::from([("PATH".into(), "/none".into())]), &Loaded::default()).is_err());
+        assert!(Cli::new(&kubeconfig::read(&path).unwrap(), &path, "one", &settings, &Preferences::default(), &Env::from([("PATH".into(), "/none".into())]), &Loaded::default()).is_err());
     }
 
     /// The start files of the user can change `PATH`. The loaded kubectl must still be the first one.
@@ -386,7 +398,7 @@ contexts:
         let path = dir.0.join("config");
         std::fs::write(&path, "{contexts: [{name: one, context: {cluster: c, user: u}}], clusters: [{name: c, cluster: {server: 'https://one'}}]}").unwrap();
         let env = Env::from([("PATH".into(), "/bin".into()), ("HOME".into(), dir.0.display().to_string())]);
-        let cli = Cli::new(&path, "one", &ClusterSettings::default(), &Preferences::default(), &env, &loaded).unwrap();
+        let cli = Cli::new(&kubeconfig::read(&path).unwrap(), &path, "one", &ClusterSettings::default(), &Preferences::default(), &env, &loaded).unwrap();
         for shell in ["/bin/zsh", "/bin/bash"] {
             let (args, env) = cli.shell(shell).unwrap();
             let output = std::process::Command::new(shell).args(args).args(["-i", "-c", "echo \"$PATH $KUBECONFIG\""]).env_clear().envs(env).output().unwrap();

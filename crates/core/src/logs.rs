@@ -1,5 +1,6 @@
 //! The logs of one container, or of the pods of a workload merged by time.
 
+use std::path::Path;
 use std::time::Duration;
 
 use futures::channel::mpsc;
@@ -10,18 +11,21 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::LogParams;
 use kube::{Api, Client};
 use tokio::io::AsyncWriteExt;
+use tokio::time::Instant;
 
 use crate::json::Json;
 use crate::watch::{Subscription, subscribe};
-use crate::{Result, cluster::timed};
+use crate::{Error, Result, cluster::timed};
 
 /// Freelens keeps as many lines in a tab.
 pub const MAX_LINES: usize = 100_000;
 /// The first request asks for these, and "load more" for as many again.
 pub const PAGE: i64 = 500;
-/// The rest of a longer line is dropped.
+/// The rest of a longer line is not on the screen.
 const MAX_LINE: usize = 64 << 10;
 const BATCH: Duration = Duration::from_millis(100);
+/// The first lines are on the screen after this time, also when the container never stops to write.
+const LOAD: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -70,10 +74,22 @@ pub fn follow(client: Client, namespace: &str, sources: Vec<Source>, tail: i64, 
         drop(sender);
         let gather = async move {
             let (mut batch, mut loaded) = (Vec::new(), 0);
+            // When the first line of the batch must be on the screen.
+            let mut end = Instant::now();
             loop {
-                let next = if batch.is_empty() { Ok(lines.next().await) } else { tokio::time::timeout(BATCH, lines.next()).await };
+                let next = if batch.is_empty() {
+                    Ok(lines.next().await)
+                } else if batch.len() >= 5000 || Instant::now() >= end {
+                    // `timeout_at` alone does not end when each line is ready at once.
+                    Err(())
+                } else {
+                    tokio::time::timeout_at(end, lines.next()).await.map_err(drop)
+                };
                 let update = match next {
-                    Ok(Some(Item::Line(line))) if batch.len() < 5000 => {
+                    Ok(Some(Item::Line(line))) => {
+                        if batch.is_empty() {
+                            end = Instant::now() + BATCH;
+                        }
                         batch.push(line);
                         continue;
                     }
@@ -82,7 +98,6 @@ pub fn follow(client: Client, namespace: &str, sources: Vec<Source>, tail: i64, 
                         let _ = out.send(Update::Lines(batch)).await;
                         return;
                     }
-                    Ok(Some(Item::Line(line))) => Update::Lines(std::mem::replace(&mut batch, vec![line])),
                     Ok(Some(Item::Loaded)) => {
                         loaded += 1;
                         if loaded != count {
@@ -94,7 +109,7 @@ pub fn follow(client: Client, namespace: &str, sources: Vec<Source>, tail: i64, 
                         Update::Loaded
                     }
                     Ok(Some(Item::Failed(source, text))) => Update::Failed(source, text),
-                    Err(_) => Update::Lines(std::mem::take(&mut batch)),
+                    Err(()) => Update::Lines(std::mem::take(&mut batch)),
                 };
                 if out.send(update).await.is_err() {
                     return;
@@ -137,6 +152,7 @@ async fn read(pods: Api<Pod>, index: u16, source: Source, tail: i64, previous: b
                 let mut skip = last.map_or(0, |(_, n)| n);
                 let since = last.map(|(time, _)| time);
                 let mut part = Vec::new();
+                let (start, mut count) = (Instant::now(), 0);
                 loop {
                     let next = read_line(&mut stream, &mut part);
                     // The API does not say where the old lines end. A pause of the stream is the end of them.
@@ -154,7 +170,17 @@ async fn read(pods: Api<Pod>, index: u16, source: Source, tail: i64, previous: b
                             }
                         }
                     };
-                    let Some(text) = text else { break };
+                    let text = match text {
+                        Ok(Some(text)) => text,
+                        Ok(None) => break,
+                        Err(error) => {
+                            // A followed log goes on with a new request.
+                            if previous && out.send(Item::Failed(index, format!("The log is not complete: {error}"))).await.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                    };
                     // A message of the kubelet itself has no time.
                     let (time, text) = split(&text).unwrap_or_else(|| (last.map_or_else(Timestamp::now, |(time, _)| time), &text));
                     if since.is_some_and(|s| time < s) {
@@ -170,6 +196,13 @@ async fn read(pods: Api<Pod>, index: u16, source: Source, tail: i64, previous: b
                     };
                     if out.send(Item::Line(Line { time, source: index, text: text.into() })).await.is_err() {
                         return;
+                    }
+                    count += 1;
+                    if !loaded && (count >= tail || start.elapsed() > LOAD) {
+                        loaded = true;
+                        if out.send(Item::Loaded).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -188,13 +221,13 @@ async fn read(pods: Api<Pod>, index: u16, source: Source, tail: i64, previous: b
     }
 }
 
-/// `None` at the end of the stream or after an error of the connection.
+/// `None` at the end of the stream.
 /// `line` keeps the start of a line when the caller stops waiting.
-async fn read_line(stream: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Option<String> {
+async fn read_line(stream: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> std::io::Result<Option<String>> {
     loop {
-        let part = stream.fill_buf().await.ok()?;
+        let part = stream.fill_buf().await?;
         if part.is_empty() {
-            return (!line.is_empty()).then(|| String::from_utf8_lossy(&std::mem::take(line)).into_owned());
+            return Ok((!line.is_empty()).then(|| String::from_utf8_lossy(&std::mem::take(line)).into_owned()));
         }
         let end = part.iter().position(|b| *b == b'\n');
         let text = &part[..end.unwrap_or(part.len())];
@@ -202,7 +235,7 @@ async fn read_line(stream: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>)
         let used = end.map_or(part.len(), |n| n + 1);
         stream.consume_unpin(used);
         if end.is_some() {
-            return Some(String::from_utf8_lossy(&std::mem::take(line)).trim_end_matches('\r').to_owned());
+            return Ok(Some(String::from_utf8_lossy(&std::mem::take(line)).trim_end_matches('\r').to_owned()));
         }
     }
 }
@@ -228,20 +261,52 @@ pub fn merge(lines: &mut Vec<Line>, mut new: Vec<Line>) -> usize {
 }
 
 /// Writes the whole log of each source to a file. The text of several pods is tagged with the pod.
-pub async fn save(client: Client, namespace: &str, sources: &[Source], previous: bool, timestamps: bool, path: &std::path::Path) -> Result<()> {
-    let pods: Api<Pod> = Api::namespaced(client, namespace);
-    let mut file = tokio::io::BufWriter::new(tokio::fs::File::create(path).await?);
+/// After an error the file at `path` is as it was before.
+pub async fn save(client: Client, namespace: &str, sources: &[Source], previous: bool, timestamps: bool, path: &Path) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.part", std::process::id()));
+    let part = path.with_file_name(name);
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part).await?;
+    let written = async {
+        write_all(Api::namespaced(client, namespace), sources, previous, timestamps, &mut file).await?;
+        file.sync_all().await?;
+        Ok(tokio::fs::rename(&part, path).await?)
+    };
+    let written = written.await;
+    if written.is_err() {
+        // The first error is the useful one.
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    written
+}
+
+async fn write_all(pods: Api<Pod>, sources: &[Source], previous: bool, timestamps: bool, file: &mut tokio::fs::File) -> Result<()> {
+    let mut file = tokio::io::BufWriter::new(file);
     for source in sources {
         let params = LogParams { container: Some(source.container.clone()).filter(|c| !c.is_empty()), previous, timestamps, ..Default::default() };
         let mut stream = std::pin::pin!(timed(pods.log_stream(&source.pod, &params)).await?);
-        let mut part = Vec::new();
-        while let Some(line) = read_line(&mut stream, &mut part).await {
-            let tag = if sources.len() > 1 { format!("[{}] ", source.pod) } else { String::new() };
-            file.write_all(format!("{tag}{line}\n").as_bytes()).await?;
+        let tag = if sources.len() > 1 { format!("[{}] ", source.pod) } else { String::new() };
+        let mut is_start = true;
+        loop {
+            let part = stream.fill_buf().await.map_err(|e| Error::Kube(format!("the log of {} is not complete: {e}", source.pod)))?;
+            if part.is_empty() {
+                break;
+            }
+            for piece in part.split_inclusive(|b| *b == b'\n') {
+                if is_start {
+                    file.write_all(tag.as_bytes()).await?;
+                }
+                file.write_all(piece).await?;
+                is_start = piece.ends_with(b"\n");
+            }
+            let used = part.len();
+            stream.consume_unpin(used);
+        }
+        if !is_start {
+            file.write_all(b"\n").await?;
         }
     }
-    file.flush().await?;
-    Ok(())
+    Ok(file.flush().await?)
 }
 
 /// The container that `kubectl` takes: the one of the annotation, else the first.
@@ -276,11 +341,11 @@ mod tests {
             let text = format!("one\r\n\n{long}\nlast \u{e9}");
             let mut stream = futures::io::BufReader::with_capacity(7, text.as_bytes());
             let mut part = Vec::new();
-            assert_eq!(read_line(&mut stream, &mut part).await.unwrap(), "one");
-            assert_eq!(read_line(&mut stream, &mut part).await.unwrap(), "");
-            assert_eq!(read_line(&mut stream, &mut part).await.unwrap().len(), MAX_LINE);
-            assert_eq!(read_line(&mut stream, &mut part).await.unwrap(), "last \u{e9}");
-            assert_eq!(read_line(&mut stream, &mut part).await, None);
+            assert_eq!(read_line(&mut stream, &mut part).await.unwrap().unwrap(), "one");
+            assert_eq!(read_line(&mut stream, &mut part).await.unwrap().unwrap(), "");
+            assert_eq!(read_line(&mut stream, &mut part).await.unwrap().unwrap().len(), MAX_LINE);
+            assert_eq!(read_line(&mut stream, &mut part).await.unwrap().unwrap(), "last \u{e9}");
+            assert_eq!(read_line(&mut stream, &mut part).await.unwrap(), None);
         });
         assert_eq!(split("2026-12-26T18:43:44.5Z a b").unwrap().1, "a b");
         assert_eq!(split("2026-12-26T18:43:44.5Z").unwrap().1, "");
@@ -293,5 +358,70 @@ mod tests {
         assert_eq!(default_container(&pod, &["a", "b"]), Some("b"));
         assert_eq!(default_container(&pod, &["a"]), Some("a"));
         assert_eq!(default_container(&pod, &[]), None);
+    }
+
+    fn log_line(i: usize) -> kube::Result<String> {
+        Ok(format!("2026-01-01T00:00:{:02}.{:03}Z line {i}\n", i / 1000, i % 1000))
+    }
+
+    fn source(pod: &str) -> Source {
+        Source { pod: pod.into(), container: String::new() }
+    }
+
+    /// The updates until `end` accepts one, and the time that they took.
+    fn updates(server: Client, tail: i64, end: impl Fn(&Update) -> bool) -> (Vec<Update>, Duration) {
+        crate::cluster::RUNTIME.block_on(async {
+            let start = Instant::now();
+            let mut log = follow(server, "ns", vec![source("p")], tail, false);
+            let mut all = Vec::new();
+            while let Some(update) = log.updates.next().await {
+                let is_end = end(&update);
+                all.push(update);
+                if is_end {
+                    break;
+                }
+            }
+            (all, start.elapsed())
+        })
+    }
+
+    fn count(all: &[Update]) -> usize {
+        all.iter().map(|u| if let Update::Lines(lines) = u { lines.len() } else { 0 }).sum()
+    }
+
+    #[test]
+    fn a_log_without_a_pause() {
+        // A line each 50 ms: the first ones do not wait for the end.
+        let slow = || crate::connection::tests::server(|_| futures::stream::iter(0..).then(|i| async move { tokio::time::sleep(Duration::from_millis(50)).await; log_line(i) }).boxed());
+        let (_, time) = updates(slow(), 500, |u| matches!(u, Update::Lines(lines) if !lines.is_empty()));
+        assert!(time < Duration::from_millis(600), "{time:?}");
+        let (_, time) = updates(slow(), 500, |u| matches!(u, Update::Loaded));
+        assert!(time > LOAD && time < LOAD * 2, "{time:?}");
+        // Each line is ready at once.
+        let fast = crate::connection::tests::server(|_| futures::stream::iter((0..).map(|i| log_line(i % 60_000))).boxed());
+        let (all, _) = updates(fast, 500, |u| matches!(u, Update::Loaded));
+        assert!((500..20_000).contains(&count(&all)), "{}", count(&all));
+    }
+
+    #[test]
+    fn a_saved_log_is_complete_or_not_there() {
+        let dir = crate::files::tests::TempDir::new("logs");
+        let path = dir.0.join("a.log");
+        let long = "x".repeat(MAX_LINE * 2);
+        let text = format!("one\n{long}\nlast");
+        let good = {
+            let text = text.clone();
+            crate::connection::tests::server(move |_| futures::stream::iter(text.as_bytes().chunks(1000).map(|c| Ok(String::from_utf8(c.to_vec()).unwrap())).collect::<Vec<_>>()).boxed())
+        };
+        let broken = crate::connection::tests::server(|_| futures::stream::iter([Ok("one\n".to_owned()), Err(kube::Error::Service("lost".into()))]).boxed());
+        crate::cluster::RUNTIME.block_on(async {
+            save(good.clone(), "ns", &[source("p")], false, false, &path).await.unwrap();
+            assert!(std::fs::read_to_string(&path).unwrap() == format!("{text}\n"));
+            assert!(save(broken, "ns", &[source("p")], false, false, &path).await.unwrap_err().to_string().contains("not complete"));
+            assert!(std::fs::read_to_string(&path).unwrap() == format!("{text}\n"));
+            save(good, "ns", &[source("p"), source("q")], false, false, &path).await.unwrap();
+            assert!(std::fs::read_to_string(&path).unwrap() == format!("[p] one\n[p] {long}\n[p] last\n[q] one\n[q] {long}\n[q] last\n"));
+        });
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 }

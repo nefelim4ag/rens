@@ -72,7 +72,9 @@ fn follow<V: 'static, T: Item>(
             let shown = this.update(cx, |this, cx| {
                 if let Some(list) = place(this) {
                     list.loaded = true;
-                    list.error = list.items.apply(update).err().map(Into::into);
+                    // `error` has the text of a failure too.
+                    _ = list.items.apply(update);
+                    list.error = list.items.error().map(Into::into);
                 }
                 changed(this, cx);
             });

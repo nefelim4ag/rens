@@ -573,9 +573,17 @@ impl Shell {
         let since = format::local_time(trouble.since);
         let since = since.get(11..19).unwrap_or(&since);
         let next = cluster.next_try().map_or_else(|| "Connecting ...".to_owned(), |seconds| format!("Next try in {seconds} s."));
-        let text = format!("No connection to {} since {since}. The data on the screen can be old. {next}", display_name(&store(cx).read(cx).settings(id).preferences.cluster_name, &cluster.entry));
+        let name = display_name(&store(cx).read(cx).settings(id).preferences.cluster_name, &cluster.entry);
+        let moved = trouble.moved;
+        let text = if moved {
+            format!("The kubeconfig has another address for {name}. The tabs here belong to the old one, and a new connection closes them.")
+        } else {
+            format!("No connection to {name} since {since}. The data on the screen can be old. {next}")
+        };
         let button = cluster.next_try().is_some().then(|| {
-            div().id("try-now").flex_none().px(px(6.)).rounded(px(3.)).bg(black().opacity(0.15)).cursor_pointer().child("Try now").on_click(move |_, window, cx| pane.update(cx, |pane, cx| pane.try_link(false, window, cx))).test_support()
+            div().id("try-now").flex_none().px(px(6.)).rounded(px(3.)).bg(black().opacity(0.15)).cursor_pointer().child(if moved { "Connect to the new address" } else { "Try now" }).on_click(move |_, window, cx| {
+                pane.update(cx, |pane, cx| if moved { pane.connect(window, cx) } else { pane.try_link(false, window, cx) });
+            }).test_support()
         });
         let error = trouble.error.clone();
         bar.bg(p.color_warning)

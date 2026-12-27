@@ -1,7 +1,7 @@
 //! Follows lists and single objects of a cluster. A list keeps rows and drops the objects.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use kube::api::{ApiResource, ObjectMeta};
 use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as start};
 use kube::{Api, Client, Resource};
+use tokio::time::Instant;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -125,51 +126,90 @@ pub enum Update<T = Row> {
     Reset(Option<Arc<str>>, Vec<Arc<T>>),
     /// Changed rows, then the uids of the deleted ones.
     Change(Vec<Arc<T>>, Vec<Arc<str>>),
-    /// The watcher tries again by itself.
-    Failed(String),
+    /// All namespaces of the query have sent their first rows.
+    Complete,
+    /// The list of one namespace, or of the whole cluster. The watcher tries again by itself.
+    Failed(Option<Arc<str>>, String),
+}
+
+/// The namespaces whose list cannot be read now. An answer of one does not hide the error of another.
+#[derive(Default)]
+pub struct Errors(BTreeMap<Option<Arc<str>>, String>);
+
+impl Errors {
+    pub fn see<T: Item>(&mut self, update: &Update<T>) {
+        match update {
+            Update::Failed(scope, text) => _ = self.0.insert(scope.clone(), text.clone()),
+            Update::Reset(None, _) => self.0.clear(),
+            Update::Reset(scope, _) => _ = self.0.remove(scope),
+            Update::Change(rows, deleted) if !self.0.is_empty() => {
+                // A deleted row does not say its namespace, but the whole cluster has one list.
+                if !rows.is_empty() || !deleted.is_empty() {
+                    self.0.remove(&None);
+                }
+                rows.iter().for_each(|row| _ = self.0.remove(&row.namespace().cloned()));
+            }
+            Update::Change(..) | Update::Complete => {}
+        }
+    }
+
+    pub fn text(&self) -> Option<String> {
+        let first = self.0.values().next()?;
+        Some(if self.0.len() == 1 { first.clone() } else { format!("{first} (and {} more namespaces)", self.0.len() - 1) })
+    }
 }
 
 /// The state of a list after its updates.
-pub struct Items<T>(HashMap<Arc<str>, Arc<T>>);
+pub struct Items<T> {
+    rows: HashMap<Arc<str>, Arc<T>>,
+    errors: Errors,
+}
 
 impl<T> Default for Items<T> {
     fn default() -> Self {
-        Self(HashMap::new())
+        Self { rows: HashMap::new(), errors: Errors::default() }
     }
 }
 
 impl<T: Item> Items<T> {
     /// A failed update changes nothing and gives its text back.
     pub fn apply(&mut self, update: Update<T>) -> Result<(), String> {
+        self.errors.see(&update);
         let (rows, deleted) = match update {
             Update::Reset(scope, rows) => {
-                self.0.retain(|_, row| scope.is_some() && row.namespace() != scope.as_ref());
+                self.rows.retain(|_, row| scope.is_some() && row.namespace() != scope.as_ref());
                 (rows, Vec::new())
             }
             Update::Change(rows, deleted) => (rows, deleted),
-            Update::Failed(text) => return Err(text),
+            Update::Complete => return Ok(()),
+            Update::Failed(_, text) => return Err(text),
         };
         for uid in deleted {
-            self.0.remove(&uid);
+            self.rows.remove(&uid);
         }
-        self.0.extend(rows.into_iter().map(|row| (row.uid().clone(), row)));
+        self.rows.extend(rows.into_iter().map(|row| (row.uid().clone(), row)));
         Ok(())
     }
 
+    /// Why the list is not complete now.
+    pub fn error(&self) -> Option<String> {
+        self.errors.text()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Arc<T>> {
-        self.0.values()
+        self.rows.values()
     }
 
     pub fn get(&self, uid: &str) -> Option<&Arc<T>> {
-        self.0.get(uid)
+        self.rows.get(uid)
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.rows.is_empty()
     }
 }
 
@@ -226,20 +266,14 @@ pub fn list_by_page(client: Client, kind: Arc<Kind>, query: Query) -> Subscripti
 
 /// All rows as they are now. `None` when the cluster refuses, or does not answer in a minute.
 pub async fn rows(client: Client, kind: Arc<Kind>, query: Query) -> Option<Vec<Arc<Row>>> {
-    let namespaces = if query.namespaces.is_empty() { query.fallback.len() } else { query.namespaces.len() };
     let mut list = list(client, kind, query);
     let all = async {
-        let (mut items, mut lists) = (Items::default(), 0);
+        let mut items = Items::default();
         while let Some(update) = list.updates.next().await {
-            lists += match &update {
-                Update::Reset(None, _) => namespaces.max(1),
-                Update::Reset(..) => 1,
-                _ => 0,
-            };
-            items.apply(update).ok()?;
-            if lists >= namespaces.max(1) {
-                return Some(items.0.into_values().collect());
+            if matches!(update, Update::Complete) {
+                return Some(items.rows.into_values().collect());
             }
+            items.apply(update).ok()?;
         }
         None
     };
@@ -299,9 +333,15 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
             per_namespace(&query.namespaces)
         };
         let mut first = true;
+        // The namespaces that have not sent their first rows. A watcher can send them again later, so a number is not enough.
+        let all = |names: &[String]| names.iter().map(|n| Some(n.as_str().into())).collect();
+        let mut missing: Vec<Scope> = if whole { vec![None] } else { all(&query.namespaces) };
         // Rows of a namespace whose list is not complete yet.
         let mut lists: Vec<(Scope, Vec<Arc<T>>)> = Vec::new();
         let (mut changed, mut deleted) = (Vec::<Arc<T>>::new(), Vec::<Arc<str>>::new());
+        let mut complete = false;
+        // When the first of these changes must be on the screen.
+        let mut end = Instant::now();
         // Rows of a list that is not complete, which are not sent yet.
         let mut page = Vec::<Arc<T>>::new();
         loop {
@@ -319,21 +359,20 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
             } else if changed.is_empty() && deleted.is_empty() {
                 stream.next().await
             } else {
-                match tokio::time::timeout(BATCH, stream.next()).await {
-                    Ok(next) if changed.len() + deleted.len() < 1000 => next,
-                    // The time is over, or there is enough for one update.
-                    result => {
+                // `timeout_at` alone does not end when each event is ready at once.
+                let is_full = changed.len() + deleted.len() >= 1000 || Instant::now() >= end;
+                match if is_full { None } else { tokio::time::timeout_at(end, stream.next()).await.ok() } {
+                    Some(next) => next,
+                    None => {
                         let update = Update::Change(std::mem::take(&mut changed), std::mem::take(&mut deleted));
                         if out.send(update).await.is_err() {
                             return;
                         }
-                        match result {
-                            Ok(next) => next,
-                            Err(_) => continue,
-                        }
+                        continue;
                     }
                 }
             };
+            let was_empty = changed.is_empty() && deleted.is_empty();
             let Some((scope, event)) = next else { return };
             let update = match event {
                 Ok(Event::Init) => {
@@ -353,7 +392,10 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
                 }
                 Ok(Event::InitDone) => {
                     // The reset has them.
-                    page.retain(|row| scope.is_some() && row.namespace() != scope.as_ref());
+                    let is_other = |row: &Arc<T>| scope.is_some() && row.namespace() != scope.as_ref();
+                    page.retain(is_other);
+                    changed.retain(is_other);
+                    missing.retain(|s| *s != scope);
                     let rows = lists.iter().position(|(s, _)| *s == scope).map(|i| lists.swap_remove(i).1).unwrap_or_default();
                     Update::Reset(scope, rows)
                 }
@@ -362,25 +404,34 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
                     changed.retain(|r| r.uid() != row.uid());
                     deleted.retain(|uid| uid != row.uid());
                     changed.push(row);
+                    if was_empty {
+                        end = Instant::now() + BATCH;
+                    }
                     continue;
                 }
                 Ok(Event::Delete(object)) => {
                     let uid: Arc<str> = object.value.str("/metadata/uid").into();
                     changed.retain(|r| *r.uid() != uid);
                     deleted.push(uid);
+                    if was_empty {
+                        end = Instant::now() + BATCH;
+                    }
                     continue;
                 }
                 Err(error) if first && whole && kind.namespaced && !query.fallback.is_empty() && forbidden(&error) => {
                     stream = per_namespace(&query.fallback);
+                    missing = all(&query.fallback);
                     first = false;
                     continue;
                 }
                 // The app says itself that the connection is lost. The rows stay, and the watcher goes on later.
                 Err(error) if !first && lost(&error) => continue,
-                Err(error) => Update::Failed(describe(error)),
+                Err(error) => Update::Failed(scope, describe(error)),
             };
             first = false;
-            if out.send(update).await.is_err() {
+            // The rows of the last missing namespace are in this update.
+            let is_complete = missing.is_empty() && !std::mem::replace(&mut complete, missing.is_empty());
+            if out.send(update).await.is_err() || is_complete && out.send(Update::Complete).await.is_err() {
                 return;
             }
         }
@@ -460,5 +511,102 @@ mod tests {
         assert!(!kept.has("pods") && kept.has("jobs"));
         kept.put("events".into(), Vec::new(), rows(KEPT_ROWS + 1, "a"));
         assert!(!kept.has("jobs") && kept.has("events"));
+    }
+
+    fn pod(name: &str, namespace: &str) -> Value {
+        json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": namespace, "uid": format!("{namespace}-{name}"), "resourceVersion": "2"}})
+    }
+
+    /// Lists one pod for each namespace. `slow` never answers, and `bad` refuses. Then `event` gives the changes.
+    fn server(event: impl Fn(usize) -> Option<Duration> + Clone + Send + 'static) -> Client {
+        crate::connection::tests::server(move |url| {
+            let namespace = url.split('/').nth(4).unwrap_or_default().to_owned();
+            if namespace == "slow" {
+                return futures::stream::pending().boxed();
+            }
+            if namespace == "bad" {
+                return futures::stream::iter([Err(kube::Error::Api(Box::new(serde_json::from_value(json!({"status": "Failure", "message": "you may not", "reason": "Forbidden", "code": 403})).unwrap())))]).boxed();
+            }
+            if !url.contains("watch=") {
+                let list = json!({"apiVersion": "v1", "kind": "PodList", "metadata": {"resourceVersion": "1"}, "items": [pod("first", &namespace)]});
+                return futures::stream::iter([Ok(list.to_string())]).boxed();
+            }
+            let event = event.clone();
+            futures::stream::iter(0..).then(move |i| {
+                let (wait, line) = (event(i), format!("{}\n", json!({"type": "MODIFIED", "object": pod("first", &namespace)})));
+                async move {
+                    match wait {
+                        Some(time) if time.is_zero() => {}
+                        Some(time) => tokio::time::sleep(time).await,
+                        None => std::future::pending().await,
+                    }
+                    Ok(line)
+                }
+            }).boxed()
+        })
+    }
+
+    fn pods() -> Arc<Kind> {
+        crate::kinds::KINDS.iter().find(|k| k.api.kind == "Pod").unwrap().clone()
+    }
+
+    fn of(namespaces: &[&str]) -> Query {
+        Query { namespaces: namespaces.iter().map(|n| (*n).to_owned()).collect(), ..Query::default() }
+    }
+
+    #[test]
+    fn changes_without_a_pause() {
+        // One pod changes each 50 ms, or all the time.
+        for wait in [50, 0] {
+            RUNTIME.block_on(async {
+                let mut list = list(server(move |_| Some(Duration::from_millis(wait))), pods(), of(&["a"]));
+                assert!(matches!(list.updates.next().await, Some(Update::Reset(..))));
+                assert!(matches!(list.updates.next().await, Some(Update::Complete)));
+                let start = Instant::now();
+                assert!(matches!(list.updates.next().await, Some(Update::Change(..))));
+                assert!(start.elapsed() < BATCH * 3, "{:?}", start.elapsed());
+            });
+        }
+    }
+
+    #[test]
+    fn an_error_belongs_to_its_namespace() {
+        let mut items = Items::default();
+        let bad = |scope: Option<&str>| Update::<Row>::Failed(scope.map(Into::into), format!("no {scope:?}"));
+        assert!(items.apply(bad(Some("a"))).is_err() && items.apply(bad(Some("b"))).is_err());
+        items.apply(Update::Reset(Some("c".into()), rows(1, "c"))).unwrap();
+        items.apply(Update::Change(rows(1, "c"), Vec::new())).unwrap();
+        assert!(items.error().unwrap().ends_with("(and 1 more namespaces)"));
+        items.apply(Update::Reset(Some("a".into()), Vec::new())).unwrap();
+        assert_eq!(items.error().unwrap(), "no Some(\"b\")");
+        items.apply(Update::Change(rows(1, "b"), Vec::new())).unwrap();
+        assert_eq!(items.error(), None);
+        assert!(items.apply(bad(None)).is_err());
+        items.apply(Update::Reset(None, Vec::new())).unwrap();
+        assert_eq!((items.error(), items.len()), (None, 0));
+    }
+
+    #[test]
+    fn a_list_is_complete_with_all_namespaces() {
+        RUNTIME.block_on(async {
+            let quiet = || server(|_| None);
+            assert_eq!(super::rows(quiet(), pods(), of(&["a", "b"])).await.unwrap().len(), 2);
+            for other in ["slow", "bad"] {
+                let mut list = list(quiet(), pods(), of(&["a", other]));
+                let mut resets = 0;
+                while let Ok(Some(update)) = tokio::time::timeout(Duration::from_millis(400), list.updates.next()).await {
+                    match update {
+                        Update::Reset(scope, _) => {
+                            assert_eq!(scope.as_deref(), Some("a"));
+                            resets += 1;
+                        }
+                        Update::Failed(scope, _) => assert_eq!((scope.as_deref(), other), (Some("bad"), "bad")),
+                        _ => panic!("the list is not complete"),
+                    }
+                }
+                assert_eq!(resets, 1);
+            }
+            assert!(super::rows(quiet(), pods(), of(&["a", "bad"])).await.is_none());
+        });
     }
 }

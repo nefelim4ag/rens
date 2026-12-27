@@ -45,7 +45,7 @@ pub fn without_managed_fields(mut object: Value) -> Value {
     object
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Save {
     Patch(Patch),
     /// Requests and limits of a running pod go to a subresource of their own.
@@ -74,8 +74,14 @@ pub fn changes(first: &Value, current: &Value) -> Result<Option<Save>> {
             ));
         }
     }
-    let mut marked = current.clone();
-    let version = current.str("/apiVersion").rsplit('/').next().unwrap_or_default().to_owned();
+    Ok(Some(Save::Patch(patch)))
+}
+
+/// The same change for `now`, which can be newer than the object that the user saw. It also notes the version of the API.
+pub fn patch_for(now: &Value, patch: &Patch) -> Result<Patch> {
+    let mut marked = now.clone();
+    json_patch::patch(&mut marked, patch).map_err(|e| Error::Invalid(format!("the change does not fit the object: {e}")))?;
+    let version = marked.str("/apiVersion").rsplit('/').next().unwrap_or_default().to_owned();
     if let Some(meta) = marked.get_mut("metadata").and_then(Value::as_object_mut) {
         let annotations = meta.entry("annotations").or_insert_with(|| json!({}));
         if annotations.is_null() {
@@ -85,7 +91,72 @@ pub fn changes(first: &Value, current: &Value) -> Result<Option<Save>> {
             annotations.insert(VERSION_ANNOTATION.into(), version.into());
         }
     }
-    Ok(Some(Save::Patch(json_patch::diff(first, &marked))))
+    Ok(json_patch::diff(now, &marked))
+}
+
+/// The path of a change as keys. It ends at the first list, because the place of an item in a list can change.
+fn place(path: &str, object: &Value) -> Vec<String> {
+    let (mut at, mut keys) = (Some(object), Vec::new());
+    for key in path.split('/').skip(1).map(|k| k.replace("~1", "/").replace("~0", "~")) {
+        if at.is_some_and(Value::is_array) {
+            break;
+        }
+        at = at.and_then(|v| v.get(&key));
+        keys.push(key);
+    }
+    keys
+}
+
+fn places(patch: &Patch, object: &Value) -> Vec<Vec<String>> {
+    let mut all: Vec<_> = patch.0.iter().map(|op| place(op.path().as_ref(), object)).collect();
+    all.dedup();
+    all
+}
+
+/// The places that `save` changes and that are different in `now` too, as keys.
+pub fn conflicts(first: &Value, now: &Value, save: &Save) -> Vec<Vec<String>> {
+    let own = match save {
+        Save::Patch(patch) => places(patch, first),
+        // It has the resources of all containers.
+        Save::Resize(_) => ["containers", "initContainers", "resources"].map(|key| vec!["spec".to_owned(), key.to_owned()]).to_vec(),
+    };
+    let mut other = places(&json_patch::diff(first, now), first);
+    other.retain(|other| own.iter().any(|own| own.starts_with(other) || other.starts_with(own)));
+    other.sort();
+    other.dedup();
+    other
+}
+
+/// Only these places of an object, for a person who compares two of them.
+pub fn excerpt(object: &Value, places: &[Vec<String>]) -> Value {
+    places.iter().map(|keys| (keys.join("."), keys.iter().try_fold(object, |v, key| v.get(key)).cloned().unwrap_or_default())).collect::<serde_json::Map<_, _>>().into()
+}
+
+/// Puts what the user changed in `first` into `now`. A list with a change is taken from the user as a whole.
+pub fn rebase(first: &Value, now: &Value, current: &Value) -> Value {
+    let mut out = now.clone();
+    for keys in places(&json_patch::diff(first, current), first) {
+        let wanted = keys.iter().try_fold(current, |v, key| v.get(key));
+        let Some((last, parents)) = keys.split_last() else { return current.clone() };
+        let mut at = &mut out;
+        for key in parents {
+            if !at.is_object() {
+                *at = json!({});
+            }
+            // This adds a missing key.
+            at = &mut at[key.as_str()];
+        }
+        if !at.is_object() {
+            *at = json!({});
+        }
+        if let Some(map) = at.as_object_mut() {
+            match wanted {
+                Some(value) => _ = map.insert(last.clone(), value.clone()),
+                None => _ = map.shift_remove(last),
+            }
+        }
+    }
+    out
 }
 
 fn is_resource_path(operation: &PatchOperation) -> bool {
@@ -182,11 +253,50 @@ mod tests {
         now["metadata"]["labels"] = json!({"a/b": "c"});
         let Some(Save::Patch(patch)) = changes(&first, &now).unwrap() else { panic!() };
         let mut result = first.clone();
-        json_patch::patch(&mut result, &patch).unwrap();
+        json_patch::patch(&mut result, &patch_for(&first, &patch).unwrap()).unwrap();
         now["metadata"]["annotations"] = json!({VERSION_ANNOTATION: "v1"});
         assert_eq!(result, now);
         now["metadata"]["name"] = "other".into();
         assert!(changes(&first, &now).is_err());
+    }
+
+    #[test]
+    fn changes_of_two_people() {
+        let first = json!({"kind": "Deployment", "apiVersion": "apps/v1", "metadata": {"name": "d", "resourceVersion": "1", "annotations": {}},
+            "spec": {"replicas": 1, "containers": [{"name": "web", "image": "web:1"}]}, "status": {"ready": 1}});
+        let mut mine = first.clone();
+        mine["spec"]["containers"][0]["image"] = "web:2".into();
+        let save = changes(&first, &mine).unwrap().unwrap();
+
+        // The status, the number of replicas and an annotation are other places.
+        let mut now = first.clone();
+        (now["status"]["ready"], now["spec"]["replicas"], now["metadata"]["resourceVersion"]) = (2.into(), 3.into(), "2".into());
+        now["metadata"]["annotations"]["a.b/c"] = "d".into();
+        assert!(conflicts(&first, &now, &save).is_empty());
+        // The mark of k8r is not a change of the user.
+        let mut bare = first.clone();
+        bare["metadata"].as_object_mut().unwrap().remove("annotations");
+        assert!(conflicts(&bare, &now, &save).is_empty());
+
+        // A new container at the start gives another number to the old one.
+        now["spec"]["containers"] = json!([{"name": "sidecar", "image": "sidecar:1"}, {"name": "web", "image": "web:1"}]);
+        let places = conflicts(&first, &now, &save);
+        assert_eq!(places, [["spec", "containers"]]);
+        assert_eq!(excerpt(&mine, &places), json!({"spec.containers": [{"name": "web", "image": "web:2"}]}));
+        assert_eq!(conflicts(&first, &now, &Save::Resize(json!({}))), [["spec", "containers"]]);
+        let merged = rebase(&first, &now, &mine);
+        assert_eq!(merged["spec"], json!({"replicas": 3, "containers": [{"name": "web", "image": "web:2"}]}));
+        assert_eq!((&merged["metadata"]["resourceVersion"], &merged["status"]["ready"]), (&json!("2"), &json!(2)));
+
+        // One removes a map, and the other one changes a value in it.
+        let mut mine = first.clone();
+        mine["metadata"]["labels"] = json!({"x/y": "1"});
+        let labelled = mine.clone();
+        mine["metadata"]["labels"]["x/y"] = "2".into();
+        let save = changes(&labelled, &mine).unwrap().unwrap();
+        assert_eq!(conflicts(&labelled, &first, &save), [["metadata", "labels"]]);
+        assert_eq!(rebase(&labelled, &first, &mine)["metadata"]["labels"], json!({"x/y": "2"}));
+        assert_eq!(rebase(&labelled, &labelled, &first)["metadata"].get("labels"), None);
     }
 
     #[test]

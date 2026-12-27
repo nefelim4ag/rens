@@ -434,7 +434,7 @@ pub fn load(cluster: &Cluster, release: &Release) -> impl Future<Output = k8r_co
     let (client, namespace, name) = (cluster.client.clone(), Some(namespace(release)), release.object.to_string());
     run(async move {
         let api = api.ok_or_else(|| k8r_core::Error::Invalid("the cluster does not have the kind of the release".into()))?;
-        helm::details(Target { client, api, namespace, name }).await
+        helm::details(Target { client, api, namespace, name, uid: None }).await
     })
 }
 

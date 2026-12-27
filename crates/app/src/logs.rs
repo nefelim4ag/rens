@@ -198,7 +198,8 @@ impl LogView {
                         (rows, Vec::new())
                     }
                     watch::Update::Change(rows, deleted) => (rows, deleted),
-                    watch::Update::Failed(error) => {
+                    watch::Update::Complete => continue,
+                    watch::Update::Failed(_, error) => {
                         _ = this.update(cx, |this, cx| {
                             this.errors.insert(String::new(), error.into());
                             cx.notify();
@@ -230,6 +231,13 @@ impl LogView {
         let wanted = self.wanted(cx);
         self.streams.retain(|pod, _| wanted.contains(pod));
         self.errors.retain(|pod, _| wanted.contains(pod));
+        // A pod that is gone sends no first lines.
+        if let Some((pods, _)) = &mut self.waiting {
+            pods.retain(|pod| wanted.contains(pod));
+            if pods.is_empty() {
+                self.replace(cx);
+            }
+        }
         if self.sources.is_empty() {
             return self.reload(cx);
         }
@@ -280,7 +288,8 @@ impl LogView {
                             this.errors.remove(&own);
                         }
                         match &mut this.waiting {
-                            Some((_, all)) => all.append(&mut lines),
+                            // This keeps the newest lines only.
+                            Some((_, all)) => _ = logs::merge(all, lines),
                             None => this.add(lines, cx),
                         }
                     }
@@ -311,8 +320,7 @@ impl LogView {
         let top = self.list.logical_scroll_top();
         // The line at the top stays where it is when older lines come before it.
         let anchor = self.lines.get(top.item_ix).filter(|_| !self.list.is_following_tail()).cloned();
-        self.lines.clear();
-        logs::merge(&mut self.lines, new);
+        self.lines = new;
         self.longest = self.lines.iter().map(|l| l.text.len()).max().unwrap_or_default();
         // The height of a line that does not wrap. Without it, the scroll bar knows only the drawn lines.
         self.list.reset_with_uniform_height(self.lines.len(), px(22.));

@@ -1,5 +1,7 @@
 //! The tabs that change an object as YAML and that create new ones.
 
+use std::sync::Arc;
+
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -9,8 +11,10 @@ use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use k8r_core::actions::{Target, run};
+use k8r_core::cli::Cli;
 use k8r_core::edit::{self, Save};
 use k8r_core::json::Json;
+use k8r_core::Error;
 use serde_json::Value;
 
 use crate::dock::Dock;
@@ -35,6 +39,16 @@ struct Loaded {
     object: Value,
 }
 
+/// Somebody else changed the same places of the object.
+struct Conflict {
+    /// The object as it is now.
+    now: Value,
+    /// The object with the text of the user in the changed places.
+    merged: Value,
+    /// These places in the cluster, and in the text of the user.
+    texts: [SharedString; 2],
+}
+
 pub struct EditView {
     editor: Entity<EditorState>,
     dock: WeakEntity<Dock>,
@@ -45,6 +59,7 @@ pub struct EditView {
     managed: bool,
     busy: bool,
     error: Option<SharedString>,
+    conflict: Option<Conflict>,
     _work: Task<()>,
 }
 
@@ -69,7 +84,7 @@ impl EditView {
 
     fn new(dock: WeakEntity<Dock>, creates: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| ui::yaml_editor(window, cx));
-        Self { editor, dock, loaded: None, creates, sorted: false, managed: false, busy: false, error: None, _work: Task::ready(()) }
+        Self { editor, dock, loaded: None, creates, sorted: false, managed: false, busy: false, error: None, conflict: None, _work: Task::ready(()) }
     }
 
     /// Reads the object once. A later change in the cluster does not touch the text of the user.
@@ -142,7 +157,8 @@ impl EditView {
             return;
         }
         let text = self.editor.read(cx).value();
-        let result = if self.creates { self.apply(&text, close, window, cx) } else { self.patch(&text, close, window, cx) };
+        self.conflict = None;
+        let result = if self.creates { self.create_all(&text, close, window, cx) } else { self.patch(&text, close, window, cx) };
         self.error = result.err().map(Into::into);
         cx.notify();
     }
@@ -161,14 +177,25 @@ impl EditView {
         let name = format!("{} {} updated.", target.api.kind, target.name);
         let work = run({
             let target = target.clone();
-            async move { target.save(save).await }
+            async move {
+                let saved = target.save(&first, &save).await;
+                let conflict = match &saved {
+                    // Without the object of now there is nothing to compare.
+                    Err(Error::Conflict(_)) => target.get().await.ok().and_then(|now| conflict(&first, now, &current, &save)),
+                    _ => None,
+                };
+                Ok((saved, conflict))
+            }
         });
         self.busy = true;
         self._work = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                match result {
+                match result.and_then(|(saved, conflict)| {
+                    this.conflict = conflict;
+                    saved
+                }) {
                     Ok(()) => {
                         window.push_notification(Notification::success(name), cx);
                         if close { cx.emit(Saved) } else { this.load(target, window, cx) }
@@ -181,48 +208,93 @@ impl EditView {
         Ok(())
     }
 
-    fn apply(&mut self, text: &str, close: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+    fn create_all(&mut self, text: &str, close: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let objects = edit::parse_all(text).map_err(|e| e.to_string())?;
         if objects.is_empty() {
             return Err("There is nothing to create.".into());
         }
         let Some(cli) = self.dock.update(cx, |dock, cx| dock.cli(cx)).ok() else { return Err("The cluster is disconnected.".into()) };
+        self.send(objects, false, cli, close, window, cx);
+        Ok(())
+    }
+
+    /// Creates the objects. With `change` it changes the ones that exist.
+    fn send(&mut self, objects: Vec<Value>, change: bool, cli: Task<Result<Arc<Cli>, String>>, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
+        cx.notify();
         self._work = cx.spawn_in(window, async move |this, cx| {
-            let mut problems = Vec::new();
-            match cli.await {
-                Err(error) => problems.push(error),
+            let (mut problems, mut existing) = (Vec::new(), Vec::new());
+            let cli = cli.await;
+            match &cli {
+                Err(error) => problems.push(error.clone()),
                 Ok(cli) => {
                     for object in objects {
-                        let cli = cli.clone();
-                        match run(async move { cli.apply(object).await }).await {
+                        let (cli, sent) = (cli.clone(), object.clone());
+                        match run(async move { if change { cli.apply(sent).await } else { cli.create(sent).await } }).await {
                             Ok(made) => {
-                                let text = format!("{} {} successfully created.", made.str("/kind"), made.str("/metadata/name"));
+                                let verb = if change { "updated" } else { "created" };
+                                let text = format!("{} {} successfully {verb}.", made.str("/kind"), made.str("/metadata/name"));
                                 _ = this.update_in(cx, |_, window, cx| window.push_notification(Notification::success(text), cx));
                             }
+                            Err(Error::Conflict(_)) => existing.push(object),
                             Err(error) => problems.push(error.to_string()),
                         }
                     }
                 }
             }
-            _ = this.update(cx, |this, cx| {
+            _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                if problems.is_empty() {
-                    if close {
-                        cx.emit(Saved);
-                    }
-                } else {
-                    this.error = Some(problems.join("\n").into());
+                let names: Vec<_> = existing.iter().map(|o| format!("{} {}", o.str("/kind"), o.str("/metadata/name"))).collect();
+                if !existing.is_empty() {
+                    problems.push(format!("These objects exist already, and nothing changed them: {}", names.join(", ")));
+                }
+                this.error = (!problems.is_empty()).then(|| problems.join("\n").into());
+                if problems.is_empty() && close {
+                    cx.emit(Saved);
+                }
+                if let (Ok(cli), false) = (cli, existing.is_empty()) {
+                    let view = cx.entity().downgrade();
+                    let text = format!("{} exist already. Do you want to change them to your text?", names.join(", "));
+                    // The tab closes only when no other problem is left.
+                    let close = close && problems.len() == 1;
+                    _ = this.dock.update(cx, |dock, cx| {
+                        dock.confirm(text, "Apply", window, cx, move |_, window, cx| {
+                            // The tab can be closed while the dialog is open.
+                            _ = view.update(cx, |view, cx| view.send(existing.clone(), true, Task::ready(Ok(cli.clone())), close, window, cx));
+                        });
+                    });
                 }
                 cx.notify();
             });
         });
-        Ok(())
+    }
+
+    /// Takes the object of now from the cluster, with or without the changes of the user.
+    fn resolve(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(conflict), Some(loaded)) = (self.conflict.take(), &mut self.loaded) else { return };
+        loaded.object = conflict.now;
+        self.error = None;
+        if keep {
+            let merged = if self.managed { conflict.merged } else { edit::without_managed_fields(conflict.merged) };
+            self.set_text(&merged, window, cx);
+        } else {
+            self.show(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn compare(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conflict) = &self.conflict else { return };
+        let [cluster, own] = conflict.texts.clone().map(|text| cx.new(|cx| ui::yaml_editor(window, cx).default_value(text)));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let side = |title: &'static str, editor: &Entity<EditorState>| div().flex_1().min_w_0().flex().flex_col().gap(px(8.)).child(title).child(div().h(px(420.)).child(Editor::new(editor).readonly(true).h(relative(1.))));
+            dialog.title("Compare the changed places").width(px(1000.)).child(div().flex().gap(px(16.)).child(side("In the cluster", &cluster)).child(side("Your text", &own)))
+        });
     }
 
     fn render_templates(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity().downgrade();
-        Button::new("templates").outline().compact().label("Select Template ...").dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+        Button::new("templates").outline().compact().label("Select Template ...").dropdown_caret(true).disabled(self.busy).dropdown_menu(move |mut menu, _, _| {
             for (name, text) in TEMPLATES {
                 let this = this.clone();
                 menu = menu.item(PopupMenuItem::new(*name).on_click(move |_, window, cx| {
@@ -237,6 +309,13 @@ impl EditView {
             menu.scrollable(true).max_h(px(320.))
         })
     }
+}
+
+/// `None` when the places are equal now.
+fn conflict(first: &Value, now: Value, current: &Value, save: &Save) -> Option<Conflict> {
+    let places = edit::conflicts(first, &now, save);
+    let text = |object: &Value| edit::text(&edit::excerpt(object, &places), false).unwrap_or_else(|e| e.to_string()).into();
+    (!places.is_empty()).then(|| Conflict { merged: edit::rebase(first, &now, current), texts: [text(&now), text(current)], now })
 }
 
 /// Puts the keys of maps into the order that they have in `model`. New keys go to the end.
@@ -315,7 +394,19 @@ impl Render for EditView {
             .children(self.error.clone().map(|e| {
                 div().id("edit-error").flex_none().max_h(px(120.)).overflow_y_scroll().px(px(16.)).py(px(8.)).text_color(p.color_error).child(e)
             }))
-            .child(div().flex_1().min_h_0().bg(cx.global::<ActiveTheme>().editor_background).child(Editor::new(&self.editor).appearance(false).h(relative(1.))))
+            .children(self.conflict.is_some().then(|| {
+                let button = |id: &'static str, label: &'static str| Button::new(id).outline().compact().label(label);
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .pb(px(8.))
+                    .child(button("conflict-compare", "Compare").on_click(cx.listener(|this, _, window, cx| this.compare(window, cx))))
+                    .child(button("conflict-keep", "Put my changes into the new object").on_click(cx.listener(|this, _, window, cx| this.resolve(true, window, cx))))
+                    .child(button("conflict-drop", "Discard my changes").on_click(cx.listener(|this, _, window, cx| this.resolve(false, window, cx))))
+            }))
+            .child(div().flex_1().min_h_0().bg(cx.global::<ActiveTheme>().editor_background).child(Editor::new(&self.editor).appearance(false).readonly(self.busy).h(relative(1.))))
     }
 }
 

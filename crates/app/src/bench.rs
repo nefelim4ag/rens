@@ -13,6 +13,8 @@ use crate::list::{Layout, ListView, ROW_HEIGHT};
 use crate::theme::pal;
 
 const ROWS: usize = 10_000;
+/// The rows for the cost of one changed row.
+const MANY: usize = 30_000;
 const FRAMES: usize = 600;
 
 pub struct Bench {
@@ -25,9 +27,9 @@ pub struct Bench {
     generation: usize,
 }
 
-fn rows(generation: usize) -> Vec<Arc<Row>> {
+fn rows(count: usize, generation: usize) -> Vec<Arc<Row>> {
     let (v1, node_kind): (Arc<str>, Arc<str>) = ("v1".into(), "Node".into());
-    (0..ROWS)
+    (0..count)
         .map(|i| {
             let name: Arc<str> = format!("deployment-{}-7d9c5b8f6-{i:05x}", i % 400).into();
             let node: Arc<str> = format!("node-{}", i % 120).into();
@@ -81,7 +83,15 @@ impl Bench {
         });
         let list = cx.new(|cx| {
             let mut list = ListView::new("Pods", columns.into(), Layout::default(), window, cx);
-            list.update_rows(Update::Reset(None, rows(0)), cx);
+            for count in [MANY, ROWS] {
+                list.update_rows(Update::Reset(None, rows(count, 0)), cx);
+                let (changed, times) = (rows(100, 1), 100);
+                let started = Instant::now();
+                for row in changed.iter().take(times) {
+                    list.update_rows(Update::Change(vec![row.clone()], Vec::new()), cx);
+                }
+                println!("one changed row of {count}: {:?}", started.elapsed() / times as u32);
+            }
             list
         });
         let yaml = include_str!("../../../assets/templates/Deployment.yaml").repeat(20);
@@ -112,7 +122,7 @@ impl Bench {
         // Four updates of the data in a second, as a busy cluster sends.
         if frame % 30 == 29 {
             self.generation += 1;
-            let rows = rows(self.generation);
+            let rows = rows(ROWS, self.generation);
             let started = Instant::now();
             self.list.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
             if frame == 29 {

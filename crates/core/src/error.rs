@@ -8,6 +8,10 @@ pub enum Error {
     Kube(String),
     /// The user may not do this.
     Forbidden(String),
+    /// Somebody else changed the object at the same time. The text says what they changed.
+    Conflict(String),
+    /// The kubeconfig has another address for this cluster now.
+    Moved(String),
     Io(std::io::Error),
     Command(String),
     Invalid(String),
@@ -20,7 +24,7 @@ impl fmt::Display for Error {
         match self {
             Self::Theme(m) => write!(f, "theme: {m}"),
             Self::Kubeconfig(m) => write!(f, "kubeconfig: {m}"),
-            Self::Kube(m) | Self::Forbidden(m) | Self::Command(m) | Self::Invalid(m) => f.write_str(m),
+            Self::Kube(m) | Self::Forbidden(m) | Self::Conflict(m) | Self::Moved(m) | Self::Command(m) | Self::Invalid(m) => f.write_str(m),
             Self::Io(e) => e.fmt(f),
         }
     }

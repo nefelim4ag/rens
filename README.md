@@ -90,6 +90,13 @@ install -Dm644 rens.png ~/.local/share/icons/hicolor/1024x1024/apps/rens.png
 install -Dm644 rens.desktop ~/.local/share/applications/rens.desktop
 ```
 
+## New versions
+
+Rens asks GitHub for the last release 10 seconds after the start and then every 6 hours.
+If there is a newer version, a button in the top bar opens its page. Rens does not
+download or install it. **About Rens** checks again each time you open it.
+To stop the automatic check, turn off **Updates** in Preferences.
+
 ## Settings
 
 Rens stores its settings in `state.json`:

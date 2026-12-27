@@ -17,7 +17,7 @@ use rens_core::programs::{self, Loaded};
 use rens_core::shell_env::{self, Env};
 use rens_core::state::{self, ClusterSettings, ClusterView, State};
 use rens_core::theme::{self, Themes};
-use rens_core::{Error, Result, files};
+use rens_core::{Error, Result, files, update};
 
 /// Ready when the login shell has finished. Every connection waits for it.
 pub type ShellEnv = Shared<Task<std::result::Result<Arc<Env>, Arc<str>>>>;
@@ -32,7 +32,18 @@ pub struct Store {
     env: ShellEnv,
     themes: Rc<Themes>,
     save: Option<Task<()>>,
+    pub update: Update,
     _sync: Task<()>,
+}
+
+/// What is known about a newer version of Rens.
+#[derive(Clone, PartialEq)]
+pub enum Update {
+    Unknown,
+    Checking,
+    None,
+    Newer(String),
+    Failed(String),
 }
 
 /// What the user must know now, and if it is a problem.
@@ -62,6 +73,7 @@ pub fn init_test_profile(folder: &Path, cx: &mut App) {
         notes: Vec::new(),
         env: Task::ready(Ok(Arc::new(Env::new()))).shared(),
         save: None,
+        update: Update::Unknown,
         _sync: Task::ready(()),
     });
     cx.set_global(Handle(handle));
@@ -73,6 +85,23 @@ pub fn init(cx: &mut App) -> Result<()> {
     let (state, notes) = State::load(&path, &state::app_folder("Freelens"))?;
     set_zone(&state.preferences.locale_timezone);
     let store = cx.new(|cx| Store::new(state, path, notes, cx));
+    let asked = store.downgrade();
+    cx.spawn(async move |cx| {
+        // The start of the app has more important work.
+        cx.background_executor().timer(Duration::from_secs(10)).await;
+        loop {
+            let checked = asked.update(cx, |store, cx| {
+                if store.state.preferences.check_for_updates {
+                    store.check_update(cx);
+                }
+            });
+            if checked.is_err() {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_hours(6)).await;
+        }
+    })
+    .detach();
     cx.on_app_quit({
         let store = store.clone();
         move |cx| {
@@ -166,7 +195,7 @@ impl Store {
             eprintln!("rens: import: {note}");
         }
         let themes = Rc::new(Themes::read(&themes_beside(&path)));
-        Self { state, path, entries: Vec::new(), notes, env, themes, save: None, _sync }
+        Self { state, path, entries: Vec::new(), notes, env, themes, save: None, update: Update::Unknown, _sync }
     }
 
     pub fn theme_folder(&self) -> PathBuf {
@@ -203,6 +232,32 @@ impl Store {
             http::set_proxy(&mut env, &proxy, None);
             Ok(Net { env: Arc::new(env), any_certificate })
         })
+    }
+
+    /// Asks for a newer version. One that is known already stays, because it does not go away.
+    pub fn check_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update, Update::Checking | Update::Newer(_)) {
+            return;
+        }
+        self.update = Update::Checking;
+        cx.notify();
+        let net = self.net(cx);
+        cx.spawn(async move |this, cx| {
+            let found = match net.await {
+                Ok(net) => rens_core::actions::run(async move { update::newer(env!("CARGO_PKG_VERSION"), &net).await }).await.map_err(|e| e.to_string()),
+                Err(error) => Err(error),
+            };
+            // Without the store the app has ended.
+            _ = this.update(cx, |this, cx| {
+                this.update = match found {
+                    Ok(Some(version)) => Update::Newer(version),
+                    Ok(None) => Update::None,
+                    Err(error) => Update::Failed(error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The synced files and folders, then the files that were added by hand.

@@ -334,7 +334,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let config = own.join("kubeconfig");
         let env = Env::from([("HOME".to_owned(), home.display().to_string()), ("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "dumb".to_owned())]);
-        let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), helm: None, helm_env: env.clone(), env };
+        let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), helm: None, namespace: "default".into(), helm_env: env.clone(), env };
         for (shell, seen, history) in [("/bin/zsh", " .zshenv .zprofile .zshrc .zlogin", ".zsh_history"), ("/bin/bash", " .bash_profile", ".bash_history")] {
             let (args, env) = cli.shell(shell).unwrap();
             let mut child = std::process::Command::new(shell).args(args).arg("-i").env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();

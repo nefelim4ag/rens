@@ -141,6 +141,11 @@ impl ListView {
         self.refresh(cx);
     }
 
+    /// The rows, when all of them came.
+    pub fn loaded_rows(&self) -> Option<Vec<Arc<Row>>> {
+        (self.loaded && self.error.is_none()).then(|| self.rows.values().cloned().collect())
+    }
+
     fn insert(&mut self, rows: Vec<Arc<Row>>) {
         self.rows.extend(rows.into_iter().map(|mut row| {
             if let Some(fill) = &self.fill {
@@ -560,7 +565,7 @@ impl Render for ListView {
         let count = self.visible.len();
         let note = match &self.error {
             Some(error) => Some((error.clone(), p.color_error)),
-            None if !self.loaded => Some(("Loading ...".into(), p.text_color_secondary)),
+            None if !self.loaded && count == 0 => Some(("Loading ...".into(), p.text_color_secondary)),
             None if count == 0 => Some(("Item list is empty".into(), p.text_color_secondary)),
             None => None,
         };

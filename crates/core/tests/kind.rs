@@ -153,3 +153,28 @@ fn prometheus_accepts_every_query() {
         assert!(k8r_core::usage::nodes(&cluster.client).await.unwrap().values().all(|u| u.cpu > 0.));
     });
 }
+
+#[test]
+#[ignore = "needs the kind cluster k8r-test"]
+fn pages_and_rows_have_the_same_objects() {
+    RUNTIME.block_on(async {
+        let cluster = cluster(&ClusterSettings::default()).await;
+        let kind = cluster.kind("", "Pod").unwrap().clone();
+        let mut list = watch::list_by_page(cluster.client.clone(), kind.clone(), Query { page: 5, ..Query::default() });
+        let mut early = std::collections::HashSet::new();
+        let all = loop {
+            match soon(list.updates.next()).await {
+                Some(Update::Change(rows, _)) => early.extend(rows.iter().map(|r| r.uid.clone())),
+                Some(Update::Reset(None, rows)) => break rows,
+                Some(Update::Failed(e)) => panic!("{e}"),
+                _ => panic!("no list"),
+            }
+        };
+        assert!(!early.is_empty() && early.iter().all(|uid| all.iter().any(|r| r.uid == *uid)));
+        // The other tests make and delete pods, but not in this namespace.
+        let namespaces = vec!["local-path-storage".to_owned(), "no-such-namespace".to_owned()];
+        let rows = soon(watch::rows(cluster.client.clone(), kind, Query { namespaces, ..Query::default() })).await.unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(rows.len(), all.iter().filter(|r| r.namespace.as_deref() == Some("local-path-storage")).count());
+    });
+}

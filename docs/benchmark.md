@@ -89,3 +89,16 @@ One run visits the pages one after another.
 
 `k8r.app` has 33 MB and `k8r.dmg` has 15 MB. Freelens 2.2.0 has 587 MB on the disk.
 The memory of Freelens on the same cluster is still not measured.
+
+# Time to open a list
+
+3,030 pods with 10 kB of JSON each, release build of `k8r-core`. The slow connection adds 40 ms in each direction and has 50 Mbit/s. Date: 2026-12-27.
+
+| Case | Before | After |
+|---|---|---|
+| First rows, local cluster | 0.39 s | 0.06 to 0.07 s |
+| First rows, slow connection | 1.01 s | 0.15 to 0.16 s |
+| All rows, slow connection | 1.01 s | 0.99 s |
+
+A list that was open before, or that k8r read after the connection, is on the screen at once. Its rows are old until the cluster answers.
+The footprint with the pod list is 78 MB, and it was 72 MB. The peak is 108 MB in both cases.

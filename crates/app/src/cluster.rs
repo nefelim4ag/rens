@@ -33,7 +33,7 @@ use k8r_core::overview::{Pod, Requests, fill_node, fill_pod, requests};
 use k8r_core::prometheus::{Answer, Prometheus, Range, Scope};
 use k8r_core::state::Favorite;
 use k8r_core::usage::{self, Usages};
-use k8r_core::watch::{self, Items, Query, Update};
+use k8r_core::watch::{self, Items, Kept, Query, Update};
 
 use crate::act;
 use crate::charts::{self, ChartDrawer};
@@ -150,6 +150,11 @@ pub struct ClusterPane {
     /// `group/Kind` of the open list.
     page: String,
     list: Option<Entity<ListView>>,
+    /// The table and the namespaces of `list`, when its rows are worth to keep.
+    keeps: Option<(String, Vec<String>)>,
+    kept: Kept,
+    /// The columns of the custom resources that were open.
+    customs: HashMap<String, Arc<Kind>>,
     /// Shown in place of the list.
     overview: Option<Overview>,
     source: Option<Arc<Prometheus>>,
@@ -172,6 +177,7 @@ pub struct ClusterPane {
     _connect: Task<()>,
     _refresh: Task<()>,
     _names: Task<()>,
+    _preload: Task<()>,
     _watch: Task<()>,
     /// Fills the cells of the list that come from other objects.
     _extra: Vec<Task<()>>,
@@ -237,6 +243,9 @@ impl ClusterPane {
             log: Vec::new(),
             page: if view.last_page.is_empty() { CLUSTER.into() } else { view.last_page },
             list: None,
+            keeps: None,
+            kept: Kept::default(),
+            customs: HashMap::new(),
             overview: None,
             source: None,
             seen: Instant::now(),
@@ -253,6 +262,7 @@ impl ClusterPane {
             _connect: Task::ready(()),
             _refresh: Task::ready(()),
             _names: Task::ready(()),
+            _preload: Task::ready(()),
             _watch: Task::ready(()),
             _extra: Vec::new(),
             _subscriptions: vec![changed],
@@ -272,8 +282,11 @@ impl ClusterPane {
         self.status = Status::Connecting;
         self._refresh = Task::ready(());
         self._names = Task::ready(());
+        self._preload = Task::ready(());
         self.log.clear();
-        self.close_list();
+        self.close_list(cx);
+        self.kept = Kept::default();
+        self.customs.clear();
         self.source = None;
         self.drawer = None;
         self.menu = None;
@@ -314,6 +327,7 @@ impl ClusterPane {
                         this.status = Status::Ready(cluster);
                         this.refresh(cx);
                         this.reopen(window, cx);
+                        this.preload(cx);
                     }
                     Err(error) => this.status = Status::Failed(error.into()),
                 }
@@ -371,7 +385,7 @@ impl ClusterPane {
 
     /// Opens a list and saves what the user changes in it.
     fn show_list(&mut self, list: Entity<ListView>, table: String, rows: Rows, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_list();
+        self.close_list(cx);
         self._list_events.push(cx.subscribe_in(&list, window, move |this, list, event, window, cx| this.on_list_event(&table, &rows, list, event, window, cx)));
         self.list = Some(list);
         cx.notify();
@@ -591,6 +605,7 @@ impl ClusterPane {
                         dock.update(cx, |dock, _| dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone()));
                     }
                     this.status = Status::Ready(cluster);
+                    this.customs.clear();
                     cx.notify();
                 });
             }
@@ -655,7 +670,7 @@ impl ClusterPane {
         let cluster = cluster.clone();
         let (group, name) = page.split_once('/').unwrap_or(("", &page));
         if page == favorites::PAGE {
-            self.close_list();
+            self.close_list(cx);
         } else if page == FORWARDS {
             self.open_forwards(window, cx);
         } else if page == RELEASES {
@@ -671,6 +686,8 @@ impl ClusterPane {
             return self.open_page(WORKLOADS.into(), window, cx);
         } else if let Some(kind) = cluster.kind(group, name).cloned() {
             self.open_kind(&cluster, kind, window, cx);
+        } else if let Some(kind) = self.customs.get(&page).cloned() {
+            self.open_kind(&cluster, kind, window, cx);
         } else if let Some(custom) = cluster.custom.iter().find(|c| c.api.group == group && c.api.kind == name).cloned() {
             self._watch = cx.spawn_in(window, async move |this, cx| {
                 let work = RUNTIME.spawn({
@@ -679,9 +696,13 @@ impl ClusterPane {
                 });
                 let kind = work.await.map_err(|e| e.to_string()).and_then(|k| k.map_err(|e| e.to_string()));
                 _ = this.update_in(cx, |this, window, cx| match kind {
-                    Ok(kind) => this.open_kind(&cluster, Arc::new(kind), window, cx),
+                    Ok(kind) => {
+                        let kind = Arc::new(kind);
+                        this.customs.insert(this.page.clone(), kind.clone());
+                        this.open_kind(&cluster, kind, window, cx);
+                    }
                     Err(error) => {
-                        this.close_list();
+                        this.close_list(cx);
                         this.log = vec![error.into()];
                         cx.notify();
                     }
@@ -700,8 +721,12 @@ impl ClusterPane {
     }
 
     /// Ends all that the open page asks the cluster for.
-    fn close_list(&mut self) {
-        self.list = None;
+    fn close_list(&mut self, cx: &App) {
+        if let (Some(list), Some((table, namespaces))) = (self.list.take(), self.keeps.take())
+            && let Some(rows) = list.read(cx).loaded_rows()
+        {
+            self.kept.put(table, namespaces, rows);
+        }
         self.overview = None;
         self.releases.clear();
         self.charts.clear();
@@ -720,7 +745,7 @@ impl ClusterPane {
     }
 
     fn open_cluster(&mut self, cluster: Arc<Cluster>, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_list();
+        self.close_list(cx);
         let source = self.source(&cluster, cx);
         let entry = self.entry.clone();
         let page = cx.new(|cx| ClusterOverview::new(cluster, entry, source, window, cx));
@@ -732,7 +757,7 @@ impl ClusterPane {
     }
 
     fn open_workloads(&mut self, cluster: Arc<Cluster>, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_list();
+        self.close_list(cx);
         let (query, chosen) = (self.query(&cluster, cx), self.namespaces.read(cx).selected.len());
         let filter = self.namespaces.clone();
         let page = cx.new(|cx| WorkloadsOverview::new(cluster, filter, query, chosen, window, cx));
@@ -851,6 +876,38 @@ impl ClusterPane {
         Layout { sort: view.sort.get(table).cloned(), widths: view.widths.get(table).cloned().unwrap_or_default(), toggled: toggled.unwrap_or_default() }
     }
 
+    /// Reads the usual lists before the user opens them.
+    fn preload(&mut self, cx: &mut Context<Self>) {
+        const KINDS: [(&str, &str); 9] = [("", "Pod"), ("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "DaemonSet"), ("", "Service"), ("networking.k8s.io", "Ingress"), ("", "Node"), ("batch", "Job"), ("batch", "CronJob")];
+        self._preload = cx.spawn(async move |this, cx| {
+            // The page on the screen comes first.
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let one = |(group, name): (&'static str, &'static str)| {
+                let (this, mut cx) = (this.clone(), cx.clone());
+                async move {
+                    let asked = this.update(&mut cx, |this, cx| {
+                        let Status::Ready(cluster) = &this.status else { return None };
+                        let kind = cluster.kind(group, name)?.clone();
+                        let is_open = this.keeps.as_ref().is_some_and(|(table, _)| *table == *kind.table);
+                        (!is_open && !this.kept.has(&kind.table)).then(|| (cluster.client.clone(), kind, this.query(cluster, cx)))
+                    });
+                    let Ok(Some((client, kind, query))) = asked else { return };
+                    let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
+                    let table = kind.table.to_string();
+                    // A list that fails here shows its error when the user opens it.
+                    let Ok(Some(rows)) = RUNTIME.spawn(watch::rows(client, kind, query)).await else { return };
+                    _ = this.update(&mut cx, |this, _| {
+                        // The user can be faster, and then has newer rows.
+                        if !this.kept.has(&table) {
+                            this.kept.put(table, namespaces, rows);
+                        }
+                    });
+                }
+            };
+            futures::stream::iter(KINDS).for_each_concurrent(3, one).await;
+        });
+    }
+
     fn open_kind(&mut self, cluster: &Cluster, kind: Arc<Kind>, window: &mut Window, cx: &mut Context<Self>) {
         let table = kind.table.to_string();
         let layout = self.layout(&table, cx);
@@ -863,13 +920,19 @@ impl ClusterPane {
         });
         self.show_list(list.clone(), table.clone(), Rows::Kind(kind.api.clone()), window, cx);
         let query = self.query(cluster, cx);
+        let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
+        // The columns of a custom resource can change.
+        if let Some(rows) = self.kept.get(&table, &namespaces).filter(|rows| rows.iter().all(|r| r.cells.len() == kind.columns.len())) {
+            list.update(cx, |list, cx| list.update_rows(Update::Change(rows, Vec::new()), cx));
+        }
+        self.keeps = Some((table.clone(), namespaces));
         self._extra = match &*table {
             "storage_volume_claims" => vec![self.follow_claims(cluster, query.clone(), &list, cx)],
             "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx).into_iter().collect(),
             "nodes" => self.follow_nodes(cluster, &list, cx),
             _ => Vec::new(),
         };
-        let mut rows = watch::list(cluster.client.clone(), kind, query);
+        let mut rows = watch::list_by_page(cluster.client.clone(), kind, query);
         self._watch = cx.spawn({
             let list = list.downgrade();
             async move |_, cx| {

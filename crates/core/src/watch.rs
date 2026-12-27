@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use kube::api::{ApiResource, ObjectMeta};
 use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as start};
@@ -218,9 +218,77 @@ pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Updat
     follow(client, kind, query, move |object| row.row(object))
 }
 
+/// The same as `list`, but the rows of each page come at once as a change. The reset with all rows comes after the last page.
+pub fn list_by_page(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Update> {
+    let row = kind.clone();
+    start_list(client, kind, query, true, move |object| row.row(object))
+}
+
+/// All rows as they are now. `None` when the cluster refuses, or does not answer in a minute.
+pub async fn rows(client: Client, kind: Arc<Kind>, query: Query) -> Option<Vec<Arc<Row>>> {
+    let namespaces = if query.namespaces.is_empty() { query.fallback.len() } else { query.namespaces.len() };
+    let mut list = list(client, kind, query);
+    let all = async {
+        let (mut items, mut lists) = (Items::default(), 0);
+        while let Some(update) = list.updates.next().await {
+            lists += match &update {
+                Update::Reset(None, _) => namespaces.max(1),
+                Update::Reset(..) => 1,
+                _ => 0,
+            };
+            items.apply(update).ok()?;
+            if lists >= namespaces.max(1) {
+                return Some(items.0.into_values().collect());
+            }
+        }
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(60), all).await.ok()?
+}
+
+/// The most rows that `Kept` has. A row takes about a kilobyte.
+const KEPT_ROWS: usize = 30_000;
+
+struct KeptList {
+    table: String,
+    /// Empty means the whole cluster.
+    namespaces: Vec<String>,
+    rows: Vec<Arc<Row>>,
+}
+
+/// The rows of closed lists, the last one at the end. A list shows them when it opens again, until the cluster answers.
+#[derive(Default)]
+pub struct Kept(Vec<KeptList>);
+
+impl Kept {
+    pub fn put(&mut self, table: String, namespaces: Vec<String>, rows: Vec<Arc<Row>>) {
+        self.0.retain(|list| list.table != table);
+        self.0.push(KeptList { table, namespaces, rows });
+        while self.0.len() > 1 && self.0.iter().map(|list| list.rows.len()).sum::<usize>() > KEPT_ROWS {
+            self.0.remove(0);
+        }
+    }
+
+    pub fn has(&self, table: &str) -> bool {
+        self.0.iter().any(|list| list.table == table)
+    }
+
+    /// `None` when the kept list does not have all of `namespaces`.
+    pub fn get(&self, table: &str, namespaces: &[String]) -> Option<Vec<Arc<Row>>> {
+        let list = self.0.iter().find(|list| list.table == table)?;
+        let complete = list.namespaces.is_empty() || !namespaces.is_empty() && namespaces.iter().all(|n| list.namespaces.contains(n));
+        let wanted = |row: &&Arc<Row>| namespaces.is_empty() || row.namespace.as_deref().is_some_and(|own| namespaces.iter().any(|n| n == own));
+        complete.then(|| list.rows.iter().filter(wanted).cloned().collect())
+    }
+}
+
 /// A list that keeps what `project` makes of each object.
 pub fn follow<T: Item>(client: Client, kind: Arc<Kind>, query: Query, project: impl Fn(&Value) -> T + Send + 'static) -> Subscription<Update<T>> {
-    subscribe(|mut out| async move {
+    start_list(client, kind, query, false, project)
+}
+
+fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: bool, project: impl Fn(&Value) -> T + Send + 'static) -> Subscription<Update<T>> {
+    subscribe(move |mut out| async move {
         let whole = !kind.namespaced || query.namespaces.is_empty();
         let per_namespace = |names: &[String]| {
             futures::stream::select_all(names.iter().map(|n| events(&client, &kind, &query, Some(n))))
@@ -234,8 +302,21 @@ pub fn follow<T: Item>(client: Client, kind: Arc<Kind>, query: Query, project: i
         // Rows of a namespace whose list is not complete yet.
         let mut lists: Vec<(Scope, Vec<Arc<T>>)> = Vec::new();
         let (mut changed, mut deleted) = (Vec::<Arc<T>>::new(), Vec::<Arc<str>>::new());
+        // Rows of a list that is not complete, which are not sent yet.
+        let mut page = Vec::<Arc<T>>::new();
         loop {
-            let next = if changed.is_empty() && deleted.is_empty() {
+            let next = if !page.is_empty() {
+                // The objects of one page come without a wait between them.
+                match stream.next().now_or_never() {
+                    Some(next) => next,
+                    None => {
+                        if out.send(Update::Change(std::mem::take(&mut page), Vec::new())).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            } else if changed.is_empty() && deleted.is_empty() {
                 stream.next().await
             } else {
                 match tokio::time::timeout(BATCH, stream.next()).await {
@@ -262,11 +343,17 @@ pub fn follow<T: Item>(client: Client, kind: Arc<Kind>, query: Query, project: i
                 }
                 Ok(Event::InitApply(object)) => {
                     if let Some((_, rows)) = lists.iter_mut().find(|(s, _)| *s == scope) {
-                        rows.push(Arc::new(project(&object.value)));
+                        let row = Arc::new(project(&object.value));
+                        if by_page {
+                            page.push(row.clone());
+                        }
+                        rows.push(row);
                     }
                     continue;
                 }
                 Ok(Event::InitDone) => {
+                    // The reset has them.
+                    page.retain(|row| scope.is_some() && row.namespace() != scope.as_ref());
                     let rows = lists.iter().position(|(s, _)| *s == scope).map(|i| lists.swap_remove(i).1).unwrap_or_default();
                     Update::Reset(scope, rows)
                 }
@@ -333,4 +420,36 @@ pub fn object(client: Client, resource: ApiResource, namespace: Option<String>, 
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn rows(count: usize, namespace: &str) -> Vec<Arc<Row>> {
+        let kind = crate::kinds::KINDS.iter().find(|k| k.api.kind == "Pod").unwrap();
+        (0..count).map(|n| Arc::new(kind.row(&json!({"metadata": {"name": n.to_string(), "namespace": namespace, "uid": format!("{namespace}{n}")}})))).collect()
+    }
+
+    #[test]
+    fn kept_rows() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let mut kept = Kept::default();
+        kept.put("pods".into(), Vec::new(), [rows(2, "a"), rows(3, "b")].concat());
+        assert_eq!(kept.get("pods", &[]).unwrap().len(), 5);
+        assert_eq!(kept.get("pods", &names(&["b"])).unwrap().len(), 3);
+        assert!(kept.get("nodes", &[]).is_none());
+        // Rows of one namespace do not stand for the others.
+        kept.put("pods".into(), names(&["a"]), rows(2, "a"));
+        assert!(kept.get("pods", &[]).is_none());
+        assert!(kept.get("pods", &names(&["a", "b"])).is_none());
+        assert_eq!(kept.get("pods", &names(&["a"])).unwrap().len(), 2);
+        // The oldest list goes first, and the newest one stays at any size.
+        kept.put("jobs".into(), Vec::new(), rows(KEPT_ROWS - 1, "a"));
+        assert!(!kept.has("pods") && kept.has("jobs"));
+        kept.put("events".into(), Vec::new(), rows(KEPT_ROWS + 1, "a"));
+        assert!(!kept.has("jobs") && kept.has("events"));
+    }
 }

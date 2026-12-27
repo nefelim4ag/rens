@@ -1,0 +1,386 @@
+//! The open list: where its rows come from, what is kept, and what a click in it does.
+
+use super::*;
+
+impl ClusterPane {
+    /// Opens a list and saves what the user changes in it.
+    pub(super) fn show_list(&mut self, list: Entity<ListView>, table: String, rows: Rows, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_list(cx);
+        self._list_events.push(cx.subscribe_in(&list, window, move |this, list, event, window, cx| this.on_list_event(&table, &rows, list, event, window, cx)));
+        self.list = Some(list);
+        cx.notify();
+    }
+
+    pub(super) fn open_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.layout(forwards::TABLE, cx);
+        let list = cx.new(|cx| ListView::new(FORWARDS_TITLE, forwards::columns(), layout, window, cx));
+        self.show_list(list, forwards::TABLE.into(), Rows::Forwards, window, cx);
+        self.show_forwards(cx);
+    }
+
+    pub(super) fn show_forwards(&self, cx: &mut Context<Self>) {
+        let (Some(list), Some(dock)) = (&self.list, &self.dock) else { return };
+        let rows = dock.read(cx).forwards(cx).iter().map(|(f, active)| forwards::row(f, *active)).collect();
+        list.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
+    }
+
+    /// Ends all that the open page asks the cluster for.
+    pub(super) fn close_list(&mut self, cx: &App) {
+        if let (Some(list), Some((table, namespaces))) = (self.list.take(), self.keeps.take())
+            && let Some(rows) = list.read(cx).loaded_rows()
+        {
+            self.kept.put(table, namespaces, rows);
+        }
+        self.overview = None;
+        self.releases.clear();
+        self.charts.clear();
+        self._watch = Task::ready(());
+        self._extra.clear();
+        self._list_events.clear();
+    }
+
+    /// The metrics with the settings of now.
+    pub(super) fn source(&mut self, cluster: &Cluster, cx: &App) -> Arc<Prometheus> {
+        let settings = store(cx).read(cx).settings(&self.entry.id).preferences;
+        match &self.source {
+            Some(source) if source.is_for(&settings) => source.clone(),
+            _ => self.source.insert(Arc::new(Prometheus::new(cluster.client.clone(), settings))).clone(),
+        }
+    }
+
+    /// The namespaces that the user chose.
+    pub(super) fn query(&self, cluster: &Cluster, cx: &App) -> Query {
+        let selected = self.namespaces.read(cx).selected.clone();
+        Query {
+            // Without the right to list namespaces, `all` means the ones that are known.
+            namespaces: if selected.is_empty() && cluster.namespaces_are_fixed { cluster.namespaces.clone() } else { selected },
+            fallback: cluster.namespaces.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The CPU and the memory of the pods, from metrics-server.
+    pub(super) fn follow_pods(&self, cluster: &Cluster, query: &Query, kind: &Kind, list: &Entity<ListView>, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let (cpu, memory) = (kind.column("cpuUsage")?, kind.column("memoryUsage")?);
+        let (client, query, list) = (cluster.client.clone(), query.clone(), list.downgrade());
+        Some(cx.spawn(async move |this, cx| {
+            loop {
+                let (client, query) = (client.clone(), query.clone());
+                // Without metrics-server the cells say that there is no number.
+                let usages = run(async move { usage::pods(&client, &query.namespaces, &query.fallback).await }).await.unwrap_or_default();
+                let filled = list.update(cx, |list, cx| list.set_fill(move |row| fill_pod(row, cpu, memory, &usages), cx));
+                if filled.is_err() || !Self::pause(&this, 10, cx).await {
+                    return;
+                }
+            }
+        }))
+    }
+
+    /// What the nodes have in use, and what their pods ask for.
+    pub(super) fn follow_nodes(&mut self, cluster: &Cluster, list: &Entity<ListView>, cx: &mut Context<Self>) -> Vec<Task<()>> {
+        const NAMES: [&str; 8] = ["memoryUsage", "workloadMemoryUsage", "memoryCapacity", "memoryAllocatableCapacity", "cpuUsage", "cpuCapacity", "fsUsage", "fsSize"];
+        type Numbers = Rc<RefCell<(Rc<(Usages, Answer)>, Option<Rc<HashMap<Box<str>, Requests>>>)>>;
+        fn fill(numbers: &Numbers, list: &WeakEntity<ListView>, cx: &mut AsyncApp) -> bool {
+            let (used, asked) = numbers.borrow().clone();
+            list.update(cx, |list, cx| list.set_fill(move |row| fill_node(row, &used.0, &used.1, asked.as_deref()), cx)).is_ok()
+        }
+        let numbers = Numbers::default();
+        let source = self.source(cluster, cx);
+        let poll = cx.spawn({
+            let (numbers, list, client) = (numbers.clone(), list.downgrade(), cluster.client.clone());
+            async move |this, cx| {
+                loop {
+                    let (client, source) = (client.clone(), source.clone());
+                    let work = run(async move {
+                        let times = Range::Last(300).window(now());
+                        // Each of them can be missing in a cluster.
+                        let (usages, answer) = futures::join!(usage::nodes(&client), source.ask(&Scope::Nodes, &NAMES, times));
+                        Ok((usages.unwrap_or_default(), answer.unwrap_or_default()))
+                    });
+                    numbers.borrow_mut().0 = Rc::new(work.await.unwrap_or_default());
+                    if !fill(&numbers, &list, cx) || !Self::pause(&this, 30, cx).await {
+                        return;
+                    }
+                }
+            }
+        });
+        let Some(pods) = cluster.kind("", "Pod").cloned() else { return vec![poll] };
+        let mut updates = watch::follow(cluster.client.clone(), pods, Query { fallback: cluster.namespaces.clone(), ..Query::default() }, Pod::read);
+        let list = list.downgrade();
+        let watch = cx.spawn(async move |_, cx| {
+            let mut pods = Items::default();
+            while let Some(update) = updates.updates.next().await {
+                // After a failure the numbers stay as they were.
+                if pods.apply(update).is_err() {
+                    continue;
+                }
+                numbers.borrow_mut().1 = Some(Rc::new(requests(&pods)));
+                if !fill(&numbers, &list, cx) {
+                    return;
+                }
+            }
+        });
+        vec![poll, watch]
+    }
+
+    /// A click on something that leads to another place.
+    pub(super) fn on_link(&mut self, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ListEvent::Follow(target) => self.follow(target, window, cx),
+            ListEvent::Namespace(name) => {
+                self.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
+            }
+            ListEvent::EditBinding(binding) => {
+                if let Some(target) = self.dock.as_ref().and_then(|d| d.read(cx).target(binding)) {
+                    self.create(target.api, Some(binding.clone()), window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How the user arranged the list with this id.
+    pub(super) fn layout(&self, table: &str, cx: &App) -> Layout {
+        let store = store(cx).read(cx);
+        let view = store.view(&self.entry.id);
+        let toggled = store.state.preferences.hidden_table_columns.iter().find(|(t, _)| t == table).map(|(_, c)| c.clone());
+        Layout { sort: view.sort.get(table).cloned(), widths: view.widths.get(table).cloned().unwrap_or_default(), toggled: toggled.unwrap_or_default() }
+    }
+
+    /// Reads the usual lists before the user opens them.
+    pub(super) fn preload(&mut self, cx: &mut Context<Self>) {
+        const KINDS: [(&str, &str); 9] = [("", "Pod"), ("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "DaemonSet"), ("", "Service"), ("networking.k8s.io", "Ingress"), ("", "Node"), ("batch", "Job"), ("batch", "CronJob")];
+        self._preload = cx.spawn(async move |this, cx| {
+            // The page on the screen comes first.
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let one = |(group, name): (&'static str, &'static str)| {
+                let (this, mut cx) = (this.clone(), cx.clone());
+                async move {
+                    let asked = this.update(&mut cx, |this, cx| {
+                        let Status::Ready(cluster) = &this.status else { return None };
+                        let kind = cluster.kind(group, name)?.clone();
+                        let is_open = this.keeps.as_ref().is_some_and(|(table, _)| *table == *kind.table);
+                        (!is_open && !this.kept.has(&kind.table)).then(|| (cluster.client.clone(), kind, this.query(cluster, cx)))
+                    });
+                    let Ok(Some((client, kind, query))) = asked else { return };
+                    let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
+                    let table = kind.table.to_string();
+                    // A list that fails here shows its error when the user opens it.
+                    let Ok(Some(rows)) = RUNTIME.spawn(watch::rows(client, kind, query)).await else { return };
+                    _ = this.update(&mut cx, |this, _| {
+                        // The user can be faster, and then has newer rows.
+                        if !this.kept.has(&table) {
+                            this.kept.put(table, namespaces, rows);
+                        }
+                    });
+                }
+            };
+            futures::stream::iter(KINDS).for_each_concurrent(3, one).await;
+        });
+    }
+
+    pub(super) fn open_kind(&mut self, cluster: &Cluster, kind: Arc<Kind>, window: &mut Window, cx: &mut Context<Self>) {
+        let table = kind.table.to_string();
+        let layout = self.layout(&table, cx);
+        let filters = kind.namespaced.then(|| self.namespaces.clone().into());
+        let list = cx.new(|cx| {
+            let mut list = ListView::new(kind.title.to_string(), kind.columns.to_vec().into(), layout, window, cx);
+            list.filters = filters;
+            list.add = create::is_known(&kind.api.kind).then(|| format!("Create {}", kind.api.kind).into());
+            list
+        });
+        self.show_list(list.clone(), table.clone(), Rows::Kind(kind.api.clone()), window, cx);
+        let query = self.query(cluster, cx);
+        let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
+        // The columns of a custom resource can change.
+        if let Some(rows) = self.kept.get(&table, &namespaces).filter(|rows| rows.iter().all(|r| r.cells.len() == kind.columns.len())) {
+            list.update(cx, |list, cx| list.update_rows(Update::Change(rows, Vec::new()), cx));
+        }
+        self.keeps = Some((table.clone(), namespaces));
+        self._extra = match &*table {
+            "storage_volume_claims" => vec![self.follow_claims(cluster, query.clone(), &list, cx)],
+            "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx).into_iter().collect(),
+            "nodes" => self.follow_nodes(cluster, &list, cx),
+            _ => Vec::new(),
+        };
+        let mut rows = watch::list_by_page(cluster.client.clone(), kind, query);
+        self._watch = cx.spawn({
+            let list = list.downgrade();
+            async move |_, cx| {
+                while let Some(update) = rows.updates.next().await {
+                    if list.update(cx, |list, cx| list.update_rows(update, cx)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// The pods of each claim, for the list of claims. The API does not have them in the claim.
+    pub(super) fn follow_claims(&self, cluster: &Cluster, query: Query, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
+        let (Some(pods), Some(claims)) = (cluster.kind("", "Pod").cloned(), cluster.kind("", "PersistentVolumeClaim")) else { return Task::ready(()) };
+        let Some(column) = claims.column("pods") else { return Task::ready(()) };
+        let mut updates = watch::list(cluster.client.clone(), pods, query);
+        let list = list.downgrade();
+        cx.spawn(async move |_, cx| {
+            let mut pods = Items::default();
+            while let Some(update) = updates.updates.next().await {
+                // After a failure the column stays as it was. The list of claims shows an error of its own.
+                if pods.apply(update).is_err() {
+                    continue;
+                }
+                let mut names = BTreeMap::<_, Vec<_>>::new();
+                for pod in pods.iter() {
+                    for claim in &pod.claims {
+                        names.entry((pod.namespace.clone(), claim.clone())).or_default().push(pod.name.clone());
+                    }
+                }
+                names.values_mut().for_each(|pods| pods.sort());
+                let fill = move |row: &mut Row| {
+                    if let Some(cell) = row.cells.get_mut(column) {
+                        let pods = names.get(&(row.namespace.clone(), row.name.clone()));
+                        *cell = Cell::text(pods.map(|p| p.join(", ")).unwrap_or_default());
+                    }
+                };
+                if list.update(cx, |list, cx| list.set_fill(fill, cx)).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    pub(super) fn on_list_event(&mut self, table: &str, rows: &Rows, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ListEvent::Menu(row, at) => {
+                let Some(dock) = self.dock.clone() else { return };
+                let menu = match rows {
+                    Rows::Kind(api) => {
+                        if let Some(target) = self.target_of(api, row) {
+                            self.ask_menu(target, *at, window, cx);
+                        }
+                        None
+                    }
+                    Rows::Forwards => forwards::popup(&dock, &row.uid, window, cx),
+                    Rows::Releases => self.releases.get(&row.uid).map(|release| helm::popup(&dock, release, window, cx)),
+                    Rows::Charts => None,
+                };
+                if let Some(menu) = menu {
+                    self.show_menu(menu, *at, window, cx);
+                }
+            }
+            ListEvent::Add => {
+                if let Rows::Kind(api) = rows {
+                    self.create(api.clone(), None, window, cx);
+                }
+            }
+            ListEvent::EditBinding(_) => {}
+            ListEvent::Remove(marked) => {
+                let Some(dock) = self.dock.clone() else { return };
+                match rows {
+                    Rows::Kind(api) => {
+                        let targets = marked.iter().filter_map(|row| self.target_of(api, row)).collect();
+                        dock.update(cx, |dock, cx| dock.remove_all(targets, window, cx));
+                    }
+                    Rows::Forwards => {
+                        let keys = marked.iter().map(|r| r.uid.to_string()).collect();
+                        dock.update(cx, |dock, cx| dock.remove_forwards(keys, window, cx));
+                    }
+                    Rows::Releases => {
+                        let releases = marked.iter().filter_map(|r| self.releases.get(&r.uid).cloned()).collect();
+                        dock.update(cx, |dock, cx| dock.uninstall(releases, window, cx));
+                    }
+                    Rows::Charts => {}
+                }
+            }
+            ListEvent::Open(row) => {
+                list.update(cx, |list, cx| list.set_open(Some(row.uid.clone()), cx));
+                match rows {
+                    Rows::Kind(api) => {
+                        let target = ObjectRef {
+                            api_version: api.api_version.as_str().into(),
+                            kind: api.kind.as_str().into(),
+                            namespace: row.namespace.clone(),
+                            name: row.name.clone(),
+                        };
+                        self.follow(&target, window, cx);
+                    }
+                    // A forward has no details of its own, so its object opens.
+                    Rows::Forwards => {
+                        let forward = self.dock.as_ref().and_then(|dock| dock.read(cx).forward(&row.uid, cx));
+                        if let Some((forward, _)) = forward {
+                            self.follow(&forwards::target(&forward), window, cx);
+                        }
+                    }
+                    Rows::Releases => {
+                        let (Status::Ready(cluster), Some(dock), Some(release)) = (&self.status, &self.dock, self.releases.get(&row.uid)) else { return };
+                        let (cluster, dock, release) = (cluster.clone(), dock.clone(), release.clone());
+                        let view = cx.new(|cx| ReleaseDrawer::new(dock, cluster, release, window, cx));
+                        self.show_panel(&view, window, cx);
+                        if let Some(panel) = &mut self.drawer {
+                            panel.release = Some(view);
+                        }
+                    }
+                    Rows::Charts => {
+                        let (Some(dock), Some(chart)) = (self.dock.clone(), self.charts.get(&row.uid)) else { return };
+                        let view = cx.new(|cx| ChartDrawer::new(dock, chart, window, cx));
+                        self.show_panel(&view, window, cx);
+                    }
+                }
+            }
+            ListEvent::Close => self.close_drawer(cx),
+            ListEvent::Follow(target) => self.follow(target, window, cx),
+            ListEvent::Namespace(name) => {
+                self.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
+            }
+            ListEvent::Layout => {
+                let layout = list.read(cx).layout.clone();
+                store(cx).update(cx, |store, cx| {
+                    store.change(cx, |state| {
+                        let view = state.views.entry(self.entry.id.clone()).or_default();
+                        if let Some(sort) = layout.sort {
+                            view.sort.insert(table.to_owned(), sort);
+                        }
+                        view.widths.insert(table.to_owned(), layout.widths);
+                        let hidden = &mut state.preferences.hidden_table_columns;
+                        hidden.retain(|(t, _)| t != table);
+                        if !layout.toggled.is_empty() {
+                            hidden.push((table.to_owned(), layout.toggled));
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    pub(super) fn target_of(&self, api: &ApiResource, row: &Row) -> Option<Target> {
+        let Status::Ready(cluster) = &self.status else { return None };
+        Some(Target { client: cluster.client.clone(), api: api.clone(), namespace: row.namespace.as_deref().map(Into::into), name: row.name.to_string(), uid: Some(row.uid.to_string()).filter(|uid| !uid.is_empty()) })
+    }
+
+    pub(super) fn show_menu(&mut self, menu: Entity<PopupMenu>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&menu.focus_handle(cx), cx);
+        let closed = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        self.menu = Some((menu, at, closed));
+        cx.notify();
+    }
+
+    /// The menu depends on the state of the object, so the object is read first.
+    pub(super) fn ask_menu(&mut self, target: Target, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let work = run(async move { target.get().await });
+        self._menu = cx.spawn_in(window, async move |this, cx| {
+            let object = work.await;
+            // The cluster can be disconnected before the answer comes.
+            _ = this.update_in(cx, |this, window, cx| match (object, &this.dock) {
+                (Ok(object), Some(dock)) => {
+                    let menu = act::popup(dock, object, window, cx);
+                    this.show_menu(menu, at, window, cx);
+                }
+                (Err(error), _) => window.push_notification(Notification::error(error.to_string()), cx),
+                (_, None) => {}
+            });
+        });
+    }
+}

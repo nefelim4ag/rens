@@ -24,6 +24,8 @@ pub struct Cli {
     pub kubeconfig: PathBuf,
     pub kubectl: PathBuf,
     pub helm: Option<PathBuf>,
+    /// Where an object goes that needs a namespace and does not name one.
+    pub namespace: String,
     /// What each program gets: the environment of the login shell and `KUBECONFIG`.
     pub env: Env,
     /// Helm loads charts from the internet, so it has the proxy of the app too.
@@ -73,7 +75,8 @@ impl Cli {
         for env in [&mut env, &mut helm_env] {
             env.insert("KUBECONFIG".into(), kubeconfig.display().to_string());
         }
-        Ok(Self { kubeconfig, kubectl, helm, env, helm_env })
+        let namespace = config.contexts.first().and_then(|c| c.context.as_ref()?.namespace.clone()).unwrap_or_else(|| "default".into());
+        Ok(Self { kubeconfig, kubectl, helm, namespace, env, helm_env })
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -372,6 +375,7 @@ contexts:
         assert!(own.contains("s3cret") && !own.contains("other-secret") && !own.contains("https://two"), "{own}");
         assert!(own.contains(&dir.0.join("ca.crt").display().to_string()) && own.contains("http://127.0.0.1:1") && own.contains(r#""current-context":"one""#), "{own}");
         assert!(own.contains(&dir.0.join("./bin/login").display().to_string()), "{own}");
+        assert_eq!(cli.namespace, "n");
         assert_eq!(cli.env["KUBECONFIG"], cli.kubeconfig.display().to_string());
         #[cfg(unix)]
         {

@@ -480,6 +480,8 @@ pub fn round_button(id: &'static str, icon: &'static str, tip: impl Into<SharedS
         .text_color(white())
         .shadow_lg()
         .cursor_pointer()
+        // The row under the button gets no click.
+        .occlude()
         .role(Role::Button)
         .aria_label(tip.clone())
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))

@@ -244,7 +244,7 @@ impl EditView {
             }
             _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                let names: Vec<_> = existing.iter().map(|o| format!("{} {}", o.str("/kind"), o.str("/metadata/name"))).collect();
+                let names: Vec<_> = existing.iter().map(|o| format!("{} {}", o.str("/kind"), [o.str("/metadata/namespace"), o.str("/metadata/name")].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("/"))).collect();
                 if !existing.is_empty() {
                     problems.push(format!("These objects exist already, and nothing changed them: {}", names.join(", ")));
                 }
@@ -254,7 +254,10 @@ impl EditView {
                 }
                 if let (Ok(cli), false) = (cli, existing.is_empty()) {
                     let view = cx.entity().downgrade();
-                    let text = format!("These objects exist already: {}. Do you want to change them to your text?", names.join(", "));
+                    let mut text = format!("These objects exist already: {}. Do you want to change them to your text?", names.join(", "));
+                    if existing.iter().any(|o| o.str("/metadata/namespace").is_empty()) {
+                        text += &format!(" If the text of an object has no namespace, kubectl uses {}.", cli.namespace);
+                    }
                     // The tab closes only when no other problem is left.
                     let close = close && problems.len() == 1;
                     _ = this.dock.update(cx, |dock, cx| {

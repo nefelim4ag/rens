@@ -318,6 +318,8 @@ impl ClusterPane {
         } else if let Some(first) = cluster.kinds.first().map(|k| key(&k.api.group, &k.api.kind)).filter(|first| *first != page) {
             // The saved page is of a kind that this cluster does not have now.
             return self.open_page(first, window, cx);
+        } else if cluster.kinds.is_empty() {
+            self.log = vec!["You have no permission to list objects in the known namespaces. Add your namespaces to Accessible Namespaces in the settings of the cluster.".into()];
         }
         if self.page != page {
             self.drawer = None;

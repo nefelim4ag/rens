@@ -1,11 +1,34 @@
 //! Small elements that follow the look of Freelens.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 /// Freelens draws icons at these sizes.
+/// The zoom of all windows in percent. GPUI scales only sizes in rem, so `px` of this module scales the others.
+static ZOOM: AtomicU32 = AtomicU32::new(100);
+
+pub fn set_zoom(percent: u32) {
+    ZOOM.store(percent, Ordering::Relaxed);
+}
+
+fn zoom() -> f32 {
+    ZOOM.load(Ordering::Relaxed) as f32 / 100.
+}
+
+/// A size of the design on the screen.
+pub fn px(size: f32) -> Pixels {
+    gpui_kit::px(size * zoom())
+}
+
+/// A size on the screen as it is stored.
+pub fn unzoomed(size: Pixels) -> f32 {
+    f32::from(size) / zoom()
+}
+
 pub const ICON: f32 = 21.;
 pub const ICON_SMALL: f32 = 18.;
 pub const ICON_SMALLEST: f32 = 16.;

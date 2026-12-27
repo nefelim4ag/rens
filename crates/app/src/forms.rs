@@ -14,6 +14,7 @@ use k8r_core::state::{ClusterSettings, PrometheusProvider, PrometheusService, ap
 
 use crate::store::store;
 use crate::theme::pal;
+use crate::ui::px;
 
 /// The page is finished and can be left.
 pub struct Done;

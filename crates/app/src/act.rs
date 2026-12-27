@@ -26,7 +26,7 @@ use crate::logs::LogView;
 use crate::store::store;
 use crate::terminal::{Keep, Program};
 use crate::theme::pal;
-use crate::ui;
+use crate::ui::{self, px};
 
 /// Runs after the user confirmed a dialog.
 type Confirmed = Box<dyn Fn(&mut Dock, &mut Window, &mut Context<Dock>)>;

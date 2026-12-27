@@ -25,7 +25,7 @@ use crate::helm::{column, text, uid};
 use crate::icons::Icons;
 use crate::list::ListEvent;
 use crate::theme::{ActiveTheme, pal};
-use crate::ui;
+use crate::ui::{self, px};
 
 pub const TABLE: &str = "helm_charts";
 

@@ -18,7 +18,7 @@ use k8r_core::watch::Update;
 
 use crate::icons::Icons;
 use crate::theme::{pal, tone};
-use crate::ui;
+use crate::ui::{self, px};
 
 pub const ROW_HEIGHT: f32 = 33.;
 const MIN_WIDTH: f32 = 40.;
@@ -216,7 +216,7 @@ impl ListView {
     fn resize(&mut self, column: usize, x: Pixels, cx: &mut Context<Self>) {
         let left = self.edges.borrow().get(&column).map(|b| b.left());
         if let (Some(left), Some(column)) = (left, self.columns.get(column)) {
-            self.layout.widths.insert(column.id.to_string(), f32::from(x - left).max(MIN_WIDTH));
+            self.layout.widths.insert(column.id.to_string(), ui::unzoomed(x - left).max(MIN_WIDTH));
             cx.notify();
         }
     }

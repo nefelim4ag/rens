@@ -26,7 +26,7 @@ use crate::list::{Layout, ListEvent, ListView, ROW_HEIGHT};
 use crate::metrics::{Feed, range, range_menu, switches};
 use crate::store::store;
 use crate::theme::{pal, tone};
-use crate::ui;
+use crate::ui::{self, px};
 
 /// The user wants to change how the cluster finds its metrics.
 pub struct OpenSettings;

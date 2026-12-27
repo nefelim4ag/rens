@@ -26,7 +26,7 @@ use crate::drawer::{action, frame, item, link, title_bar};
 use crate::list::{ListEvent, now};
 use crate::store::store;
 use crate::theme::{ActiveTheme, pal, tone};
-use crate::ui;
+use crate::ui::{self, px};
 
 pub const TABLE: &str = "helm_releases";
 

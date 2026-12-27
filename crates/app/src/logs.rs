@@ -28,7 +28,7 @@ use crate::dock::Link;
 use crate::store::store;
 use crate::terminal::indexed;
 use crate::theme::{ActiveTheme, pal};
-use crate::ui;
+use crate::ui::{self, px};
 
 const FONT: &str = "RobotoMono Nerd Font";
 const FONT_SIZE: f32 = 12.;

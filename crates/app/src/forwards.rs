@@ -20,7 +20,7 @@ use k8r_core::state::PortForward;
 
 use crate::dock::Dock;
 use crate::store::store;
-use crate::ui;
+use crate::ui::{self, px};
 
 /// The programs that forward now, by the key of their port. A dropped one ends.
 #[derive(Default)]

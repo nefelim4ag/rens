@@ -26,6 +26,7 @@ use k8r_core::shell_env::Env;
 use k8r_core::theme::TerminalPalette;
 
 use crate::theme::ActiveTheme;
+use crate::ui::px;
 
 /// The history of xterm.js in Freelens is as long.
 const HISTORY: usize = 50_000;

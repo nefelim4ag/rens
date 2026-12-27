@@ -33,7 +33,7 @@ use crate::list::{ListEvent, brick, now, render_cell};
 use crate::metrics::{self, Charts, Feed};
 use crate::store::store;
 use crate::theme::{pal, tone};
-use crate::ui;
+use crate::ui::{self, px};
 
 /// shortcut: a related list shows 200 rows, use the virtual list here if users have more.
 const RELATED_ROWS: usize = 200;

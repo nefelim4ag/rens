@@ -43,7 +43,7 @@ use crate::overview::{ClusterOverview, OpenSettings, WorkloadsOverview};
 use crate::repositories::{self, Repositories};
 use crate::store::store;
 use crate::theme::pal;
-use crate::ui;
+use crate::ui::{self, px};
 
 const SIDEBAR_WIDTH: f32 = 200.;
 const FAVORITES: &str = "sidebar-item-favorites";
@@ -1267,11 +1267,11 @@ impl Render for ClusterPane {
                     .relative()
                     .flex()
                     .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrawer>, _, cx| {
-                        this.drawer_width = f32::from(event.bounds.right() - event.event.position.x).max(300.);
+                        this.drawer_width = ui::unzoomed(event.bounds.right() - event.event.position.x).max(300.);
                         cx.notify();
                     }))
                     .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeSidebar>, _, cx| {
-                        this.sidebar_width = f32::from(event.event.position.x - event.bounds.left()).clamp(120., 600.);
+                        this.sidebar_width = ui::unzoomed(event.event.position.x - event.bounds.left()).clamp(120., 600.);
                         cx.notify();
                     }))
                     .on_drop(cx.listener(|this, _: &ResizeSidebar, _, cx| {

@@ -8,6 +8,7 @@ use gpui_kit::*;
 use k8r_core::model::Tone;
 use k8r_core::state::Preferences;
 use k8r_core::theme::{BUILT_IN, Color, Palette, TerminalPalette, Theme, ThemeSource, Variant};
+use crate::ui::{self, px};
 
 pub struct ActiveTheme {
     colors: Rc<Palette<Hsla>>,
@@ -49,6 +50,7 @@ pub fn load(preferences: &Preferences, cx: &mut App) -> k8r_core::Result<()> {
         "light" => false,
         _ => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
     };
+    ui::set_zoom(preferences.zoom());
     let (variant, accent) =
         if dark { (Variant::Dark, &preferences.accent_color_dark) } else { (Variant::Light, &preferences.accent_color_light) };
     let sources = BUILT_IN.iter().map(|yaml| ThemeSource::parse(yaml)).collect::<k8r_core::Result<Vec<_>>>()?;

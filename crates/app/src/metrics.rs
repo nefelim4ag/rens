@@ -21,7 +21,7 @@ use crate::chart::{Chart, Line, color};
 use crate::list::now;
 use crate::store::store;
 use crate::theme::pal;
-use crate::ui;
+use crate::ui::{self, px};
 
 /// The numbers of one scope.
 pub struct Feed {

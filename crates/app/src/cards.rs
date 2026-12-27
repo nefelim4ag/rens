@@ -7,7 +7,7 @@ use k8r_core::format::bytes;
 use k8r_core::overview::{Health, StatusCount};
 
 use crate::theme::{pal, tone};
-use crate::ui;
+use crate::ui::{self, px};
 
 /// The newest numbers of a resource. A missing one was not in the answer.
 #[derive(Default)]

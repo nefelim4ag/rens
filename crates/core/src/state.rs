@@ -207,7 +207,8 @@ pub struct Preferences {
     pub accent_color_dark: String,
     pub accent_color_light: String,
     pub overview_style: String,
-    pub zoom: i32,
+    /// In percent.
+    pub zoom: u32,
     pub terminal_theme: String,
     pub terminal_theme_variant: String,
     pub locale_timezone: String,
@@ -247,7 +248,21 @@ impl Hotbar {
     }
 }
 
+/// The zooms that the user can choose, in percent.
+pub const ZOOM_STEPS: [u32; 10] = [67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
 impl Preferences {
+    pub fn zoom(&self) -> u32 {
+        if ZOOM_STEPS.contains(&self.zoom) { self.zoom } else { 100 }
+    }
+
+    /// The next step, or the same zoom at the end.
+    pub fn next_zoom(&self, larger: bool) -> u32 {
+        let now = self.zoom();
+        let next = if larger { ZOOM_STEPS.into_iter().find(|z| *z > now) } else { ZOOM_STEPS.into_iter().rev().find(|z| *z < now) };
+        next.unwrap_or(now)
+    }
+
     /// Follows these kubeconfig files and folders too.
     pub fn sync(&mut self, paths: &[PathBuf]) {
         for path in paths {
@@ -272,7 +287,7 @@ impl Default for Preferences {
             accent_color_dark: String::new(),
             accent_color_light: String::new(),
             overview_style: String::new(),
-            zoom: 0,
+            zoom: 100,
             terminal_theme: String::new(),
             terminal_theme_variant: "dark".into(),
             locale_timezone: String::new(),
@@ -480,7 +495,7 @@ mod tests {
         assert_eq!(state.clusters[0].preferences.prometheus.as_ref().unwrap().port, 80);
         assert_eq!((state.active_hotbar_id.as_str(), state.hotbars[0].items.len()), ("h", HOTBAR_CELLS));
         let preferences = &state.preferences;
-        assert_eq!((preferences.theme_variant.as_str(), preferences.zoom, preferences.editor_configuration.tab_size), ("dark", 0, 4));
+        assert_eq!((preferences.theme_variant.as_str(), preferences.zoom, preferences.editor_configuration.tab_size), ("dark", 100, 4));
         assert!(preferences.download_kubectl_binaries && preferences.log_viewer_preferences.show_word_wrap);
         let view = &state.views["a"];
         assert_eq!((view.sidebar_width, &view.sort["nodes"]), (240., &("age".to_owned(), false)));

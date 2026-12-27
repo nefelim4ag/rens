@@ -21,7 +21,7 @@ use crate::forms::{AddCluster, ClusterForm, Done};
 use crate::overview::OpenSettings;
 use crate::store::store;
 use crate::theme::pal;
-use crate::ui;
+use crate::ui::{self, px};
 
 const CATALOG: &str = "catalog-entity";
 /// Freelens uses the same id in its hotbars.
@@ -375,7 +375,8 @@ impl Shell {
             .items_center()
             .gap(px(16.))
             .h(px(40.))
-            .pl(px(HOTBAR_WIDTH + 16.))
+            // The buttons of the window do not become smaller.
+            .pl(px(HOTBAR_WIDTH + 16.).max(gpui_kit::px(80.)))
             .pr(px(16.))
             .bg(p.layout_background)
             .on_mouse_down(MouseButton::Left, |event, window, _| {

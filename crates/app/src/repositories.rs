@@ -16,7 +16,7 @@ use crate::charts::{Choice, Choices, choices, fill};
 use crate::dock::Dock;
 use crate::store::store;
 use crate::theme::pal;
-use crate::ui;
+use crate::ui::{self, px};
 
 /// The list is another one now, so the charts are too.
 pub struct Changed;

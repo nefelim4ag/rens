@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::dock::Dock;
 use crate::theme::{ActiveTheme, pal};
-use crate::ui;
+use crate::ui::{self, px};
 
 macro_rules! templates {
     ($($name:literal),* $(,)?) => { &[$(($name, include_str!(concat!("../../../assets/templates/", $name, ".yaml")))),*] };

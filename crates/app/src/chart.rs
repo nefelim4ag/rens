@@ -11,9 +11,10 @@ use k8r_core::details::metrics::{Color, Unit};
 use k8r_core::prometheus::Window as Times;
 
 use crate::theme::pal;
+use crate::ui::px;
 
-const TEXT: Pixels = px(11.);
-const LINE: Pixels = px(14.);
+const TEXT: f32 = 11.;
+const LINE: f32 = 14.;
 
 #[derive(Clone)]
 pub struct Line {
@@ -122,14 +123,14 @@ struct Frame {
 impl Frame {
     fn shape(&self, text: String, window: &Window) -> ShapedLine {
         let run = TextRun { len: text.len(), font: window.text_style().font(), color: self.text, background_color: None, underline: None, strikethrough: None };
-        window.text_system().shape_line(text.into(), TEXT, &[run], None)
+        window.text_system().shape_line(text.into(), px(TEXT), &[run], None)
     }
 
     /// The place of the series: right of the numbers and over the times.
     fn area(&self, bounds: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
         let left = self.ticks.iter().map(|t| self.shape(axis_text(*t, self.unit), window).width()).max().unwrap_or_default() + px(8.);
-        let origin = bounds.origin + point(left, LINE / 2.);
-        Bounds::new(origin, size((bounds.size.width - left).max(px(0.)), (bounds.size.height - LINE * 2.).max(px(0.))))
+        let origin = bounds.origin + point(left, px(LINE) / 2.);
+        Bounds::new(origin, size((bounds.size.width - left).max(px(0.)), (bounds.size.height - px(LINE) * 2.).max(px(0.))))
     }
 
     fn paint(self, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -149,7 +150,7 @@ impl Frame {
             window.paint_quad(fill(Bounds::new(point(area.left(), y(*tick)), size(area.size.width, px(1.))), self.grid));
             let text = self.shape(axis_text(*tick, self.unit), window);
             // It fails for a glyph that no font has. The chart stays readable.
-            _ = text.paint(point(area.left() - px(8.) - text.width(), y(*tick) - LINE / 2.), LINE, TextAlign::Left, None, window, cx);
+            _ = text.paint(point(area.left() - px(8.) - text.width(), y(*tick) - px(LINE) / 2.), px(LINE), TextAlign::Left, None, window, cx);
         }
         let mut free = area.left();
         for (time, label) in time_ticks(self.times) {
@@ -157,7 +158,7 @@ impl Frame {
             let left = (x(time) - text.width() / 2.).max(area.left()).min(area.right() - text.width());
             if left >= free {
                 free = left + text.width() + px(12.);
-                _ = text.paint(point(left, area.bottom() + px(6.)), LINE, TextAlign::Left, None, window, cx);
+                _ = text.paint(point(left, area.bottom() + px(6.)), px(LINE), TextAlign::Left, None, window, cx);
             }
         }
         // The first series is over the others.
@@ -305,7 +306,7 @@ fn sector(center: Point<Pixels>, inner: f32, outer: f32, from: f32, to: f32) -> 
     let steps = ((to - from) * 120.).ceil().max(1.) as usize;
     let at = |radius: f32, n: usize| {
         let angle = (from + (to - from) * n as f32 / steps as f32) * TAU;
-        center + point(px(radius * angle.sin()), px(-radius * angle.cos()))
+        center + point(gpui_kit::px(radius * angle.sin()), gpui_kit::px(-radius * angle.cos()))
     };
     (0..=steps).map(|n| at(outer, n)).chain((0..=steps).rev().map(|n| at(inner, n))).collect()
 }

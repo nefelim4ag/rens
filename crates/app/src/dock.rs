@@ -20,7 +20,7 @@ use crate::logs::{LogView, Renamed};
 use crate::store::store;
 use crate::terminal::{Exited, Keep, Program, Terminal};
 use crate::theme::pal;
-use crate::ui;
+use crate::ui::{self, px};
 
 const HEIGHT: f32 = 300.;
 
@@ -494,7 +494,7 @@ impl Render for Dock {
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.step(false, cx)))
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDock>, _, cx| {
-                this.height = f32::from(event.bounds.bottom() - event.event.position.y).max(100.);
+                this.height = ui::unzoomed(event.bounds.bottom() - event.event.position.y).max(100.);
                 cx.notify();
             }))
             .on_drop(cx.listener(|this, _: &ResizeDock, _, cx| this.save_height(cx)))

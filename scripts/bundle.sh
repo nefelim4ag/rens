@@ -13,7 +13,7 @@ trap 'rm -rf "${work:?}"' EXIT
 app="$work/Rens.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "${BIN:-target/release/rens}" "$app/Contents/MacOS/rens"
-cp assets/app/rens.icns NOTICE assets/LICENSE-freelens "$app/Contents/Resources/"
+cp assets/app/rens.icns LICENSE NOTICE assets/LICENSE-freelens "$app/Contents/Resources/"
 sed "s/VERSION/$version/" assets/app/Info.plist > "$app/Contents/Info.plist"
 if [ -n "${SIGN:-}" ]; then
 	codesign --force --options runtime --timestamp --sign "$SIGN" "$app"

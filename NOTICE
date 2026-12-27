@@ -1,3 +1,9 @@
+Rens
+Copyright 2026 rvvg
+Original source: https://github.com/rvvg/rens
+
+Rens is under the Apache License, Version 2.0. See LICENSE.
+
 Rens contains files from Freelens (https://github.com/freelensapp/freelens), version 2.2.0:
 the themes in assets/themes, the icons in assets/icons, the resource templates in assets/templates
 the Prometheus queries in crates/core/src/prometheus/queries.tsv

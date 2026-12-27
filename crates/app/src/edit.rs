@@ -254,7 +254,7 @@ impl EditView {
                 }
                 if let (Ok(cli), false) = (cli, existing.is_empty()) {
                     let view = cx.entity().downgrade();
-                    let text = format!("{} exist already. Do you want to change them to your text?", names.join(", "));
+                    let text = format!("These objects exist already: {}. Do you want to change them to your text?", names.join(", "));
                     // The tab closes only when no other problem is left.
                     let close = close && problems.len() == 1;
                     _ = this.dock.update(cx, |dock, cx| {

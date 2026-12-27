@@ -66,6 +66,23 @@ fn url(forward: &PortForward) -> String {
     format!("{}://{host}:{}", if forward.https { "https" } else { "http" }, forward.local)
 }
 
+impl Forwards {
+    fn begin(&mut self, id: String, forward: PortForward) -> u64 {
+        self.next += 1;
+        self.starts.insert(id, (self.next, forward));
+        self.next
+    }
+
+    /// `false` when this start is old: the user stopped it, removed it or started it again.
+    fn finish(&mut self, id: &str, number: u64) -> bool {
+        let is_new = self.starts.get(id).is_some_and(|(own, _)| *own == number);
+        if is_new {
+            self.starts.remove(id);
+        }
+        is_new
+    }
+}
+
 impl Dock {
     /// All forwards that the user made in this cluster, and whether each one runs.
     pub fn forwards(&self, cx: &App) -> Vec<(PortForward, bool)> {
@@ -129,9 +146,7 @@ impl Dock {
         let id = key(&forward);
         // The old program can hold the port.
         self.forwards.running.remove(&id);
-        self.forwards.next += 1;
-        let number = self.forwards.next;
-        self.forwards.starts.insert(id.clone(), (number, forward.clone()));
+        let number = self.forwards.begin(id.clone(), forward.clone());
         let cli = self.cli(cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut forward = forward;
@@ -152,11 +167,10 @@ impl Dock {
             }
             let saved = forward.clone();
             let kept = this.update(cx, |this, cx| {
-                if this.forwards.starts.get(&id).is_none_or(|(own, _)| *own != number) {
+                if !this.forwards.finish(&id, number) {
                     // This also ends the program.
                     return Ok(false);
                 }
-                this.forwards.starts.remove(&id);
                 let result = started.map(|running| _ = this.forwards.running.insert(id.clone(), running));
                 this.change_forwards(cx, |all| match all.iter_mut().find(|f| key(f) == id) {
                     Some(old) => *old = saved,
@@ -374,7 +388,7 @@ pub fn row(forward: &PortForward, active: bool) -> Arc<Row> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PortForward, url};
+    use super::{Forwards, PortForward, url};
 
     #[test]
     fn the_address_for_the_browser() {
@@ -383,5 +397,18 @@ mod tests {
         assert_eq!(url(&forward("0.0.0.0, 10.0.0.1", true)), "https://localhost:8080");
         assert_eq!(url(&forward("::1", false)), "http://[::1]:8080");
         assert_eq!(url(&forward("127.0.0.1", false)), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn an_old_start_has_no_result() {
+        let mut forwards = Forwards::default();
+        let first = forwards.begin("a".into(), PortForward::default());
+        let second = forwards.begin("a".into(), PortForward::default());
+        assert!(!forwards.finish("a", first));
+        assert!(forwards.finish("a", second));
+        assert!(!forwards.finish("a", second));
+        let removed = forwards.begin("a".into(), PortForward::default());
+        forwards.starts.remove("a");
+        assert!(!forwards.finish("a", removed));
     }
 }

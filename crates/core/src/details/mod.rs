@@ -20,10 +20,26 @@ pub enum Part {
     Url(String),
     /// Seconds since the epoch: `5m ago (2026-10-24T19:09:05+02:00)`.
     Time(i64),
+    /// The end of a certificate, in seconds since the epoch.
+    Expiry(i64),
     Bool(bool),
     /// A port of a pod or a service that can be forwarded.
     Port(Port),
+    /// A value of another object. The app gets that object when it opens the panel.
+    Value(Source),
     LineBreak,
+}
+
+/// Where a value comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    /// A config map or a secret.
+    pub object: ObjectRef,
+    /// `None` is all values, and `prefix` is in front of their names.
+    pub key: Option<String>,
+    pub prefix: String,
+    /// The text while the value is unknown.
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +87,13 @@ pub enum Detail {
     ConfigValue { key: String, value: String },
     /// A field of a Secret. It stays base64 until the user opens it.
     SecretValue { key: String, base64: String },
+    /// The subjects of a role binding in the order of the object. The user can change them.
+    Subjects(Vec<[Vec<Part>; 3]>),
     Related(Related),
+    /// The secrets with the tokens of this service account.
+    Tokens(String),
+    /// A secret that pods of a service account get.
+    Mounted(ObjectRef),
     /// Charts over time.
     Metrics(Metrics),
     /// Collapsed until the user opens it. The first field is the text beside the switch.

@@ -21,6 +21,8 @@ fn print(parts: &[Part]) -> String {
             Part::Time(t) => format!("@{t}"),
             Part::Bool(b) => b.to_string(),
             Part::Port(p) => format!("<{}:{}>", p.port, p.label),
+            Part::Expiry(t) => format!("until @{t}"),
+            Part::Value(s) => format!("{}->{}/{}/{}", s.label, s.object.kind, s.object.namespace.as_deref().unwrap_or(""), s.object.name),
             Part::LineBreak => "|".into(),
         })
         .collect()
@@ -31,7 +33,12 @@ fn related(details: &[Detail]) -> Vec<&super::Related> {
 }
 
 fn tables(details: &[Detail]) -> Vec<Vec<Vec<String>>> {
-    let table = |d: &Detail| if let Detail::Table { rows, .. } = d { Some(rows.iter().map(|r| r.iter().map(|c| print(c)).collect()).collect()) } else { None };
+    let row = |r: &[Vec<Part>]| r.iter().map(|c| print(c)).collect();
+    let table = |d: &Detail| match d {
+        Detail::Table { rows, .. } => Some(rows.iter().map(|r| row(r)).collect()),
+        Detail::Subjects(rows) => Some(rows.iter().map(|r| row(r)).collect()),
+        _ => None,
+    };
     details.iter().filter_map(table).collect()
 }
 
@@ -288,6 +295,23 @@ fn pod_panel() {
 }
 
 #[test]
+fn certificates_of_a_secret_and_of_a_request() {
+    let encode = |text: &str| super::encode(text.as_bytes().to_vec());
+    let (certificate, request) = (encode(include_str!("../../tests/data/certificate.pem")), encode(include_str!("../../tests/data/request.pem")));
+    let details = of(&json!({"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls", "metadata": {"name": "a"}, "data": {"tls.crt": certificate, "tls.key": encode("x")}}));
+    let at = |name: &str| shown(&details, name);
+    assert!(details.contains(&Detail::Subtitle("tls.crt".into(), None)));
+    assert_eq!((at("Common Name"), at("Issuer"), at("IP Addresses")), ("example.test".into(), "example.test".into(), "10.0.0.1, fd00::1".into()));
+    assert!(at("Expires").starts_with("until @"));
+    let mut csr = json!({"apiVersion": "certificates.k8s.io/v1", "kind": "CertificateSigningRequest", "metadata": {"name": "a"}, "spec": {"request": request}, "status": {"certificate": certificate}});
+    let details = of(&csr);
+    assert_eq!((shown(&details, "Subject"), shown(&details, "Public Key")), ("CN=ann, O=dev, L=X".into(), "RSA 2048".into()));
+    assert!(details.contains(&Detail::Subtitle("Issued certificate".into(), None)));
+    csr["spec"]["request"] = json!("####");
+    assert!(shown(&of(&csr), "Request").contains("not a PEM text"));
+}
+
+#[test]
 fn secret_values_stay_encoded() {
     let secret = json!({
         "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
@@ -333,7 +357,7 @@ fn deployment_panel() {
 fn cron_job_panel() {
     let details = of(&cron_job());
     let at = |name: &str| shown(&details, name);
-    assert_eq!((at("Schedule").as_str(), at("Resumed").as_str()), ("0 0 31 2 * (never ran)", "false"));
+    assert_eq!((at("Schedule").as_str(), at("Resumed").as_str()), ("0 0 31 2 * (At 12:00 AM, on day 31 of the month, in February, never ran)", "false"));
     assert_eq!(at("Starting Deadline Seconds"), "121m");
     assert_eq!((at("Successful Jobs History Limit").as_str(), at("Failed Jobs History Limit").as_str()), ("<none>", "1"));
     assert_eq!((at("Backoff Limit").as_str(), at("TTL Seconds After Finished").as_str()), ("unlimited", "0s"));

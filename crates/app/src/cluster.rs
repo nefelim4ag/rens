@@ -1,5 +1,6 @@
 //! The screen of one cluster: the connection, the sidebar and the open list.
 
+mod create;
 mod favorites;
 
 use std::cell::RefCell;
@@ -51,6 +52,8 @@ use crate::ui::{self, px};
 
 const SIDEBAR_WIDTH: f32 = 200.;
 const FAVORITES: &str = "sidebar-item-favorites";
+/// Seconds between two checks of the kinds and of the permissions.
+const REFRESH: u64 = 15 * 60;
 const DRAWER_WIDTH: f32 = 725.;
 /// The page of the port-forwards. The API has no such kind.
 const FORWARDS: &str = "port-forwards";
@@ -167,6 +170,7 @@ pub struct ClusterPane {
     expanded: BTreeMap<String, bool>,
     sidebar_width: f32,
     _connect: Task<()>,
+    _refresh: Task<()>,
     _watch: Task<()>,
     /// Fills the cells of the list that come from other objects.
     _extra: Vec<Task<()>>,
@@ -246,6 +250,7 @@ impl ClusterPane {
             expanded: view.expanded,
             sidebar_width: if view.sidebar_width < 100. { SIDEBAR_WIDTH } else { view.sidebar_width.min(600.) },
             _connect: Task::ready(()),
+            _refresh: Task::ready(()),
             _watch: Task::ready(()),
             _extra: Vec::new(),
             _subscriptions: vec![changed],
@@ -263,6 +268,7 @@ impl ClusterPane {
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
+        self._refresh = Task::ready(());
         self.log.clear();
         self.close_list();
         self.source = None;
@@ -302,6 +308,7 @@ impl ClusterPane {
                         let cluster = Arc::new(cluster);
                         this.open_dock(Link { cluster: cluster.clone(), entry: this.entry.clone() }, window, cx);
                         this.status = Status::Ready(cluster);
+                        this.refresh(cx);
                         this.reopen(window, cx);
                     }
                     Err(error) => this.status = Status::Failed(error.into()),
@@ -535,6 +542,29 @@ impl ClusterPane {
     /// Loads the page again, or connects again after a failure.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_ready() { self.reopen(window, cx) } else { self.connect(window, cx) }
+    }
+
+    /// Finds new kinds and new permissions while the cluster stays connected.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self._refresh = cx.spawn(async move |this, cx| {
+            while Self::pause(&this, REFRESH, cx).await {
+                let asked = this.update(cx, |this, cx| match &this.status {
+                    Status::Ready(cluster) => Some((cluster.clone(), store(cx).read(cx).settings(&this.entry.id))),
+                    _ => None,
+                });
+                let Ok(Some((cluster, settings))) = asked else { return };
+                // The next try can be better. Until then the old list stays.
+                let Ok(cluster) = run(async move { cluster.refresh(&settings).await }).await else { continue };
+                let cluster = Arc::new(cluster);
+                _ = this.update(cx, |this, cx| {
+                    if let Some(dock) = &this.dock {
+                        dock.update(cx, |dock, _| dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone()));
+                    }
+                    this.status = Status::Ready(cluster);
+                    cx.notify();
+                });
+            }
+        });
     }
 
     pub fn open_shell(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -774,6 +804,11 @@ impl ClusterPane {
             ListEvent::Namespace(name) => {
                 self.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
             }
+            ListEvent::EditBinding(binding) => {
+                if let Some(target) = self.dock.as_ref().and_then(|d| d.read(cx).target(binding)) {
+                    self.create(target.api, Some(binding.clone()), window, cx);
+                }
+            }
             _ => {}
         }
     }
@@ -793,6 +828,7 @@ impl ClusterPane {
         let list = cx.new(|cx| {
             let mut list = ListView::new(kind.title.to_string(), kind.columns.to_vec().into(), layout, window, cx);
             list.filters = filters;
+            list.add = create::is_known(&kind.api.kind).then(|| format!("Create {}", kind.api.kind).into());
             list
         });
         self.show_list(list.clone(), table.clone(), Rows::Kind(kind.api.clone()), window, cx);
@@ -868,6 +904,12 @@ impl ClusterPane {
                     self.show_menu(menu, *at, window, cx);
                 }
             }
+            ListEvent::Add => {
+                if let Rows::Kind(api) = rows {
+                    self.create(api.clone(), None, window, cx);
+                }
+            }
+            ListEvent::EditBinding(_) => {}
             ListEvent::Remove(marked) => {
                 let Some(dock) = self.dock.clone() else { return };
                 match rows {

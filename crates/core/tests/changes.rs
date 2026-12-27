@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use k8r_core::actions::{Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_name};
+use k8r_core::actions::{names, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_name};
 use k8r_core::cli::{self, Cli, Forward};
 use k8r_core::cluster::{Cluster, RUNTIME, connect};
 use k8r_core::edit;
@@ -290,5 +290,33 @@ fn repositories_and_charts() {
         assert!(tool.show("values", "metrics-server/none", newest).await.is_err());
         tool.remove_repository("live-test").await.unwrap();
         assert!(!names().await.contains(&"live-test".to_owned()));
+    });
+}
+
+#[test]
+#[ignore = "changes the kind cluster k8r-test"]
+fn new_objects_and_subjects() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let name = unique_name("live");
+        const RBAC: &str = "rbac.authorization.k8s.io";
+        let account = target(&cluster, "", "ServiceAccount", Some("demo"), &name);
+        account.create(json!({})).await.unwrap();
+        assert!(account.create(json!({})).await.is_err());
+        let all = names(&cluster.client, &account.api, &[]).await.unwrap();
+        assert!(all.contains(&(Some("demo".into()), name.clone())));
+
+        let binding = target(&cluster, RBAC, "RoleBinding", Some("demo"), &name);
+        let user = |name: &str| json!({"kind": "User", "name": name, "apiGroup": RBAC});
+        let role = json!({"apiGroup": RBAC, "kind": "ClusterRole", "name": "view"});
+        binding.create(json!({"roleRef": role, "subjects": [user("a"), user("b")]})).await.unwrap();
+        let first = binding.get().await.unwrap();
+        binding.set_subjects(&first, &[user("b")]).await.unwrap();
+        assert_eq!(binding.get().await.unwrap()["subjects"], json!([user("b")]));
+        // `first` is old now, so this change must not remove the work of somebody else.
+        assert!(binding.set_subjects(&first, &[]).await.is_err());
+        for target in [account, binding] {
+            target.delete(Delete::Normal).await.unwrap();
+        }
     });
 }

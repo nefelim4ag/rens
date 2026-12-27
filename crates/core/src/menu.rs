@@ -18,6 +18,7 @@ pub enum Action {
     NodeShell,
     Cordon(bool),
     Drain,
+    StopDrain,
     Scale,
     Restart,
     Trigger,
@@ -90,7 +91,7 @@ pub fn items(object: &Value) -> Vec<Item> {
             vec![item("open_with", "Scale", Action::Scale), item("autorenew", "Restart", Action::Restart), item("subject", "Logs", Action::Logs(None))]
         }
         "DaemonSet" => vec![item("autorenew", "Restart", Action::Restart), item("subject", "Logs", Action::Logs(None))],
-        "ReplicaSet" => vec![item("open_with", "Scale", Action::Scale)],
+        "ReplicaSet" | "ReplicationController" => vec![item("open_with", "Scale", Action::Scale)],
         kind @ ("CronJob" | "Job") => {
             let suspend = if object.flag("/spec/suspend") {
                 item("play_circle_outline", "Resume", Action::Suspend(false))

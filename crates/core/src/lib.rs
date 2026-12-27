@@ -4,6 +4,7 @@ pub mod actions;
 pub mod chart;
 pub mod cli;
 pub mod cluster;
+pub mod cron;
 pub mod details;
 pub mod edit;
 pub mod error;
@@ -26,5 +27,6 @@ pub mod state;
 pub mod theme;
 pub mod usage;
 pub mod watch;
+pub mod x509;
 
 pub use error::{Error, Result};

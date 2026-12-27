@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use kube::api::{ApiResource, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Api, Client};
 use serde_json::{Value, json};
 
@@ -64,6 +64,19 @@ impl Target {
 
     pub async fn get(&self) -> Result<Value> {
         Ok(timed(self.api().get(&self.name)).await?.value)
+    }
+
+    /// The object without the values of a secret. Their names stay.
+    pub async fn get_without_secrets(&self) -> Result<Value> {
+        let mut object = self.get().await?;
+        if self.api.kind == "Secret" {
+            for field in ["data", "stringData"] {
+                if let Some(values) = object.get_mut(field).and_then(Value::as_object_mut) {
+                    values.values_mut().for_each(|v| *v = Value::Null);
+                }
+            }
+        }
+        Ok(object)
     }
 
     async fn patch(&self, patch: Patch<Value>) -> Result<()> {
@@ -151,6 +164,16 @@ impl Target {
         self.patch(Patch::Merge(json!({ field: data }))).await
     }
 
+    /// Makes a new object: `body` has the fields that its kind needs.
+    pub async fn create(&self, body: Value) -> Result<()> {
+        create(&self.api(), new_object(self, body)).await
+    }
+
+    /// Replaces the subjects of a binding. A change that somebody made after `binding` was read is an error.
+    pub async fn set_subjects(&self, binding: &Value, subjects: &[Value]) -> Result<()> {
+        self.patch(Patch::Merge(json!({"metadata": {"resourceVersion": binding.at("/metadata/resourceVersion")}, "subjects": subjects}))).await
+    }
+
     pub async fn save(&self, save: crate::edit::Save) -> Result<()> {
         match save {
             crate::edit::Save::Patch(patch) => self.patch(Patch::Json(patch)).await,
@@ -160,6 +183,46 @@ impl Target {
             }
         }
     }
+}
+
+fn new_object(target: &Target, mut body: Value) -> Value {
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert("apiVersion".into(), target.api.api_version.as_str().into());
+        fields.insert("kind".into(), target.api.kind.as_str().into());
+        let metadata = fields.entry("metadata").or_insert_with(|| json!({}));
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.insert("name".into(), target.name.as_str().into());
+            metadata.extend(target.namespace.iter().map(|n| ("namespace".to_owned(), n.as_str().into())));
+        }
+    }
+    body
+}
+
+/// The namespace and the name of all objects of a kind. `fallback` is for a user who may not read the whole cluster.
+pub async fn names(client: &Client, resource: &ApiResource, fallback: &[String]) -> Result<Vec<(Option<String>, String)>> {
+    let list = async |namespace: Option<&str>| timed(api(client, resource, namespace).list_metadata(&Default::default())).await;
+    let mut found = match list(None).await {
+        Ok(all) => all.items,
+        Err(error) if fallback.is_empty() => return Err(error),
+        Err(_) => {
+            let mut all = Vec::new();
+            for namespace in fallback {
+                all.extend(list(Some(namespace)).await?.items);
+            }
+            all
+        }
+    };
+    let mut names: Vec<_> = found.drain(..).filter_map(|o| Some((o.metadata.namespace, o.metadata.name?))).collect();
+    names.sort_by(|a, b| crate::model::natural(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(names)
+}
+
+/// The names of the secrets with the tokens of a service account.
+pub async fn token_secrets(client: &Client, secrets: &ApiResource, namespace: &str, account: &str) -> Result<Vec<String>> {
+    let params = ListParams::default().fields("type=kubernetes.io/service-account-token");
+    let list = timed(api(client, secrets, Some(namespace)).list_metadata(&params)).await?;
+    let is_own = |o: &PartialObjectMeta<Object>| o.metadata.annotations.as_ref().and_then(|a| a.get("kubernetes.io/service-account.name")).is_some_and(|n| n == account);
+    Ok(list.items.into_iter().filter(is_own).filter_map(|o| o.metadata.name).collect())
 }
 
 async fn create(api: &Api<Object>, object: Value) -> Result<()> {

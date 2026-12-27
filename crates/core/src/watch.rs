@@ -315,7 +315,7 @@ fn describe(error: watcher::Error) -> String {
 pub fn object(client: Client, resource: ApiResource, namespace: Option<String>, name: String) -> Subscription<Result<Option<Value>, String>> {
     subscribe(|mut out| async move {
         let objects = api(&client, &resource, namespace.as_deref());
-        let mut stream = kube::runtime::watcher::watch_object(objects, &name).default_backoff().boxed();
+        let mut stream = kube::runtime::watcher::watch_object(objects, &name.replace('\\', "\\\\").replace(',', "\\,").replace('=', "\\=")).default_backoff().boxed();
         while let Some(next) = stream.next().await {
             let next = next.map_err(describe).map(|object| {
                 object.map(|o| {

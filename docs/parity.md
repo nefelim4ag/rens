@@ -64,14 +64,14 @@
 
 ## Панель подробностей
 
-- [~] certificate-signing-request-details
+- [x] certificate-signing-request-details
 - [~] config-map-details
-- [~] cronjob-details
+- [x] cronjob-details
 - [~] daemonset-details
 - [x] deployment-details
 - [~] details
-- [~] details-images
-- [~] details-resources
+- [x] details-images
+- [x] details-resources
 - [~] endpoint-details
 - [~] endpoint-slice-details
 - [~] event-details
@@ -96,7 +96,7 @@
 - [x] pod-details-containers
 - [~] pod-details-ephemeral-containers
 - [~] pod-details-init-containers
-- [~] pod-details-list
+- [x] pod-details-list
 - [~] pod-details-resources
 - [~] pod-details-secrets
 - [~] pod-details-statuses
@@ -131,19 +131,12 @@
 - [~] vpa-details
 - [x] weblink-details.injectable
 
-Не сделано в панелях:
-
-- Содержимое сертификатов X.509 в TLS Secret и CSR.
-- Расписание CronJob словами.
-- Токены ServiceAccount.
-- Значения ConfigMap в переменных окружения и ключи `envFrom`. Панель показывает ссылку.
-- Элементы управления: ползунок реплик, правка привязок.
-- Полосы загрузки в таблице подов панели Node. Там стоят числа.
-
 Отличия:
 
 - `MemoryPressure`, `DiskPressure`, `PIDPressure` и `NetworkUnavailable` со статусом `False` имеют нейтральный бейдж. Freelens красит их как ошибку.
 - Secret не показывает Last Applied Configuration, потому что там могут быть открытые значения.
+- Значения ConfigMap в переменных окружения читаются один раз, когда открывается панель.
+- Replication Controller масштабируется из меню в том же окне, что и Deployment. В Freelens ползунок стоит в самой панели.
 - `resourceFieldRef` учитывает делитель так же, как kubelet.
 
 ## Действия над объектами
@@ -156,14 +149,16 @@
 - [x] Pod: Shell, Attach, Logs, Debug
 - [x] Workload: Logs, Scale, Restart
 - [-] Deployment: Rollback. В Freelens 2.2.0 этого действия нет, есть только откат релиза Helm (M4)
-- [x] ReplicaSet: Scale
+- [x] ReplicaSet, ReplicationController: Scale
 - [x] Job: Logs, Suspend, Resume
 - [x] CronJob: Trigger, Suspend, Resume
-- [~] Node: Shell, Cordon, Uncordon, Drain. Нет «Stop draining»: чтобы остановить drain, закройте его вкладку
+- [x] Node: Shell, Cordon, Uncordon, Drain, Stop draining. Остановка проверена с поддельным kubectl
 - [x] ServiceAccount: Kubeconfig. Нужен секрет с токеном, как в Freelens. `current-context` указывает на существующий контекст, в Freelens нет
 - [x] IngressClass: Set as default
 - [x] Service/Pod port: Start, Stop, Open port-forward. Открытие браузера не проверено
 - [x] Secret: показ и правка значений
+- [~] Кнопка «+» над списком создаёт Namespace, Secret, ResourceQuota, ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding. На экране созданы Namespace, ResourceQuota и RoleBinding, живым тестом ServiceAccount и RoleBinding
+- [x] RoleBinding, ClusterRoleBinding: добавление и удаление субъектов
 - [x] ConfigMap: правка значений. Значения больше 50 000 байт и двоичные только для чтения
 
 ## Dock
@@ -296,6 +291,7 @@
 - [x] Избранное и Favorites Overview
 - [x] Поиск по сайдбару и порядок пунктов
 - [x] Фильтр namespace
+- [x] Права и новые CRD перечитываются каждые 15 минут. Freelens показывает новый CRD сразу
 - [x] История вперёд/назад
 - [~] Уведомления
 - [x] Обзор кластера

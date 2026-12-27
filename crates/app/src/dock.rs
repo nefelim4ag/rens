@@ -10,7 +10,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use k8r_core::cli::Cli;
 use k8r_core::cluster::Cluster;
-use k8r_core::files;
+use k8r_core::{files, json::Json as _, menu};
+use serde_json::Value;
 use k8r_core::http::set_proxy;
 use k8r_core::kubeconfig::Entry;
 use k8r_core::shell_env::Env;
@@ -73,6 +74,10 @@ pub struct Dock {
     /// The menu of a tab was opened.
     tab_menu: bool,
     focus: FocusHandle,
+}
+
+pub fn drain_title(node: &str) -> String {
+    format!("Drain: {node}")
 }
 
 struct ResizeDock;
@@ -175,6 +180,27 @@ impl Dock {
     }
 
     /// Opens a tab for a program. `stay` keeps the tab after a success too, so the user can read the output.
+    fn drain(&self, node: &str) -> Option<u64> {
+        let title = drain_title(node);
+        self.tabs.iter().find(|t| t.title == title && t.note.is_none()).map(|t| t.id)
+    }
+
+    /// The menu of an object. A node that is draining here gets another item.
+    pub fn items(&self, object: &Value) -> Vec<menu::Item> {
+        let mut items = menu::items(object);
+        if object.str("/kind") == "Node" && self.drain(object.str("/metadata/name")).is_some() {
+            let drain = items.iter_mut().filter(|i| i.action == menu::Action::Drain);
+            drain.for_each(|i| (i.icon, i.title, i.action) = ("stop_circle", "Stop draining", menu::Action::StopDrain));
+        }
+        items
+    }
+
+    pub fn stop_drain(&mut self, node: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.drain(node) {
+            self.close(id, Close::One, window, cx);
+        }
+    }
+
     pub fn open_terminal(&mut self, title: String, note: &'static str, stay: bool, start: Start, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.add(None, title, "terminal", Body::Waiting(note.into()), cx);
         let task = cx.spawn_in(window, async move |this, cx| {

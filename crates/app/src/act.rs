@@ -35,7 +35,9 @@ type Confirmed = Box<dyn Fn(&mut Dock, &mut Window, &mut Context<Dock>)>;
 pub fn popup(dock: &Entity<Dock>, object: Value, window: &mut Window, cx: &mut App) -> Entity<PopupMenu> {
     let (dock, object) = (dock.downgrade(), Arc::new(object));
     PopupMenu::build(window, cx, move |mut menu, window, cx| {
-        for item in menu::items(&object) {
+        // The cluster can be disconnected while the menu opens.
+        let items = dock.upgrade().map(|dock| dock.read(cx).items(&object)).unwrap_or_default();
+        for item in items {
             if item.containers.len() < 2 {
                 menu = menu.item(ui::menu_item(item.icon, item.title).on_click(act(&dock, &object, item.action)));
                 continue;
@@ -123,9 +125,10 @@ impl Dock {
             Action::Drain => {
                 self.confirm(format!("Are you sure you want to drain {name}?"), "Drain Node", window, cx, move |dock, window, cx| {
                     let start = dock.kubectl(menu::drain(&name), None, cx);
-                    dock.open_terminal(format!("Drain: {name}"), "Starting ...", true, start, window, cx);
+                    dock.open_terminal(crate::dock::drain_title(&name), "Starting ...", true, start, window, cx);
                 });
             }
+            Action::StopDrain => self.stop_drain(&name, window, cx),
             Action::Restart => {
                 let text = format!("Are you sure you want to restart {} {name}?", if kind == "Deployment" { "deployment" } else { &kind });
                 self.confirm(text, "Restart", window, cx, move |dock, window, cx| {
@@ -193,7 +196,7 @@ impl Dock {
     }
 
     /// Sends a change to the cluster. The lists show its result, and a message shows an error.
-    fn change(&self, work: impl Future<Output = Result<()>> + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn change(&self, work: impl Future<Output = Result<()>> + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
         let work = run(work);
         cx.spawn_in(window, async move |this, cx| {
             if let Err(error) = work.await {

@@ -1,6 +1,6 @@
 //! The panel with the details of one object. It draws `k8r_core::details` and knows no kinds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,11 +14,11 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::run;
+use k8r_core::actions::{Target, run, token_secrets};
 use k8r_core::cluster::{ApiResource, Cluster};
 use k8r_core::details::{self, Detail, Part, Port, Related};
 use k8r_core::kinds::Kind;
-use k8r_core::model::{ObjectRef, Row, Tone};
+use k8r_core::model::{Cell, Meter, ObjectRef, Row, Tone};
 use k8r_core::overview::fill_pod;
 use k8r_core::prometheus::Prometheus;
 use k8r_core::usage::{self, Usages};
@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::act::container_item;
 use crate::dock::Dock;
 use crate::forwards;
-use crate::list::{ListEvent, brick, now, render_cell};
+use crate::list::{ListEvent, brick, now, render_cell, render_meter, round_button};
 use crate::metrics::{self, Charts, Feed};
 use crate::store::store;
 use crate::theme::{pal, tone};
@@ -63,6 +63,16 @@ pub struct Drawer {
     open: HashSet<String>,
     /// Lists of related objects, in the order of the panel. The last one has the events.
     related: Vec<RelatedList>,
+    /// Config maps and secrets that the panel shows values of. Secrets are here without their values.
+    found: HashMap<ObjectRef, Value>,
+    /// The requests for `found` that were sent.
+    asked: HashSet<ObjectRef>,
+    /// The secrets with the tokens of a service account. `None`: not asked yet.
+    tokens: Option<Vec<String>>,
+    /// Values of secrets that the user opened.
+    revealed: HashMap<(ObjectRef, String), String>,
+    /// The marked subjects of a role binding, by their place.
+    marked: BTreeSet<usize>,
     source: Arc<Prometheus>,
     /// The id of the cluster in the settings.
     cluster_id: String,
@@ -122,6 +132,11 @@ impl Drawer {
             details: Rc::default(),
             open: HashSet::new(),
             related: Vec::new(),
+            found: HashMap::new(),
+            asked: HashSet::new(),
+            tokens: None,
+            revealed: HashMap::new(),
+            marked: BTreeSet::new(),
             source,
             cluster_id,
             charts: Vec::new(),
@@ -140,12 +155,17 @@ impl Drawer {
         match update {
             Ok(Some(object)) => {
                 self.uid = object.str("/metadata/uid").to_owned();
+                // The places belong to the old list.
+                if self.object.at("/subjects") != object.at("/subjects") {
+                    self.marked.clear();
+                }
                 self.details = Rc::new(details::of(&object));
                 self.object = Rc::new(object);
                 self.note = None;
                 self.fill_fields(window, cx);
                 self.follow_related(cx);
                 self.follow_metrics(cx);
+                self.find_sources(cx);
             }
             // The last known state stays on the screen.
             Ok(None) => self.note = Some(format!("{} {} does not exist now.", self.target.kind, self.target.name).into()),
@@ -178,6 +198,85 @@ impl Drawer {
             };
             self.fields.insert(key, field);
         }
+    }
+
+    /// Gets the objects that the panel shows values of.
+    /// shortcut: each one is read once, watch them if users need their changes in an open panel.
+    fn find_sources(&mut self, cx: &mut Context<Self>) {
+        let mut wanted = Vec::new();
+        for detail in self.details.iter() {
+            match detail {
+                Detail::Item(_, parts) => wanted.extend(parts.iter().filter_map(|p| match p {
+                    // One value of a secret is read when the user asks for it.
+                    Part::Value(s) if s.key.is_none() || &*s.object.kind == "ConfigMap" => Some(s.object.clone()),
+                    _ => None,
+                })),
+                Detail::Mounted(secret) => wanted.push(secret.clone()),
+                Detail::Tokens(account) if self.tokens.is_none() => {
+                    self.tokens = Some(Vec::new());
+                    let (Some(api), Some(namespace)) = (self.cluster.api("v1", "Secret").cloned(), self.target.namespace.clone()) else { continue };
+                    let (client, account) = (self.cluster.client.clone(), account.clone());
+                    let work = run(async move { token_secrets(&client, &api, &namespace, &account).await });
+                    cx.spawn(async move |this, cx| {
+                        // A user who may not list secrets sees no tokens.
+                        let names = work.await.unwrap_or_default();
+                        // The panel can be closed before the answer comes.
+                        _ = this.update(cx, |this, cx| {
+                            this.tokens = Some(names);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                _ => {}
+            }
+        }
+        wanted.retain(|object| self.asked.insert(object.clone()));
+        for object in wanted {
+            let Some(target) = self.source(&object) else { continue };
+            let work = run(async move { target.get_without_secrets().await });
+            cx.spawn(async move |this, cx| {
+                // Without the object the panel shows its name.
+                let Ok(value) = work.await else { return };
+                _ = this.update(cx, |this, cx| {
+                    this.found.insert(object, value);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn source(&self, object: &ObjectRef) -> Option<Target> {
+        let api = self.cluster.api(&object.api_version, &object.kind)?.clone();
+        Some(Target { client: self.cluster.client.clone(), api, namespace: object.namespace.as_deref().map(Into::into), name: object.name.to_string() })
+    }
+
+    /// Shows or hides one value of a secret.
+    fn reveal(&mut self, secret: ObjectRef, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let place = (secret, key);
+        cx.notify();
+        if self.revealed.remove(&place).is_some() {
+            return;
+        }
+        let Some(target) = self.source(&place.0) else { return };
+        let work = run(async move { target.get().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            // The panel can be closed before the answer comes.
+            _ = this.update_in(cx, |this, window, cx| {
+                let value = result.map_err(|e| e.to_string()).and_then(|object| {
+                    let base64 = object.at("/data").get(&place.1).and_then(Value::as_str).ok_or_else(|| format!("The secret {} has no value {}.", place.0.name, place.1))?;
+                    Ok(details::decode(base64).unwrap_or_else(|| base64.to_owned()))
+                });
+                match value {
+                    Ok(value) => _ = this.revealed.insert(place, value),
+                    Err(error) => window.push_notification(Notification::error(error), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn changed_fields(&self, cx: &App) -> Vec<(String, String)> {
@@ -400,6 +499,23 @@ impl Drawer {
                     )
                     .into_any_element()
             }
+            Detail::Tokens(_) => {
+                let secrets = self.tokens.iter().flatten().map(|name| details::link("v1", "Secret", self.target.namespace.as_deref(), name));
+                let parts: Vec<_> = secrets.flat_map(|link| [link, Part::LineBreak]).collect();
+                if parts.is_empty() { Empty.into_any_element() } else { item("Tokens", self.render_parts(&parts, &id, now, cx), cx).into_any_element() }
+            }
+            Detail::Mounted(secret) => {
+                let unknown = || "<unknown>".into_any_element();
+                let found = self.found.get(secret);
+                let text = |value: &str| if value.is_empty() { unknown() } else { value.to_owned().into_any_element() };
+                let name = self.render_parts(&[Part::Link(secret.name.to_string(), secret.clone())], &id, now, cx);
+                let value = found.map_or_else(unknown, |_| self.render_secret(secret, "token", None, &id, cx));
+                let created = text(&found.and_then(|s| s.time("/metadata/creationTimestamp")).map(format::local_time).unwrap_or_default());
+                let kind = text(found.map(|s| s.str("/type")).unwrap_or_default());
+                let lines = [("Name", name), ("Value", value), ("Created at", created), ("Type", kind)];
+                div().pb(px(16.)).children(lines.map(|(title, value)| item(title, value, cx))).into_any_element()
+            }
+            Detail::Subjects(rows) => self.render_subjects(rows, &id, now, cx),
             Detail::Related(query) => self.render_related(query, now, cx),
             Detail::Metrics(metrics) => self.charts.iter().find(|c| c.read(cx).metrics == *metrics).cloned().map_or_else(|| Empty.into_any_element(), IntoElement::into_any_element),
             Detail::Fold(title, inner) => {
@@ -427,6 +543,40 @@ impl Drawer {
                     .when(shown, |el| el.children(self.render_details(inner, &id, now, cx)))
                     .into_any_element()
             }
+        }
+    }
+
+    /// The value of a secret, or `label` while the user has not opened it.
+    fn render_secret(&self, secret: &ObjectRef, key: &str, label: Option<AnyElement>, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.revealed.get(&(secret.clone(), key.to_owned()));
+        let (icon, tip) = if shown.is_some() { ("visibility_off", "Hide") } else { ("visibility", "Show") };
+        let (target, name) = (secret.clone(), key.to_owned());
+        let button = ui::icon_button(SharedString::from(format!("{id}/{key}/show")), icon, tip, ui::ICON_SMALL, cx)
+            .on_click(cx.listener(move |this, _, window, cx| this.reveal(target.clone(), name.clone(), window, cx)))
+            .test_support();
+        let text = shown.map_or_else(|| label.unwrap_or_else(|| "•".repeat(12).into_any_element()), |value| value.clone().into_any_element());
+        div().max_w_full().flex().items_center().gap(px(8.)).child(div().min_w_0().child(text)).child(button).into_any_element()
+    }
+
+    fn render_value(&self, source: &details::Source, id: SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let is_secret = &*source.object.kind == "Secret";
+        let values = self.found.get(&source.object).map(|o| o.at("/data"));
+        let target = source.object.clone();
+        let link = link(id.clone(), source.label.clone(), pal(cx).primary).on_click(cx.listener(move |_, _, _, cx| cx.emit(ListEvent::Follow(target.clone())))).test_support().into_any_element();
+        let Some(key) = &source.key else {
+            // All values, each on a line of its own.
+            let lines: Vec<_> = values.into_iter().flat_map(|v| v.pairs("")).map(|(key, value)| {
+                let value = if is_secret { self.render_secret(&source.object, key, None, &id, cx) } else { value.str("").to_owned().into_any_element() };
+                div().flex().gap(px(8.)).child(format!("{}{key} : ", source.prefix)).child(div().min_w_0().child(value)).into_any_element()
+            }).collect();
+            return if lines.is_empty() { link } else { div().w_full().flex().flex_col().gap(px(4.)).children(lines).into_any_element() };
+        };
+        if is_secret {
+            return self.render_secret(&source.object, key, Some(link), &id, cx);
+        }
+        match values.and_then(|v| v.get(key)).and_then(Value::as_str) {
+            Some(value) => div().max_w_full().child(value.to_owned()).into_any_element(),
+            None => link,
         }
     }
 
@@ -466,6 +616,13 @@ impl Drawer {
                     link(key, url.clone(), p.primary).on_click(move |_, _, cx| cx.open_url(&target)).into_any_element()
                 }
                 Part::Time(at) => div().child(format!("{} ago ({})", format::age(now - at), format::local_time(*at))).into_any_element(),
+                Part::Expiry(at) => {
+                    let left = at - now;
+                    let color = if left <= 0 { p.color_error } else if left <= 30 * 86400 { p.color_warning } else { p.text_color_primary };
+                    let text = if left <= 0 { format!("{} ago", format::age(-left)) } else { format!("in {}", format::age(left)) };
+                    div().text_color(color).child(format!("{text} ({})", format::local_time(*at))).into_any_element()
+                }
+                Part::Value(source) => self.render_value(source, key, cx),
                 Part::Port(port) => self.render_port(port, key, cx),
                 Part::LineBreak => div().w_full().into_any_element(),
             }
@@ -531,7 +688,7 @@ impl Drawer {
             }
         };
         let mut out = Vec::new();
-        for item in menu::items(&self.object) {
+        for item in self.dock.read(cx).items(&self.object) {
             let id = SharedString::from(format!("act-{}", item.title));
             if item.containers.len() < 2 {
                 out.push(action(id, item.icon, item.title).on_click(act(item.action)).test_support().into_any_element());
@@ -549,6 +706,65 @@ impl Drawer {
             out.push(menu.into_any_element());
         }
         out
+    }
+
+    fn render_subjects(&self, rows: &[[Vec<Part>; 3]], id: &str, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let line = |mark: AnyElement, cells: Vec<AnyElement>| {
+            div().flex().items_center().child(div().flex_none().w(px(36.)).px(px(8.)).child(mark)).children(cells.into_iter().map(|c| div().flex_1().min_w_0().p(px(8.)).child(c)))
+        };
+        let head = line(Empty.into_any_element(), ["Type", "Name", "Namespace"].map(IntoElement::into_any_element).into());
+        let mut table = div().child(head.text_color(p.table_header_color).border_b_1().border_color(p.border_faint_color));
+        for (ix, row) in rows.iter().enumerate() {
+            let is_marked = self.marked.contains(&ix);
+            let cells = row.iter().enumerate().map(|(c, parts)| self.render_parts(parts, &format!("{id}/{ix}/{c}"), now, cx)).collect();
+            table = table.child(
+                line(ui::checkbox(is_marked, p.text_color_primary).into_any_element(), cells)
+                    .id(("subject", ix))
+                    .cursor_pointer()
+                    .role(Role::CheckBox)
+                    .aria_label(SharedString::from(format!("Subject {}", ix + 1)))
+                    .when(is_marked, |el| el.bg(p.table_bgc_selected))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.marked.remove(&ix) {
+                            this.marked.insert(ix);
+                        }
+                        cx.notify();
+                    }))
+                    .test_support(),
+            );
+        }
+        let remove = (!self.marked.is_empty()).then(|| {
+            round_button("remove-subjects", "remove", "Remove the selected bindings", p.color_error).on_click(cx.listener(|this, _, window, cx| this.remove_subjects(window, cx))).test_support()
+        });
+        let edit = round_button("edit-subjects", "add", "Edit the bindings", p.primary).on_click(cx.listener(|this, _, _, cx| cx.emit(ListEvent::EditBinding(this.object.clone())))).test_support();
+        table.child(div().flex().justify_end().gap(px(8.)).py(px(12.)).children(remove).child(edit)).into_any_element()
+    }
+
+    fn remove_subjects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.dock.read(cx).target(&self.object) else { return };
+        let left: Vec<_> = self.object.list("/subjects").iter().enumerate().filter(|(ix, _)| !self.marked.contains(ix)).map(|(_, s)| s.clone()).collect();
+        let text = format!("Remove the selected bindings ({}) of {}?", self.marked.len(), target.name);
+        let object = self.object.clone();
+        self.dock.update(cx, |dock, cx| {
+            dock.confirm(text, "Remove", window, cx, move |dock, window, cx| {
+                let (target, object, left) = (target.clone(), (*object).clone(), left.clone());
+                dock.change(async move { target.set_subjects(&object, &left).await }, window, cx);
+            });
+        });
+    }
+
+    /// What a pod uses of its node, as a bar.
+    fn share_of_node(&self, column: &str, value: &Cell, cx: &App) -> Option<AnyElement> {
+        let (id, name, path) = match column {
+            "cpuUsage" => ("cpu", "CPU", "/status/capacity/cpu"),
+            "memoryUsage" => ("memory", "Memory", "/status/capacity/memory"),
+            _ => return None,
+        };
+        let (Cell::Number(used, text), true) = (value, &*self.target.kind == "Node") else { return None };
+        let max = format::quantity(self.object.str(path)).filter(|max| *max > 0. && *used >= 0.)?;
+        let meter = Meter { used: Some(*used), max, text: (&**text).into(), tip: format!("{name}: {:.0}%", (used * 100. / max).ceil()).into(), ..Meter::default() };
+        Some(render_meter(id, &meter, cx))
     }
 
     fn render_related(&self, query: &Related, now: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -594,7 +810,10 @@ impl Drawer {
                     // The text of an event is what the user came to read, so it is not cut.
                     let content = match value {
                         k8r_core::model::Cell::Text(text) if is_event => div().child(SharedString::from(text.clone())).into_any_element(),
-                        _ => render_cell(*ix, value, now, cx),
+                        _ => match list.kind.columns.get(*ix).and_then(|c| self.share_of_node(&c.id, value, cx)) {
+                            Some(bar) => bar,
+                            None => render_cell(*ix, value, now, cx),
+                        },
                     };
                     Some(cell(*ix).child(content))
                 })

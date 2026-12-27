@@ -47,6 +47,7 @@ pub struct Cluster {
     pub kinds: Vec<Arc<Kind>>,
     /// Custom resources by group. Their columns are known only after `custom_kind`.
     pub custom: Vec<CustomResource>,
+    context_namespace: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +90,11 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
     let version = timed(client.apiserver_version()).await?.git_version;
 
     progress("Checking permissions ...");
+    load(client, version, settings, &context_namespace).await
+}
+
+/// Reads what the cluster has and what the user may do.
+async fn load(client: Client, version: String, settings: &ClusterSettings, context_namespace: &str) -> Result<Cluster> {
     let namespaces = async {
         if !settings.accessible_namespaces.is_empty() {
             return (settings.accessible_namespaces.clone(), true);
@@ -96,7 +102,7 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
         match timed(Api::<PartialObjectMeta<Namespace>>::all(client.clone()).list_metadata(&ListParams::default())).await {
             Ok(list) => (list.iter().map(ResourceExt::name_any).collect(), false),
             // `default` here means that the context names no namespace.
-            Err(_) if context_namespace != "default" => (vec![context_namespace.clone()], true),
+            Err(_) if context_namespace != "default" => (vec![context_namespace.to_owned()], true),
             Err(_) => (Vec::new(), true),
         }
     };
@@ -116,7 +122,7 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
     };
     let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect()).unwrap_or_default();
     let (kinds, custom) = visible(&discovery, &rules, &crds);
-    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom })
+    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, context_namespace: context_namespace.to_owned() })
 }
 
 /// The API server answers these requests at once, so a slow one means a dead connection.
@@ -221,6 +227,12 @@ fn visible(discovery: &Discovery, rules: &Rules, crds: &HashSet<String>) -> (Vec
 }
 
 impl Cluster {
+    /// The cluster as it is now, through the same connection.
+    pub async fn refresh(&self, settings: &ClusterSettings) -> Result<Self> {
+        let version = timed(self.client.apiserver_version()).await?.git_version;
+        load(self.client.clone(), version, settings, &self.context_namespace).await
+    }
+
     /// The API of an object, when the cluster has it and the user may list it.
     pub fn api(&self, api_version: &str, kind: &str) -> Option<&ApiResource> {
         let group = crate::kinds::group_of(api_version);

@@ -22,7 +22,8 @@ pub fn config_map(c: &Value) -> Vec<Detail> {
 pub fn secret(s: &Value) -> Vec<Detail> {
     let mut data = s.pairs("/data").map(|(key, value)| Detail::SecretValue { key: key.clone(), base64: text(value) }).peekable();
     let title = data.peek().map(|_| Detail::Title("Data".into()));
-    [field("Type", s, "/type")].into_iter().chain(title).chain(data).collect()
+    let certificates = super::access::certificates(s.pairs("/data").map(|(key, value)| (key.as_str(), value.str(""))));
+    [field("Type", s, "/type")].into_iter().chain(certificates).chain(title).chain(data).collect()
 }
 
 pub fn resource_quota(q: &Value) -> Vec<Detail> {

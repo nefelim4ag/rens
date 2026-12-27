@@ -40,6 +40,10 @@ pub enum ListEvent {
     Layout,
     /// The user asks for the menu of a row, at this place of the window.
     Menu(Arc<Row>, Point<Pixels>),
+    /// Make a new object of this kind.
+    Add,
+    /// Change the subjects of this role binding.
+    EditBinding(Rc<serde_json::Value>),
     /// Delete the marked rows.
     Remove(Vec<Arc<Row>>),
 }
@@ -65,6 +69,8 @@ pub struct ListView {
     pub icons: Option<Entity<Icons>>,
     /// The rows have marks and a menu.
     pub acts: bool,
+    /// The user can make a new object here. The text is the tip of the button.
+    pub add: Option<SharedString>,
     selected: HashSet<Arc<str>>,
     open: Option<Arc<str>>,
     loaded: bool,
@@ -100,6 +106,7 @@ impl ListView {
             layout,
             compact: None,
             icons: None,
+            add: None,
             acts: true,
             selected: HashSet::new(),
             open: None,
@@ -416,34 +423,15 @@ impl ListView {
         )
     }
 
-    /// The round button over the list, while rows are marked.
-    fn render_remove(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// The round buttons over the list. The one that deletes is there while rows are marked.
+    fn render_buttons(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let count = self.marked().count();
-        let tip = SharedString::from(format!("Remove selected items ({count})"));
-        (count > 0).then(|| {
-            div()
-                .id("remove-selected")
-                .absolute()
-                .right(px(24.))
-                .bottom(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(40.))
-                .rounded_full()
-                .bg(pal(cx).color_error)
-                .text_color(white())
-                .shadow_lg()
-                .cursor_pointer()
-                .role(Role::Button)
-                .aria_label(tip.clone())
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.emit(ListEvent::Remove(this.marked().cloned().collect()));
-                }))
-                .child(ui::material("remove", ui::ICON))
-                .test_support()
-        })
+        let remove = (count > 0).then(|| {
+            let tip = format!("Remove selected items ({count})");
+            round_button("remove-selected", "remove", tip, pal(cx).color_error).on_click(cx.listener(|this, _, _, cx| cx.emit(ListEvent::Remove(this.marked().cloned().collect())))).test_support()
+        });
+        let add = self.add.clone().map(|tip| round_button("add-item", "add", tip, pal(cx).primary).on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::Add))).test_support());
+        (remove.is_some() || add.is_some()).then(|| div().absolute().right(px(24.)).bottom(px(24.)).flex().gap(px(8.)).children(remove).children(add))
     }
 
     fn render_info(&self) -> String {
@@ -454,6 +442,25 @@ impl ListView {
             (true, _) => format!("{all} items"),
         }
     }
+}
+
+pub fn round_button(id: &'static str, icon: &'static str, tip: impl Into<SharedString>, color: Hsla) -> Stateful<Div> {
+    let tip = tip.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(40.))
+        .rounded_full()
+        .bg(color)
+        .text_color(white())
+        .shadow_lg()
+        .cursor_pointer()
+        .role(Role::Button)
+        .aria_label(tip.clone())
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+        .child(ui::material(icon, ui::ICON))
 }
 
 /// Seconds since the epoch.
@@ -503,7 +510,7 @@ pub fn render_cell<V: EventEmitter<ListEvent>>(ix: usize, cell: &Cell, now: i64,
 }
 
 /// A bar of what is in use, with what is asked for behind it, over the text.
-fn render_meter(id: &str, meter: &Meter, cx: &App) -> AnyElement {
+pub fn render_meter(id: &str, meter: &Meter, cx: &App) -> AnyElement {
     let p = pal(cx);
     let color = match id {
         "cpu" => p.blue,
@@ -595,6 +602,6 @@ impl Render for ListView {
                 .flex_1()
                 .min_h_0(),
             )
-            .children(self.render_remove(cx))
+            .children(self.render_buttons(cx))
     }
 }

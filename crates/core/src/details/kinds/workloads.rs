@@ -4,7 +4,7 @@ use super::{
     all, badge_list, conditions, duration, field, filled, from_cell, if_filled, if_present, linked, lines, named, namespace, pair, placement, pod_columns,
     query, selector_badges, tip,
 };
-use crate::details::{metrics, Detail, Part, Port, Related, badges, item, link, plain};
+use crate::details::{metrics, Detail, Part, Port, Related, Source, badges, item, link, plain};
 use crate::format;
 use crate::json::{Json, printer_column, text};
 use crate::kinds::cells;
@@ -230,8 +230,8 @@ pub fn job(j: &Value) -> Vec<Detail> {
 pub fn cron_job(c: &Value) -> Vec<Detail> {
     let spec = c.at("/spec");
     let schedule = spec.str("/schedule").split_whitespace().collect::<Vec<_>>().join(" ");
-    let never = if cells::never_runs(&schedule) { " (never ran)" } else { "" };
-    let mut out = vec![item("Schedule", plain(format!("{schedule}{never}"))), field("Timezone", spec, "/timeZone")];
+    let never = if cells::never_runs(&schedule) { ", never ran" } else { "" };
+    let mut out = vec![item("Schedule", plain(format!("{schedule} ({}{never})", crate::cron::describe(&schedule)))), field("Timezone", spec, "/timeZone")];
     out.extend(seconds_if_filled("Starting Deadline Seconds", spec, "/startingDeadlineSeconds"));
     out.extend(if_filled("Concurrency Policy", spec, "/concurrencyPolicy"));
     out.push(item("Resumed", vec![Part::Bool(!spec.flag("/suspend"))]));
@@ -523,9 +523,9 @@ fn environment(pod: &Value, container: &Value) -> Vec<Part> {
         } else if !resource.is_null() {
             Part::Text(resource_value(pod, container, resource))
         } else if filled(secret.at("/name")) {
-            reference("Secret", own, secret.str("/name"), format!("secret({})[{}]", secret.str("/name"), secret.str("/key")))
+            reference("Secret", own, secret.str("/name"), Some(secret.str("/key")), "")
         } else if filled(config.at("/name")) {
-            reference("ConfigMap", own, config.str("/name"), format!("configMapKeyRef({})[{}]", config.str("/name"), config.str("/key")))
+            reference("ConfigMap", own, config.str("/name"), Some(config.str("/key")), "")
         } else {
             Part::Text(String::new())
         };
@@ -534,14 +534,19 @@ fn environment(pod: &Value, container: &Value) -> Vec<Part> {
     let sources = container.list("/envFrom").iter().filter_map(|from| {
         let (kind, name) = [("ConfigMap", "/configMapRef/name"), ("Secret", "/secretRef/name")].into_iter().find(|(_, path)| filled(from.at(path)))?;
         let name = from.str(name);
-        Some(vec![Part::Text(format!("{}* : ", from.str("/prefix"))), reference(kind, own, name, format!("{kind}({name})"))])
+        Some(vec![reference(kind, own, name, None, from.str("/prefix"))])
     });
     lines(variables.chain(sources))
 }
 
-fn reference(kind: &str, namespace: Option<&str>, name: &str, label: String) -> Part {
+fn reference(kind: &str, namespace: Option<&str>, name: &str, key: Option<&str>, prefix: &str) -> Part {
+    let label = match key {
+        Some(key) if kind == "Secret" => format!("secret({name})[{key}]"),
+        Some(key) => format!("configMapKeyRef({name})[{key}]"),
+        None => format!("{prefix}* : {kind}({name})"),
+    };
     match link("v1", kind, namespace, name) {
-        Part::Link(_, target) => Part::Link(label, target),
+        Part::Link(_, object) => Part::Value(Source { object, key: key.map(Into::into), prefix: prefix.into(), label }),
         other => other,
     }
 }

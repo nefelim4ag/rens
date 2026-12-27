@@ -64,7 +64,7 @@ impl Icons {
     }
 }
 
-fn small(bytes: &[u8], size: u32) -> Option<RenderImage> {
+pub fn small(bytes: &[u8], size: u32) -> Option<RenderImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = Limits::default();
     (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(8192), Some(8192), Some(256 << 20));

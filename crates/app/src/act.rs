@@ -229,7 +229,7 @@ impl Dock {
         let cli = self.cli(cx);
         let start = cx.spawn(async move |_, _| {
             let cli = cli.await?;
-            let shell = run(async move { NodeShell::start(&node, settings.node_shell_image.trim(), settings.image_pull_secret.trim()).await }).await.map_err(|e| e.to_string())?;
+            let shell = run(async move { NodeShell::start(&node, [settings.node_shell_image.trim(), settings.node_shell_windows_image.trim()], settings.image_pull_secret.trim()).await }).await.map_err(|e| e.to_string())?;
             let args = ["attach", "-q", "-i", "-t", "-n", NODE_SHELL_NAMESPACE, &shell.name].map(ToOwned::to_owned).to_vec();
             Ok((program(&cli, args), Keep { _files: Some(Box::new((shell, cli))), hang_up: None }))
         });

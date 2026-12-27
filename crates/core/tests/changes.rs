@@ -183,7 +183,7 @@ fn cron_job_and_node() {
         assert_eq!(node.get().await.unwrap()["spec"]["unschedulable"], true);
         node.cordon(false).await.unwrap();
         assert_ne!(node.get().await.unwrap()["spec"]["unschedulable"], true);
-        let shell = NodeShell::start(&node, "docker.io/library/busybox:1.37", "").await.unwrap();
+        let shell = NodeShell::start(&node, ["docker.io/library/busybox:1.37", ""], "").await.unwrap();
         let pod = target(&cluster, "", "Pod", Some(NODE_SHELL_NAMESPACE), &shell.name);
         assert_eq!(pod.get().await.unwrap()["status"]["phase"], "Running");
         drop(shell);

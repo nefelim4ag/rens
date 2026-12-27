@@ -170,7 +170,7 @@ fn accent(p: &mut Preferences, variant: Variant) -> &mut String {
     if variant == Variant::Dark { &mut p.accent_color_dark } else { &mut p.accent_color_light }
 }
 
-fn hex(color: Hsla) -> String {
+pub fn hex(color: Hsla) -> String {
     let c = Rgba::from(color);
     let [r, g, b] = [c.r, c.g, c.b].map(|part| (part * 255.).round() as u8);
     format!("#{r:02x}{g:02x}{b:02x}")
@@ -402,19 +402,8 @@ impl PreferencesPage {
         let chosen = Color::parse(accent(&mut preferences(cx).clone(), variant));
         let of_theme = theme.resolve(variant, None).map(|t| hsla(t.colors.primary)).unwrap_or(p.primary);
         let swatch = |title: SharedString, color: Hsla, is_chosen: bool, value: String| {
-            div()
-                .id(title.clone())
-                .size(px(26.))
-                .rounded_full()
-                .bg(color)
-                .border_2()
-                .border_color(if is_chosen { p.text_color_accent } else { transparent_black() })
-                .cursor_pointer()
-                .role(Role::RadioButton)
-                .aria_label(SharedString::from(format!("{title}, {}", name_of(variant).to_lowercase())))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
-                .on_click(move |_, _, cx| change(cx, |p| accent(p, variant).clone_from(&value)))
-                .test_support()
+            let label = format!("{title}, {}", name_of(variant).to_lowercase());
+            ui::swatch(title, label, color, is_chosen, move |cx| change(cx, |p| accent(p, variant).clone_from(&value)), cx)
         };
         let known = ACCENTS.iter().map(|(name, color)| swatch((*name).into(), hsla(*color), chosen == Some(*color), hex(hsla(*color))));
         div()

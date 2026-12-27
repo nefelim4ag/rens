@@ -1,14 +1,21 @@
 //! Small elements that follow the look of Freelens.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Icon;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{EditorState, TabSize};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use k8r_core::state::ClusterPreferences;
+use k8r_core::theme::Color;
 
 use crate::store::store;
 
@@ -109,9 +116,69 @@ pub fn glyph(icon: &'static str, size: f32) -> AnyElement {
     if ["ssh", "install"].contains(&icon) { drawing(icon).size(px(size)).into_any_element() } else { material(icon, size).into_any_element() }
 }
 
-/// The square with the initials of a cluster.
-pub fn avatar(name: &str, short: Option<&str>, size: f32) -> Div {
-    let initials = short.filter(|s| !s.is_empty()).map_or_else(|| initials(name), ToOwned::to_owned);
+/// The colours of cluster icons in Freelens.
+pub const ICON_COLORS: [(&str, &str); 10] = [
+    ("Red", "hsl(0, 60%, 27%)"),
+    ("Orange", "hsl(25, 60%, 27%)"),
+    ("Olive", "hsl(55, 60%, 27%)"),
+    ("Green", "hsl(125, 60%, 27%)"),
+    ("Teal", "hsl(175, 60%, 27%)"),
+    ("Blue", "hsl(215, 60%, 27%)"),
+    ("Indigo", "hsl(250, 60%, 27%)"),
+    ("Purple", "hsl(285, 60%, 27%)"),
+    ("Pink", "hsl(325, 60%, 27%)"),
+    ("Gray", "hsl(0, 0%, 27%)"),
+];
+
+/// `hsl(0, 60%, 27%)` or `#rrggbb`.
+pub fn css_color(text: &str) -> Option<Hsla> {
+    let Some(parts) = text.strip_prefix("hsl(").and_then(|t| t.strip_suffix(')')) else { return Color::parse(text).map(crate::theme::hsla) };
+    let mut parts = parts.split(',').map(|p| p.trim().trim_end_matches('%').parse::<f32>().ok());
+    let (h, s, l) = (parts.next()??, parts.next()??, parts.next()??);
+    Some(gpui_kit::hsla(h / 360., s / 100., l / 100., 1.))
+}
+
+/// The picture of an icon that is kept as a `data:` address.
+pub fn data_picture(icon: &str) -> Option<Arc<RenderImage>> {
+    thread_local! {
+        static PICTURES: RefCell<HashMap<String, Option<Arc<RenderImage>>>> = RefCell::default();
+    }
+    let (_, data) = icon.strip_prefix("data:")?.split_once(";base64,")?;
+    PICTURES.with_borrow_mut(|all| {
+        if !all.contains_key(icon) {
+            all.insert(icon.to_owned(), k8r_core::details::decode_bytes(data).and_then(|bytes| crate::icons::small(&bytes, 128)).map(Arc::new));
+        }
+        all.get(icon).cloned().flatten()
+    })
+}
+
+/// A round button with a colour.
+pub fn swatch(title: impl Into<SharedString>, label: String, color: Hsla, is_chosen: bool, choose: impl Fn(&mut App) + 'static, cx: &App) -> AnyElement {
+    let title = title.into();
+    div()
+        .id(title.clone())
+        .size(px(26.))
+        .flex_none()
+        .rounded_full()
+        .bg(color)
+        .border_2()
+        .border_color(if is_chosen { crate::theme::pal(cx).text_color_accent } else { transparent_black() })
+        .cursor_pointer()
+        .role(Role::RadioButton)
+        .aria_label(SharedString::from(label))
+        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+        .on_click(move |_, _, cx| choose(cx))
+        .test_support()
+        .into_any_element()
+}
+
+/// The square with the picture or the initials of a cluster.
+pub fn avatar(name: &str, settings: &ClusterPreferences, size: f32) -> Div {
+    let icon = settings.icon.as_deref().unwrap_or_default();
+    if let Some(picture) = data_picture(icon) {
+        return div().flex_none().size(px(size)).child(img(picture).size_full().object_fit(ObjectFit::Contain));
+    }
+    let initials = settings.icon_short_name.as_deref().filter(|s| !s.is_empty()).map_or_else(|| initials(name), ToOwned::to_owned);
     div()
         .flex()
         .flex_none()
@@ -119,7 +186,7 @@ pub fn avatar(name: &str, short: Option<&str>, size: f32) -> Div {
         .justify_center()
         .size(px(size))
         .rounded(px(if size > 30. { 6. } else { 4. }))
-        .bg(seeded_color(&format!("{name}-local")))
+        .bg(css_color(icon).unwrap_or_else(|| seeded_color(name)))
         .text_color(white())
         .text_size(px(if size > 30. { 14. } else { 10. }))
         .child(initials.to_uppercase())
@@ -137,8 +204,9 @@ fn initials(name: &str) -> String {
 }
 
 /// The same name has the same colour in each run.
-fn seeded_color(seed: &str) -> Hsla {
-    let hash = seed.encode_utf16().fold(0x811c_9dc5_u32, |hash, unit| (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193));
+pub fn seeded_color(name: &str) -> Hsla {
+    // Freelens adds the source of the cluster.
+    let hash = format!("{name}-local").encode_utf16().fold(0x811c_9dc5_u32, |hash, unit| (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193));
     gpui_kit::hsla((hash % 360) as f32 / 360., 0.6, 0.27, 1.)
 }
 
@@ -180,5 +248,13 @@ mod tests {
         for (name, expected) in cases {
             assert_eq!(super::initials(name), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn colors_of_icons() {
+        assert!(super::ICON_COLORS.iter().all(|(_, color)| super::css_color(color).is_some()));
+        assert_eq!(super::css_color("hsl(0, 0%, 100%)"), super::css_color("#ffffff"));
+        assert!(["hsl(1, 2%)", "hsl(a, b, c)", "red", ""].iter().all(|text| super::css_color(text).is_none()));
+        assert!(["data:image/png;base64,AAAA", "data:,", "#ffffff"].iter().all(|icon| super::data_picture(icon).is_none()));
     }
 }

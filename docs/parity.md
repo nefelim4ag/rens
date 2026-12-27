@@ -258,21 +258,21 @@
 ## Настройки кластера
 
 - [x] Accessible Namespaces
-- [ ] Path to kubectl binary
-- [~] Path to helm binary. Значение из импорта действует, поля в настройках нет до M5
-- [ ] Label
-- [ ] Icon Color
-- [ ] Accent Color
+- [x] Path to kubectl binary
+- [x] Path to helm binary
+- [x] Label
+- [~] Icon Color. Картинка: PNG, JPEG, GIF или WebP до 1 МБ, SVG нет. Системный диалог на экране не проверен
+- [x] Accent Color
 - [x] Kubeconfig
-- [ ] Working Directory
-- [ ] Default Namespace
+- [x] Working Directory
+- [x] Default Namespace
 - [x] Hide metrics from the UI
 - [x] Cluster Name
-- [ ] Performance
-- [ ] Node shell image for Linux
-- [ ] Node shell image for Windows
-- [ ] Image pull secret
-- [ ] Debug container image
+- [x] Performance
+- [x] Node shell image for Linux
+- [~] Node shell image for Windows. Не проверено на узле с Windows
+- [x] Image pull secret
+- [x] Debug container image
 - [x] Prometheus
 - [x] Prometheus service address
 - [x] Prometheus HTTPS requests

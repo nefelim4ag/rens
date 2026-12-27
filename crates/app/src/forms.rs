@@ -1,18 +1,26 @@
 //! Pages with input fields: a new cluster and the settings of a cluster.
 
-use gpui_kit::component::Disableable as _;
+use std::path::Path;
+
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use k8r_core::files;
 use k8r_core::kubeconfig::{self, Entry};
 use k8r_core::prometheus::Provider;
-use k8r_core::state::{ClusterSettings, PrometheusProvider, PrometheusService, app_folder};
+use k8r_core::state::{ClusterPreferences, ClusterSettings, PrometheusProvider, PrometheusService, app_folder};
+use k8r_core::theme::{ACCENTS, Color};
 
+use crate::cluster::display_name;
+use crate::preferences::hex;
 use crate::store::store;
-use crate::theme::pal;
+use crate::theme::{hsla, pal};
 use crate::ui::{self, px};
 
 /// The page is finished and can be left.
@@ -109,19 +117,42 @@ type IsShown = fn(Option<Provider>) -> bool;
 const FIELDS: &[Field] = &[
     ("Name", "Empty: the name of the context.", |s| s.preferences.cluster_name.clone(), |s, v| s.preferences.cluster_name = v),
     (
-        "Icon text",
-        "Up to three letters for the icon.",
+        "Label",
+        "Up to three letters for the icon. Empty: from the name.",
         |s| s.preferences.icon_short_name.clone().unwrap_or_default(),
         |s, v| s.preferences.icon_short_name = Some(v.chars().take(3).collect()).filter(|t: &String| !t.is_empty()),
     ),
+    ("Path to kubectl binary", "The kubectl for this cluster. Empty: the one of the preferences. Open terminals keep the old one.", |s| s.preferences.kubectl_path.clone(), |s, v| s.preferences.kubectl_path = v),
+    ("Path to helm binary", "The helm for this cluster. Empty: the one of the preferences.", |s| s.preferences.helm_path.clone(), |s, v| s.preferences.helm_path = v),
+    ("HTTPS proxy", "For example http://proxy:3128. Empty: the proxy of the kubeconfig. It works after a reconnect.", |s| s.preferences.https_proxy.clone(), |s, v| s.preferences.https_proxy = v),
+    ("Working Directory", "The folder where a terminal of this cluster starts. Empty: the home folder.", |s| s.preferences.terminal_cwd.clone(), |s, v| s.preferences.terminal_cwd = v),
+    ("Default Namespace", "The namespace of kubectl and helm in the terminals. Empty: the one of the kubeconfig.", |s| s.preferences.default_namespace.clone(), |s, v| s.preferences.default_namespace = v),
     (
-        "Namespaces",
+        "Accessible Namespaces",
         "Fill this in when you may not list the namespaces of the cluster. Separate the names with commas.",
         |s| s.accessible_namespaces.join(", "),
         |s, v| s.accessible_namespaces = names(&v),
     ),
-    ("HTTPS proxy", "For example http://proxy:3128. Empty: the proxy of the kubeconfig.", |s| s.preferences.https_proxy.clone(), |s, v| s.preferences.https_proxy = v),
+    ("Node shell image for Linux", "The image of the pod for a shell on a node. Empty: docker.io/library/alpine.", |s| s.preferences.node_shell_image.clone(), |s, v| s.preferences.node_shell_image = v),
+    (
+        "Node shell image for Windows",
+        "The same for a node with Windows. Empty: mcr.microsoft.com/powershell.",
+        |s| s.preferences.node_shell_windows_image.clone(),
+        |s, v| s.preferences.node_shell_windows_image = v,
+    ),
+    (
+        "Image pull secret",
+        "The name of a secret in the namespace kube-system, for a private registry. The pod of a node shell uses it.",
+        |s| s.preferences.image_pull_secret.clone(),
+        |s, v| s.preferences.image_pull_secret = v,
+    ),
+    ("Debug container image", "The image that the dialog Debug suggests. Empty: docker.io/library/alpine.", |s| s.preferences.debug_container_image.clone(), |s, v| s.preferences.debug_container_image = v),
 ];
+
+/// The parts of the page, and the number of fields in each one.
+const PARTS: [(&str, usize); 6] = [("General", 2), ("Binaries", 2), ("Proxy", 1), ("Terminal", 2), ("Namespaces", 1), ("Node Shell", 4)];
+/// The fields with a path on this computer.
+const PATHS: [&str; 3] = ["Path to kubectl binary", "Path to helm binary", "Working Directory"];
 
 fn service(settings: &ClusterSettings) -> PrometheusService {
     settings.preferences.prometheus.clone().unwrap_or_default()
@@ -194,11 +225,22 @@ const METRICS: &[(Field, IsShown)] = &[
 const CHARTS: [&str; 12] =
     ["Cluster", "Node", "Pod", "Deployment", "StatefulSet", "Container", "Ingress", "PersistentVolumeClaim", "ReplicaSet", "DaemonSet", "Job", "Namespace"];
 
+/// The picture as the text that the settings keep.
+fn image_of(path: &Path) -> Result<String, String> {
+    let bytes = files::read(path, 1 << 20).map_err(|e| format!("The image cannot be used: {e}"))?;
+    if crate::icons::small(&bytes, 128).is_none() {
+        return Err("This is not a PNG, JPEG, GIF or WebP image.".into());
+    }
+    Ok(format!("data:image;base64,{}", k8r_core::details::encode(bytes)))
+}
+
 /// The changes of the connection work after a reconnect.
 pub struct ClusterForm {
     entry: Entry,
     /// In the order of `FIELDS` and then `METRICS`.
     inputs: Vec<(Entity<InputState>, &'static Field)>,
+    /// The own colours of the icon and of the accent.
+    pickers: [Entity<ColorPickerState>; 2],
     _changes: Vec<Subscription>,
 }
 
@@ -216,8 +258,21 @@ impl ClusterForm {
                 }
             })
         };
-        let _changes = inputs.iter().map(watch).collect();
-        Self { entry, inputs, _changes }
+        let mut _changes: Vec<_> = inputs.iter().map(watch).collect();
+        let own = [settings.preferences.icon.clone().unwrap_or_default(), settings.preferences.accent_color.clone()];
+        let pickers = own.map(|text| {
+            cx.new(|cx| {
+                let state = ColorPickerState::new(window, cx);
+                if let Some(color) = ui::css_color(&text) { state.default_value(color) } else { state }
+            })
+        });
+        for (ix, picker) in pickers.iter().enumerate() {
+            _changes.push(cx.subscribe(picker, move |this: &mut Self, _, ColorPickerEvent::Change(color), cx| {
+                let Some(color) = color.map(hex) else { return };
+                this.change(cx, |s| if ix == 0 { s.preferences.icon = Some(color) } else { s.preferences.accent_color = color });
+            }));
+        }
+        Self { entry, inputs, pickers, _changes }
     }
 
     fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterSettings)) {
@@ -238,9 +293,70 @@ impl ClusterForm {
     fn render_field(&self, input: &Entity<InputState>, (title, help, ..): &Field, cx: &App) -> Div {
         let p = pal(cx);
         let is_bad = *title == ADDRESS && !PrometheusService::default().set_address(input.read(cx).value().trim());
-        let (note, color) = if is_bad { ("This is not an address. Write <namespace>/<service>:<port>. k8r uses the last correct address.", p.color_error) } else { (*help, p.text_color_secondary) };
+        let text = input.read(cx).value();
+        let is_lost = PATHS.contains(title) && !text.trim().is_empty() && !files::expand(text.trim()).exists();
+        let (note, color) = if is_lost {
+            ("This path is not on this computer.", p.color_error)
+        } else if is_bad { ("This is not an address. Write <namespace>/<service>:<port>. k8r uses the last correct address.", p.color_error) } else { (*help, p.text_color_secondary) };
         let field = if *title == TOKEN { Input::new(input).mask_toggle() } else { Input::new(input) };
         div().flex().flex_col().gap(px(6.)).child(*title).child(field.aria_label(*title)).child(div().text_size(px(12.)).text_color(color).child(note))
+    }
+
+    fn render_colors(&self, settings: &ClusterSettings, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let this = cx.entity().downgrade();
+        let settings = &settings.preferences;
+        // The page can be closed only after the click ends.
+        let set = |set: fn(&mut ClusterPreferences, String), value: String| {
+            let this = this.clone();
+            move |cx: &mut App| _ = this.update(cx, |this, cx| this.change(cx, |s| set(&mut s.preferences, value.clone())))
+        };
+        let icon = settings.icon.clone().unwrap_or_default();
+        let set_icon: fn(&mut ClusterPreferences, String) = |p, v| p.icon = Some(v).filter(|v| !v.is_empty());
+        let set_accent: fn(&mut ClusterPreferences, String) = |p, v| p.accent_color = v;
+        let auto = ui::swatch("From the name of the cluster", "Icon color from the name".into(), ui::seeded_color(&display_name(&settings.cluster_name, &self.entry)), icon.is_empty(), set(set_icon, String::new()), cx);
+        let icons: Vec<_> = ui::ICON_COLORS.iter().filter_map(|(name, value)| Some(ui::swatch(*name, format!("Icon color {name}"), ui::css_color(value)?, icon == *value, set(set_icon, (*value).into()), cx))).collect();
+        let default = ui::swatch("The accent of the preferences", "Accent color of the preferences".into(), p.border_color, settings.accent_color.is_empty(), set(set_accent, String::new()), cx);
+        let accents: Vec<_> = ACCENTS.iter().map(|(name, color)| {
+            let value = hex(hsla(*color));
+            ui::swatch(*name, format!("Accent color {name}"), hsla(*color), Color::parse(&settings.accent_color) == Some(*color), set(set_accent, value), cx)
+        }).collect();
+        let image = Button::new("icon-image").outline().compact().label("Image...").on_click(cx.listener(|this, _, window, cx| this.choose_image(window, cx)));
+        let [icon_picker, accent_picker] = &self.pickers;
+        let line = |id: &'static str| div().id(id).flex().items_center().gap(px(8.));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child("Icon Color")
+            .child(line("icon-colors").child(ui::avatar(&display_name(&settings.cluster_name, &self.entry), settings, 40.)).child(auto).children(icons).child(ColorPicker::new(icon_picker).accessibility_label("Another icon color")).child(image))
+            .child("Accent Color")
+            .child(line("accent-colors").child(default).children(accents).child(ColorPicker::new(accent_picker).accessibility_label("Another accent color")))
+            .child(div().text_size(px(12.)).text_color(p.text_color_secondary).child("k8r has this accent while the cluster is open."))
+    }
+
+    fn choose_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            // Without a file, or without the page, nothing changes.
+            let Ok(Ok(Some(paths))) = answer.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let icon = cx.background_spawn(async move { image_of(&path) }).await;
+            _ = this.update_in(cx, |this, window, cx| match icon {
+                Ok(icon) => this.change(cx, |s| s.preferences.icon = Some(icon)),
+                Err(error) => window.push_notification(Notification::error(error), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn render_check(&self, settings: &ClusterSettings, cx: &mut Context<Self>) -> Div {
+        let check = Switch::new("skip-check").checked(settings.preferences.skip_namespace_authorization_check).label("Skip namespace authorization check").on_click(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.change(cx, |settings| settings.preferences.skip_namespace_authorization_check = on);
+        }));
+        let note = "The connection is then faster, but k8r can show kinds that you may not read. The settings of this part work after a reconnect.";
+        div().flex().flex_col().gap(px(8.)).child("Performance").child(check).child(div().text_size(px(12.)).text_color(pal(cx).text_color_secondary).child(note))
     }
 
     /// A button with a menu. `set` gets the place of the chosen item.
@@ -314,22 +430,23 @@ impl Render for ClusterForm {
         let p = pal(cx);
         let settings = store(cx).read(cx).settings(&self.entry.id);
         let metrics = self.render_metrics(&settings, cx);
-        let fields: Vec<_> = self.inputs.iter().take(FIELDS.len()).map(|(input, field)| self.render_field(input, field, cx)).collect();
-        div().id("cluster-form").size_full().overflow_y_scroll().p(px(24.)).flex().justify_center().child(
+        let mut fields = self.inputs.iter();
+        let mut parts = Vec::new();
+        for (title, count) in PARTS {
+            let shown: Vec<_> = fields.by_ref().take(count).map(|(input, field)| self.render_field(input, field, cx)).collect();
+            let part = div().flex().flex_col().gap(px(16.)).child(div().pt(px(16.)).text_size(px(16.)).text_color(p.text_color_accent).child(title)).children(shown);
+            parts.push(match title {
+                "General" => part.child(self.render_colors(&settings, cx)),
+                "Namespaces" => part.child(self.render_check(&settings, cx)),
+                _ => part,
+            });
+        }
+        div().id("cluster-form").size_full().overflow_y_scroll().p(px(24.)).child(
             page(format!("Settings: {}", self.entry.context), cx)
                 .child(div().text_color(p.text_color_secondary).child(format!("{} ({})", self.entry.path.display(), self.entry.server)))
-                .children(fields)
-                .child(
-                    Switch::new("skip-check")
-                        .checked(settings.preferences.skip_namespace_authorization_check)
-                        .label("Show all kinds without a check of my permissions")
-                        .on_click(cx.listener(|this, on: &bool, _, cx| {
-                            let on = *on;
-                            this.change(cx, |settings| settings.preferences.skip_namespace_authorization_check = on);
-                        })),
-                )
-                .child(div().text_color(p.text_color_secondary).child("Reconnect to the cluster to use new namespaces, a new proxy or a new permission check."))
-                .child(metrics.pb(px(24.))),
+                .children(parts)
+                .child(metrics.pb(px(24.)))
+                .mx_auto(),
         )
     }
 }

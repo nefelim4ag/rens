@@ -18,15 +18,17 @@ pub fn expand(path: &str) -> PathBuf {
     }
 }
 
-pub fn read_text(path: &Path, limit: u64) -> Result<String> {
-    let mut text = String::new();
-    File::open(path)
-        .and_then(|f| f.take(limit + 1).read_to_string(&mut text))
-        .map_err(|e| Error::Invalid(format!("cannot read {}: {e}", path.display())))?;
-    if text.len() as u64 > limit {
+pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path).and_then(|f| f.take(limit + 1).read_to_end(&mut bytes)).map_err(|e| Error::Invalid(format!("cannot read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > limit {
         return Err(Error::Invalid(format!("{} is larger than {limit} bytes", path.display())));
     }
-    Ok(text)
+    Ok(bytes)
+}
+
+pub fn read_text(path: &Path, limit: u64) -> Result<String> {
+    String::from_utf8(read(path, limit)?).map_err(|e| Error::Invalid(format!("cannot read {}: {e}", path.display())))
 }
 
 /// Replaces the file in one step, so a crash cannot leave half of it. Only the user can read it.

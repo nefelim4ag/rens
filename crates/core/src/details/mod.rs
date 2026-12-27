@@ -109,7 +109,13 @@ pub fn decode(base64: &str) -> Option<String> {
     String::from_utf8(decode_bytes(base64)?).ok()
 }
 
-pub(crate) fn decode_bytes(base64: &str) -> Option<Vec<u8>> {
+/// Bytes as base64.
+pub fn encode(bytes: Vec<u8>) -> String {
+    // Kubernetes writes its bytes in this way.
+    serde_json::to_value(k8s_openapi::ByteString(bytes)).ok().and_then(|v| Some(v.as_str()?.to_owned())).unwrap_or_default()
+}
+
+pub fn decode_bytes(base64: &str) -> Option<Vec<u8>> {
     let bytes: k8s_openapi::ByteString = serde_json::from_value(Value::String(base64.into())).ok()?;
     Some(bytes.0)
 }

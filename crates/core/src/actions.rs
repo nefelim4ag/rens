@@ -213,13 +213,13 @@ pub const NODE_SHELL_NAMESPACE: &str = "kube-system";
 pub const DEFAULT_IMAGE: &str = "docker.io/library/alpine";
 
 impl NodeShell {
-    /// `node` is a target of the kind Node.
-    pub async fn start(node: &Target, image: &str, pull_secret: &str) -> Result<Self> {
+    /// `node` is a target of the kind Node. The images are for Linux and for Windows.
+    pub async fn start(node: &Target, images: [&str; 2], pull_secret: &str) -> Result<Self> {
         let object = node.get().await?;
         let resource = ApiResource { group: String::new(), version: "v1".into(), api_version: "v1".into(), kind: "Pod".into(), plural: "pods".into() };
         let pods = api(&node.client, &resource, Some(NODE_SHELL_NAMESPACE));
         let shell = Self { pods, name: unique_name("node-shell") };
-        let pod = node_shell_pod(&shell.name, &object, image, pull_secret);
+        let pod = node_shell_pod(&shell.name, &object, images, pull_secret);
         // From here a failure drops `shell`, and that deletes the pod if the request made it.
         create(&shell.pods, pod).await?;
         // An image of some megabytes has to come first.
@@ -250,10 +250,10 @@ impl Drop for NodeShell {
     }
 }
 
-fn node_shell_pod(name: &str, node: &Value, image: &str, pull_secret: &str) -> Value {
+fn node_shell_pod(name: &str, node: &Value, images: [&str; 2], pull_secret: &str) -> Value {
     let windows = node.str("/status/nodeInfo/operatingSystem") == "windows";
     let bottlerocket = node.str("/status/nodeInfo/osImage").starts_with("Bottlerocket OS");
-    let image = match image {
+    let image = match images[usize::from(windows)] {
         "" if windows => "mcr.microsoft.com/powershell",
         "" => DEFAULT_IMAGE,
         own => own,
@@ -356,11 +356,11 @@ mod tests {
     #[test]
     fn the_pod_of_a_node_shell() {
         let node = |os: &str, image: &str| json!({"metadata": {"name": "n1"}, "status": {"nodeInfo": {"operatingSystem": os, "osImage": image}}});
-        let pod = node_shell_pod("s", &node("linux", "Debian"), "", "");
+        let pod = node_shell_pod("s", &node("linux", "Debian"), ["", "windows"], "");
         assert_eq!((pod.str("/spec/containers/0/command/0"), pod.str("/spec/nodeName")), ("nsenter", "n1"));
         assert_eq!(pod.str("/spec/containers/0/image"), DEFAULT_IMAGE);
-        assert_eq!(node_shell_pod("s", &node("linux", "Bottlerocket OS 1"), "", "").str("/spec/containers/0/args/8"), "apiclient");
-        let pod = node_shell_pod("s", &node("windows", ""), "own", "secret");
+        assert_eq!(node_shell_pod("s", &node("linux", "Bottlerocket OS 1"), ["", "windows"], "").str("/spec/containers/0/args/8"), "apiclient");
+        let pod = node_shell_pod("s", &node("windows", ""), ["linux", "own"], "secret");
         assert_eq!((pod.str("/spec/containers/0/command/0"), pod.str("/spec/containers/0/image")), ("cmd.exe", "own"));
         assert_eq!(pod.str("/spec/imagePullSecrets/0/name"), "secret");
     }

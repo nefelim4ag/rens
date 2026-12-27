@@ -49,7 +49,8 @@ pub fn tone(tone: Tone, cx: &App) -> Hsla {
 }
 
 /// Applies the theme of the preferences. A name that is not known gives the default theme.
-pub fn load(preferences: &Preferences, cx: &mut App) -> k8r_core::Result<()> {
+/// `accent` belongs to the open cluster. It is empty when the one of the preferences counts.
+pub fn load(preferences: &Preferences, accent: &str, cx: &mut App) -> k8r_core::Result<()> {
     let dark = match preferences.theme_variant.as_str() {
         "dark" => true,
         "light" => false,
@@ -62,8 +63,8 @@ pub fn load(preferences: &Preferences, cx: &mut App) -> k8r_core::Result<()> {
     if let [only] = source.variants()[..] {
         variant = only;
     }
-    let accent = if variant == Variant::Dark { &preferences.accent_color_dark } else { &preferences.accent_color_light };
-    let mut theme = source.resolve(variant, Color::parse(accent))?;
+    let own = if variant == Variant::Dark { &preferences.accent_color_dark } else { &preferences.accent_color_light };
+    let mut theme = source.resolve(variant, Color::parse(accent).or_else(|| Color::parse(own)))?;
     if let Some((other, _)) = themes.all.iter().find(|(t, _)| t.name == preferences.terminal_theme) {
         let variant = if preferences.terminal_theme_variant == "light" { Variant::Light } else { Variant::Dark };
         theme.terminal = other.resolve(variant, None)?.terminal;

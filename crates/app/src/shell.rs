@@ -14,14 +14,15 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use k8r_core::kubeconfig::Entry;
-use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem};
+use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
+use k8r_core::theme::Themes;
 
 use crate::cluster::{ClusterPane, PageLeft, display_name};
 use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
 use crate::overview::OpenSettings;
 use crate::preferences::PreferencesPage;
-use crate::store::{Store, store};
+use crate::store::store;
 use crate::theme::pal;
 use crate::ui::{self, px};
 
@@ -72,6 +73,8 @@ pub struct Shell {
     terminals: Option<Entity<Dock>>,
     /// The pointer is at the edge that shows a hidden hotbar.
     hotbar_shown: bool,
+    /// The settings, the themes and the accent of the cluster that the windows show now.
+    style: Option<(Preferences, Rc<Themes>, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -110,21 +113,13 @@ impl Shell {
                     pane.update(cx, |pane, cx| pane.close_drawer(cx));
                 }
             }),
-            cx.observe(&store(cx), {
-                let of = |store: &Store| (store.state.preferences.clone(), store.themes());
-                let mut last = of(store(cx).read(cx));
-                move |_, store, cx| {
-                    let now = of(store.read(cx));
-                    if now.0 != last.0 || !Rc::ptr_eq(&now.1, &last.1) {
-                        last = now;
-                        apply(cx);
-                        cx.refresh_windows();
-                    }
-                    cx.notify();
-                }
+            cx.observe(&store(cx), |this, _, cx| {
+                this.restyle(cx);
+                cx.notify();
             }),
-            cx.observe_window_appearance(window, |_, _, cx| {
-                apply(cx);
+            cx.observe_window_appearance(window, |this, _, cx| {
+                this.style = None;
+                this.restyle(cx);
                 cx.notify();
             }),
             cx.subscribe(&search, |_, _, event, cx| {
@@ -152,7 +147,7 @@ impl Shell {
             }
         })
         .detach();
-        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, hotbar_shown: false, _subscriptions }
+        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, hotbar_shown: false, style: None, _subscriptions }
     }
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -212,9 +207,26 @@ impl Shell {
     }
 
     /// Sets the page and returns the place where the user was.
-    fn leave(&mut self, page: Page, cx: &App) -> Place {
+    fn leave(&mut self, page: Page, cx: &mut App) -> Place {
         let inner = if let Page::Cluster(id) = &self.page { self.clusters.get(id).map(|c| c.read(cx).page().to_owned()) } else { None };
-        (std::mem::replace(&mut self.page, page), inner)
+        let left = std::mem::replace(&mut self.page, page);
+        self.restyle(cx);
+        (left, inner)
+    }
+
+    /// Shows the theme, the sizes and the fonts of the settings, if they are new.
+    fn restyle(&mut self, cx: &mut App) {
+        let store = store(cx).read(cx);
+        let accent = if let Page::Cluster(id) = &self.page { store.settings(id).preferences.accent_color } else { String::new() };
+        let new = (store.state.preferences.clone(), store.themes(), accent);
+        if self.style.as_ref().is_some_and(|old| old.0 == new.0 && Rc::ptr_eq(&old.1, &new.1) && old.2 == new.2) {
+            return;
+        }
+        if let Err(error) = crate::theme::load(&new.0, &new.2, cx) {
+            eprintln!("k8r: {error}");
+        }
+        self.style = Some(new);
+        cx.refresh_windows();
     }
 
     fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -471,13 +483,13 @@ impl Shell {
         let page = if let Some((page, _)) = &general { Some(page.clone()) } else { store.entry(&uid).map(|_| Page::Cluster(uid.clone())) };
         let active = page.as_ref() == Some(&self.page);
         let settings = store.settings(&uid).preferences;
-        let name = if settings.cluster_name.is_empty() { item.entity.name } else { settings.cluster_name };
+        let name = if settings.cluster_name.is_empty() { item.entity.name } else { settings.cluster_name.clone() };
         let online = self.clusters.get(&uid).is_some_and(|c| c.read(cx).is_ready());
         let (accent, primary) = (p.text_color_accent, p.primary);
         let face = if let Some((_, icon)) = general {
             div().size_full().rounded(px(6.)).bg(primary).text_color(white()).flex().items_center().justify_center().child(ui::material(icon, ui::ICON))
         } else {
-            ui::avatar(&name, settings.icon_short_name.as_deref(), 40.)
+            ui::avatar(&name, &settings, 40.)
         };
         let tip = SharedString::from(name.clone());
         cell.relative()
@@ -512,6 +524,7 @@ impl Shell {
         let row = |cx: &mut Context<Self>, (name, entry): (String, Entry)| {
             let online = self.clusters.get(&entry.id).is_some_and(|c| c.read(cx).is_ready());
             let is_pinned = pinned.contains(&entry.id);
+            let settings = crate::store::store(cx).read(cx).settings(&entry.id).preferences;
             let (id, pin, file) = (entry.id.clone(), entry.id.clone(), entry.path.display().to_string().replacen(&home, "~", 1));
             let p = pal(cx);
             let hover = p.table_bgc_selected;
@@ -527,7 +540,7 @@ impl Shell {
                 .aria_label(SharedString::from(name.clone()))
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(move |this, _, window, cx| this.go(Page::Cluster(id.clone()), window, cx)))
-                .child(ui::avatar(&name, None, 24.))
+                .child(ui::avatar(&name, &settings, 24.))
                 .child(div().flex_1().truncate().child(name))
                 .child(div().flex_1().truncate().text_color(p.text_color_secondary).child(format!("file={file}")))
                 .child(
@@ -570,14 +583,6 @@ impl Shell {
                 .children(notes.into_iter().map(|n| div().flex_none().px(px(16.)).pb(px(8.)).text_color(error).child(n)))
                 .child(div().id("clusters").flex_1().min_h_0().overflow_y_scroll().children(shown.into_iter().map(|e| row(cx, e)).collect::<Vec<_>>())),
         )
-    }
-}
-
-/// Shows the theme, the sizes and the fonts of the settings.
-fn apply(cx: &mut App) {
-    let preferences = store(cx).read(cx).state.preferences.clone();
-    if let Err(error) = crate::theme::load(&preferences, cx) {
-        eprintln!("k8r: {error}");
     }
 }
 

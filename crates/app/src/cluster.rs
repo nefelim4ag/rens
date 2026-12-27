@@ -1016,7 +1016,7 @@ impl ClusterPane {
                     .items_center()
                     .gap(px(12.))
                     .p(px(9.6))
-                    .child(ui::avatar(&name, settings.icon_short_name.as_deref(), 40.))
+                    .child(ui::avatar(&name, &settings, 40.))
                     .child(div().flex_1().truncate().font_weight(FontWeight::BOLD).text_color(p.text_color_accent).child(name)),
             )
             .child(div().id("menu").flex_1().min_h_0().overflow_y_scroll().pb(px(24.)).children(items.into_iter().map(|(_, el)| el)))

@@ -57,6 +57,7 @@ stored! {
         default_namespace: String,
         hidden_metrics: Vec<String>,
         node_shell_image: String,
+        node_shell_windows_image: String,
         image_pull_secret: String,
         debug_container_image: String,
         skip_namespace_authorization_check: bool,

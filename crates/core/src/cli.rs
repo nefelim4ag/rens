@@ -40,7 +40,11 @@ impl Cli {
         let kubectl = program(&[&settings.preferences.kubectl_path, &preferences.kubectl_binaries_path], "kubectl", env);
         let kubectl = kubectl.ok_or_else(|| Error::Command("kubectl is not in the PATH of the login shell. Install it, or set its path in the settings.".into()))?;
         let helm = program(&[&settings.preferences.helm_path, &preferences.helm_binaries_path], "helm", env);
-        let config = isolated(kubeconfig::read(path)?, path, context, settings.preferences.https_proxy.trim())?;
+        let mut config = isolated(kubeconfig::read(path)?, path, context, settings.preferences.https_proxy.trim())?;
+        let namespace = settings.preferences.default_namespace.trim();
+        if let Some(context) = config.contexts.first_mut().and_then(|c| c.context.as_mut()).filter(|_| !namespace.is_empty()) {
+            context.namespace = Some(namespace.to_owned());
+        }
         let mut helm_env = env.clone();
         // As in Freelens, the proxy of the shell is stronger. The cluster itself has its own proxy setting.
         if !["HTTPS_PROXY", "https_proxy"].iter().any(|name| env.contains_key(*name)) {

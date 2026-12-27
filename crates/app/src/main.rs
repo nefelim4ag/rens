@@ -86,7 +86,7 @@ fn main() {
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             eprintln!("k8r: cannot load the fonts: {error}");
         }
-        let started = store::init(cx).and_then(|()| theme::load(&store::store(cx).read(cx).state.preferences.clone(), cx));
+        let started = store::init(cx).and_then(|()| theme::load(&store::store(cx).read(cx).state.preferences.clone(), "", cx));
         if let Err(error) = started {
             eprintln!("k8r: {error}");
             std::process::exit(1);

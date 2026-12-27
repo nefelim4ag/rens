@@ -27,6 +27,8 @@ mod shell;
 mod store;
 mod terminal;
 mod theme;
+#[cfg(target_os = "macos")]
+mod tray;
 mod ui;
 
 use std::borrow::Cow;
@@ -119,6 +121,12 @@ fn main() {
         if std::env::args().any(|a| a == "--bench") {
             gpui_kit::open_window(options(cx), cx, |window, cx| cx.new(|cx| bench::Bench::new(window, cx))).detach_and_log_err(cx);
         } else {
+            #[cfg(target_os = "macos")]
+            {
+                let show = |cx: &mut App| tray::show(store::store(cx).read(cx).state.preferences.show_tray_icon, cx);
+                show(cx);
+                cx.observe(&store::store(cx), move |_, cx| show(cx)).detach();
+            }
             open_main(cx);
         }
     });

@@ -274,6 +274,7 @@ impl PreferencesPage {
         let zones = Select::new(&self.zones).id("time-zone").accessibility_label("Locale Timezone").menu_max_h(px(320.));
         page("Application", cx)
             .child(section("Auto-Hide Hotbar", cx).child(switch("hide-hotbar", "Automatically hide Hotbar", now.hotbar_auto_hide, |p, on| p.hotbar_auto_hide = on)))
+            .when(cfg!(target_os = "macos"), |el| el.child(section("Menu-bar Settings", cx).child(switch("tray", "Show k8r in the menu bar", now.show_tray_icon, |p, on| p.show_tray_icon = on))))
             .child(section("Sidebar menu order", cx).child(div().flex().items_center().justify_between().child("Reset sidebar menu order to the original settings").child(reset)))
             .child(section("Start-up", cx).child(Switch::new("login").checked(now.open_at_login).label("Automatically start k8r on login").on_click(|on, window, cx| {
                 match k8r_core::login::set(*on) {

@@ -364,7 +364,11 @@ mod tests {
         let env = Env::from([("HOME".to_owned(), home.display().to_string()), ("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "dumb".to_owned())]);
         let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), helm: None, namespace: "default".into(), helm_env: env.clone(), env };
         for (shell, seen, history) in [("/bin/zsh", " .zshenv .zprofile .zshrc .zlogin", ".zsh_history"), ("/bin/bash", " .bash_profile", ".bash_history")] {
-            let (args, env) = cli.shell(shell).unwrap();
+            let (args, mut env) = cli.shell(shell).unwrap();
+            if shell == "/bin/zsh" {
+                // Simulate the global zshrc putting history in the temporary ZDOTDIR, even on systems without a default HISTFILE.
+                env.insert("HISTFILE".into(), own.join(history).display().to_string());
+            }
             let mut child = std::process::Command::new(shell).args(args).arg("-i").env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
             std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"echo \"=$KUBECONFIG=$SEEN=$HISTFILE=$ZDOTDIR\"\n").unwrap();
             let output = child.wait_with_output().unwrap();

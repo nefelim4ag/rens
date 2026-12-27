@@ -765,16 +765,16 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, px, size, test::TestWindowExt};
     use super::{Page, Shell};
 
-    #[gpui_kit::test]
-    fn catalog_preferences_and_history(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
+    /// The window of the app with an empty profile in the folder.
+    fn open(profile: &std::path::Path, cx: &mut TestAppContext) -> (Entity<Shell>, WindowHandle<Root>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
-            crate::store::init_test_profile(profile.path(), cx);
+            crate::commands::init(cx);
+            crate::store::init_test_profile(profile, cx);
             crate::theme::load(&crate::store::store(cx).read(cx).state.preferences.clone(), "", cx).unwrap();
         });
         let mut shell = None;
@@ -783,7 +783,28 @@ mod tests {
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let shell = shell.unwrap();
+        (shell.unwrap(), window)
+    }
+
+    #[gpui_kit::test]
+    fn about_names_the_author_and_the_repository(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_shell, window) = open(profile.path(), cx);
+        cx.update(|cx| cx.dispatch_action(&crate::commands::About));
+        cx.run_until_parked();
+        for (title, url) in [("Author", "https://github.com/rvvg"), ("Repository", "https://github.com/rvvg/rens")] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click(title, cx);
+            }).unwrap();
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn catalog_preferences_and_history(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (shell, window) = open(profile.path(), cx);
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(shell.read(cx).page == Page::Catalog);

@@ -76,9 +76,9 @@ pub fn drawing(name: &str) -> Icon {
     Icon::default().path(format!("icons/{name}.svg"))
 }
 
-/// A Material icon, or the drawing `ssh`, which that font does not have.
+/// A Material icon, or a drawing that the font does not have.
 pub fn glyph(icon: &'static str, size: f32) -> AnyElement {
-    if icon == "ssh" { drawing(icon).size(px(size)).into_any_element() } else { material(icon, size).into_any_element() }
+    if ["ssh", "install"].contains(&icon) { drawing(icon).size(px(size)).into_any_element() } else { material(icon, size).into_any_element() }
 }
 
 /// The square with the initials of a cluster.

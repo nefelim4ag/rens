@@ -330,7 +330,7 @@ pub fn open(dock: &mut Dock, target: Target, window: &mut Window, cx: &mut Conte
         let title = format!("{}: {}", target.api.kind, target.name);
         let weak = cx.entity().downgrade();
         let view = cx.new(|cx| EditView::edit(weak, target, window, cx));
-        dock.open_edit(Some(key), title, view, window, cx);
+        dock.open_view(Some(key), title, "edit", view, window, cx);
     }
 }
 

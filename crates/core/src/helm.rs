@@ -85,6 +85,7 @@ struct StoredChart {
 
 /// What only an open release needs.
 pub struct Details {
+    pub chart: Version,
     /// The values that the user gave.
     pub own: Value,
     /// The same with the ones of the chart.
@@ -151,7 +152,7 @@ pub async fn details(target: Target) -> Result<Details> {
     let stored = stored(&target.api.kind, &object).ok_or_else(|| Error::Invalid(format!("{} {} has no release that can be read", target.api.kind, target.name)))?;
     let mut all = stored.chart.values;
     merge(&mut all, &stored.config);
-    Ok(Details { own: stored.config, all, notes: stored.info.notes, description: stored.info.description, resources: resources(&stored.manifest) })
+    Ok(Details { chart: stored.chart.metadata, own: stored.config, all, notes: stored.info.notes, description: stored.info.description, resources: resources(&stored.manifest) })
 }
 
 /// Puts the values of the user over the ones of the chart. A `null` removes a value, as in Helm.
@@ -303,6 +304,12 @@ pub fn order(a: &str, b: &str) -> Ordering {
         // A version without a suffix comes after its candidates.
         (a, b) => a.is_none().cmp(&b.is_none()),
     })
+}
+
+/// The entry of `versions` that a release was made from. Another repository can have a different chart with the same name.
+pub fn source<'a>(versions: &'a [(Arc<str>, Version)], chart: &Version) -> Option<&'a (Arc<str>, Version)> {
+    let same = versions.iter().filter(|(_, v)| v.version == chart.version && v.app_version == chart.app_version);
+    same.max_by_key(|(_, v)| (v.home == chart.home, v.description == chart.description))
 }
 
 /// The arguments that change a release.
@@ -671,6 +678,16 @@ mod tests {
         let mut all = ["1.2.0", "v1.10.0", "1.10.0-rc.2", "1.10.0-rc.10", "1.9.9+build", "text"];
         all.sort_by(|a, b| order(b, a));
         assert_eq!(all, ["v1.10.0", "1.10.0-rc.10", "1.10.0-rc.2", "1.9.9+build", "1.2.0", "text"]);
+    }
+
+    #[test]
+    fn the_repository_of_a_release() {
+        let version = |version: &str, app: &str, home: &str| Version { version: version.into(), app_version: Some(app.into()), home: Some(home.into()), ..Version::default() };
+        let all: [(Arc<str>, Version); 4] = [("a".into(), version("2", "1", "x")), ("b".into(), version("1", "1", "y")), ("c".into(), version("1", "1", "x")), ("d".into(), version("1", "2", "x"))];
+        let from = |chart| source(&all, &chart).map(|(r, _)| &**r);
+        assert_eq!(from(version("1", "1", "x")), Some("c"));
+        assert_eq!(from(version("1", "1", "y")), Some("b"));
+        assert_eq!(from(version("1", "3", "x")), None);
     }
 
     #[test]

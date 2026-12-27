@@ -60,6 +60,8 @@ pub struct ListView {
     pub layout: Layout,
     /// Only the head and at most this many rows: no title, no search, no marks and no menus.
     pub compact: Option<usize>,
+    /// The rows have marks and a menu.
+    pub acts: bool,
     selected: HashSet<Arc<str>>,
     open: Option<Arc<str>>,
     loaded: bool,
@@ -94,6 +96,7 @@ impl ListView {
             filters: None,
             layout,
             compact: None,
+            acts: true,
             selected: HashSet::new(),
             open: None,
             loaded: false,
@@ -142,6 +145,15 @@ impl ListView {
         let rows = self.rows.drain().map(|(_, row)| row).collect();
         self.insert(rows);
         self.refresh(cx);
+    }
+
+    pub fn set_placeholder(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |search, cx| search.set_placeholder(text, window, cx));
+    }
+
+    pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        (self.loaded, self.error) = (true, error);
+        cx.notify();
     }
 
     pub fn set_open(&mut self, uid: Option<Arc<str>>, cx: &mut Context<Self>) {
@@ -217,6 +229,10 @@ impl ListView {
         cx.notify();
     }
 
+    fn has_marks(&self) -> bool {
+        self.acts && self.compact.is_none()
+    }
+
     /// The marked rows on the screen. The user must not delete a row that the search hides.
     fn marked(&self) -> impl Iterator<Item = &Arc<Row>> {
         self.visible.iter().filter(|r| self.selected.contains(&r.uid))
@@ -269,7 +285,7 @@ impl ListView {
             .border_b_1()
             .border_color(p.border_faint_color)
             .text_color(color)
-            .when(self.compact.is_none(), |el| {
+            .when(self.has_marks(), |el| {
                 el.child(
                     div()
                         .id("select-all")
@@ -308,7 +324,7 @@ impl ListView {
                             .on_drag(Resize(ix), |_, _, _, cx| cx.new(|_| Empty)),
                     )
             }))
-            .when(self.compact.is_none(), |el| el.child(div().flex_none().flex().items_center().child(self.render_columns_menu(cx))))
+            .when(self.compact.is_none(), |el| el.child(div().flex_none().w(px(28.)).flex().items_center().justify_center().child(self.render_columns_menu(cx))))
     }
 
     fn render_row(&self, ix: usize, now: i64, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -337,11 +353,11 @@ impl ListView {
                     let event = if this.open.as_ref() == Some(&clicked.uid) { ListEvent::Close } else { ListEvent::Open(clicked.clone()) };
                     cx.emit(event);
                 }))
-                .when(self.compact.is_none(), |el| {
+                .when(self.has_marks(), |el| {
                     el.on_mouse_down(MouseButton::Right, cx.listener(move |_, event: &MouseDownEvent, _, cx| cx.emit(ListEvent::Menu(pressed.clone(), event.position))))
                 })
                 .when(open, |el| el.child(div().absolute().left_0().top_0().w(px(4.)).h_full().bg(p.primary)))
-                .when(self.compact.is_none(), |el| el.child(
+                .when(self.has_marks(), |el| el.child(
                     div()
                         .id("select")
                         .w(px(32.))
@@ -367,6 +383,10 @@ impl ListView {
                             let content = match (&*column.id, cell) {
                                 ("warning", Cell::Bool(true)) => div().text_color(p.color_warning).child(ui::material("warning_amber", ui::ICON_SMALLEST)).into_any_element(),
                                 ("warning", _) => Empty.into_any_element(),
+                                ("icon", _) => ui::svg_icon("helm", ui::ICON_SMALL).text_color(p.text_color_secondary).into_any_element(),
+                                ("repository", Cell::Text(name)) if ["stable", "incubator"].contains(&&**name) => {
+                                    div().text_color(if &**name == "stable" { p.helm_stable_repo } else { p.helm_incubator_repo }).child(SharedString::from(name.clone())).into_any_element()
+                                }
                                 (id, Cell::Meter(meter)) => render_meter(id, meter, cx),
                                 _ => render_cell(ix, cell, now, cx),
                             };
@@ -374,7 +394,7 @@ impl ListView {
                         }),
                 )
                 .when(self.compact.is_none(), |el| el.child(
-                    div().flex_none().w(px(28.)).flex().items_center().justify_center().child(
+                    div().flex_none().w(px(28.)).flex().items_center().justify_center().children(self.acts.then(||
                         // No tooltip here, because it would cover the menu.
                         div()
                             .id("row-menu")
@@ -385,8 +405,8 @@ impl ListView {
                                 cx.stop_propagation();
                                 cx.emit(ListEvent::Menu(asked.clone(), event.position()));
                             }))
-                            .test_support(),
-                    ),
+                            .test_support()
+                    )),
                 ))
                 .test_support(),
         )

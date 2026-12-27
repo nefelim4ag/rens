@@ -53,6 +53,7 @@ pub enum Menu {
     Config,
     Network,
     Storage,
+    Helm,
     Access,
     Custom,
 }

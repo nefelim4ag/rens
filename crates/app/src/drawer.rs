@@ -348,15 +348,11 @@ impl Drawer {
     fn render_detail(&self, detail: &Detail, id: String, now: i64, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         match detail {
-            Detail::Item(name, parts) => div()
-                .flex()
-                .py(px(8.))
-                .border_b_1()
-                .border_color(p.border_faint_color)
-                .child(div().w(relative(0.3)).flex_none().pr(px(8.)).text_color(p.drawer_item_name_color).child(SharedString::from(name.to_string())))
-                .child(div().flex_1().min_w_0().text_color(p.drawer_item_value_color).child(self.render_parts(parts, &id, now, cx)))
-                .into_any_element(),
-            Detail::Title(title) => self.render_title(title.to_string().into(), cx).into_any_element(),
+            Detail::Item(name, parts) => {
+                let value = self.render_parts(parts, &id, now, cx);
+                item(name.to_string(), value, cx).into_any_element()
+            }
+            Detail::Title(title) => title_bar(title.to_string(), cx).into_any_element(),
             Detail::Subtitle(title, state) => div()
                 .flex()
                 .items_center()
@@ -432,11 +428,6 @@ impl Drawer {
                     .into_any_element()
             }
         }
-    }
-
-    fn render_title(&self, title: SharedString, cx: &App) -> impl IntoElement {
-        let p = pal(cx);
-        div().mx(px(-24.)).my(px(24.)).px(px(24.)).py(px(12.)).bg(p.drawer_subtitle_background).text_color(p.text_color_accent).child(title)
     }
 
     fn render_parts(&self, parts: &[Part], id: &str, now: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -543,9 +534,7 @@ impl Drawer {
         for item in menu::items(&self.object) {
             let id = SharedString::from(format!("act-{}", item.title));
             if item.containers.len() < 2 {
-                let icon = div().id(id).cursor_pointer().role(Role::Button).aria_label(item.title).child(ui::glyph(item.icon, ui::ICON));
-                let tip = move |window: &mut Window, cx: &mut App| gpui_kit::component::tooltip::Tooltip::new(item.title).build(window, cx);
-                out.push(icon.tooltip(tip).on_click(act(item.action)).test_support().into_any_element());
+                out.push(action(id, item.icon, item.title).on_click(act(item.action)).test_support().into_any_element());
                 continue;
             }
             let lines: Vec<_> = item.containers.into_iter().map(|(title, state, action)| (title, state, std::rc::Rc::new(act(action)))).collect();
@@ -628,7 +617,7 @@ impl Drawer {
             None => None,
         };
         div()
-            .child(self.render_title(query.title.to_string().into(), cx))
+            .child(title_bar(query.title.to_string(), cx))
             .when(!rows.is_empty(), |el| el.child(head))
             .children(body)
             .children(note.map(|n| n.p(px(8.))))
@@ -668,7 +657,60 @@ impl RelatedList {
     }
 }
 
-fn link(id: SharedString, text: String, color: Hsla) -> Stateful<Div> {
+/// A line with a name and its value.
+pub fn item(name: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
+    let p = pal(cx);
+    div()
+        .flex()
+        .py(px(8.))
+        .border_b_1()
+        .border_color(p.border_faint_color)
+        .child(div().w(relative(0.3)).flex_none().pr(px(8.)).text_color(p.drawer_item_name_color).child(name.into()))
+        .child(div().flex_1().min_w_0().text_color(p.drawer_item_value_color).child(value))
+}
+
+/// The head of a part of the panel.
+pub fn title_bar(title: impl Into<SharedString>, cx: &App) -> Div {
+    let p = pal(cx);
+    div().mx(px(-24.)).my(px(24.)).px(px(24.)).py(px(12.)).bg(p.drawer_subtitle_background).text_color(p.text_color_accent).child(title.into())
+}
+
+/// An action as an icon in the head of the panel. The caller adds the click.
+pub fn action(id: impl Into<ElementId>, icon: &'static str, title: &'static str) -> Stateful<Div> {
+    let tip = move |window: &mut Window, cx: &mut App| gpui_kit::component::tooltip::Tooltip::new(title).build(window, cx);
+    div().id(id).cursor_pointer().role(Role::Button).aria_label(title).child(ui::glyph(icon, ui::ICON)).tooltip(tip)
+}
+
+/// The panel with its head: the title, the actions and the button that closes it. A note stays over the content.
+pub fn frame<V: EventEmitter<ListEvent>>(title: String, actions: Vec<AnyElement>, note: Option<SharedString>, scroll: &ScrollHandle, content: Vec<AnyElement>, cx: &mut Context<V>) -> Div {
+    let p = pal(cx);
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .occlude()
+        .bg(p.content_color)
+        .shadow_lg()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(12.))
+                .min_h(px(54.))
+                .px(px(20.))
+                .py(px(8.))
+                .bg(p.blue)
+                .text_color(p.drawer_title_text)
+                .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(title))
+                .children(actions)
+                .child(ui::icon_button("close-drawer", "close", "Close", ui::ICON, cx).on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::Close))).test_support()),
+        )
+        .children(note.map(|n| div().flex_none().px(px(24.)).pt(px(16.)).text_color(p.color_warning).child(n)))
+        .child(div().id("drawer-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(scroll).p(px(24.)).children(content))
+}
+
+pub fn link(id: SharedString, text: String, color: Hsla) -> Stateful<Div> {
     let text = SharedString::from(text);
     div().id(id).cursor_pointer().role(Role::Link).aria_label(text.clone()).text_color(color).hover(|s| s.underline()).child(text)
 }
@@ -705,40 +747,13 @@ fn text_block(text: &str, cx: &App) -> Div {
 
 impl Render for Drawer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = pal(cx);
         let (now, details) = (now(), self.details.clone());
         let mut content = self.render_details(&details, "", now, cx);
         if !details.is_empty() && &*self.target.kind != "Event" {
             content.push(self.render_related(&self.events(), now, cx));
         }
         let title = format!("{}: {}", self.target.kind, self.target.name);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .occlude()
-            .bg(p.content_color)
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(12.))
-                    .min_h(px(54.))
-                    .px(px(20.))
-                    .py(px(8.))
-                    .bg(p.blue)
-                    .text_color(p.drawer_title_text)
-                    .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(title))
-                    .children(self.render_actions(cx))
-                    .child(
-                        ui::icon_button("close-drawer", "close", "Close", ui::ICON, cx)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::Close)))
-                            .test_support(),
-                    ),
-            )
-            .children(self.note.clone().map(|n| div().flex_none().px(px(24.)).pt(px(16.)).text_color(p.color_warning).child(n)))
-            .child(div().id("drawer-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).p(px(24.)).children(content))
+        let actions = self.render_actions(cx);
+        frame(title, actions, self.note.clone(), &self.scroll, content, cx)
     }
 }

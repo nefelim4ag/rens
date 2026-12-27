@@ -7,12 +7,14 @@ mod act;
 mod bench;
 mod cards;
 mod chart;
+mod charts;
 mod cluster;
 mod dock;
 mod drawer;
 mod edit;
 mod forms;
 mod forwards;
+mod helm;
 mod list;
 mod logs;
 mod metrics;
@@ -45,7 +47,7 @@ icons!(
     "arrow-spinner", "configuration", "crane", "group", "helm", "install", "kube", "license", "logout", "nodes",
     "notice", "push_off", "push_pin", "spinner", "ssh", "storage", "terminal", "user", "users", "wheel", "workloads",
     // Glyphs of the Material Icons font for the menus, which take only drawings.
-    "autorenew", "bug_report", "create", "delete", "delete_forever", "delete_sweep", "edit", "insert_drive_file", "open_in_browser", "open_with", "pageview",
+    "autorenew", "history", "refresh", "bug_report", "create", "delete", "delete_forever", "delete_sweep", "edit", "insert_drive_file", "open_in_browser", "open_with", "pageview",
     "pause_circle_filled", "play_arrow", "play_circle_filled", "play_circle_outline", "star", "stop", "subject",
 );
 

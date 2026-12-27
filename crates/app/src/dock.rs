@@ -74,6 +74,14 @@ pub struct Dock {
 
 struct ResizeDock;
 
+/// The user wants to see a release of Helm.
+pub struct ShowRelease {
+    pub namespace: String,
+    pub name: String,
+}
+
+impl EventEmitter<ShowRelease> for Dock {}
+
 actions!(dock, [Minimize, CloseTab, NextTab, PreviousTab]);
 
 pub fn bind_keys(cx: &mut App) {
@@ -226,10 +234,10 @@ impl Dock {
         }
     }
 
-    /// Adds a tab with a view of another module.
-    pub fn open_edit(&mut self, key: Option<String>, title: String, view: Entity<EditView>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds a tab with a view of another module. The view closes it with `Saved`.
+    pub fn open_view<V: Render + Focusable + EventEmitter<Saved>>(&mut self, key: Option<String>, title: String, icon: &'static str, view: Entity<V>, window: &mut Window, cx: &mut Context<Self>) {
         let body = Body::View(view.clone().into(), view.focus_handle(cx));
-        let id = self.add(key, title, "edit", body, cx);
+        let id = self.add(key, title, icon, body, cx);
         let events = cx.subscribe_in(&view, window, move |this, _, Saved, window, cx| this.close(id, Close::One, window, cx));
         if let Some(tab) = self.tabs.last_mut() {
             tab._events = Some(events);
@@ -353,7 +361,7 @@ impl Dock {
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close(id, Close::One, window, cx)))
             .relative()
             .when(active, |el| el.child(div().absolute().left_0().bottom_0().w_full().h(px(1.)).bg(p.primary)))
-            .child(ui::material(tab.icon, ui::ICON_SMALLEST))
+            .child(ui::glyph(tab.icon, ui::ICON_SMALLEST))
             .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
             .child(
                 ui::icon_button(("close-dock-tab", id), "close", "Close tab", ui::ICON_SMALLEST, cx)
@@ -406,7 +414,7 @@ impl Dock {
     pub fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dock = cx.entity().downgrade();
         let view = cx.new(|cx| EditView::create(dock, window, cx));
-        self.open_edit(None, "Create resource".into(), view, window, cx);
+        self.open_view(None, "Create resource".into(), "edit", view, window, cx);
     }
 }
 

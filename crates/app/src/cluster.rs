@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -20,6 +21,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use k8r_core::actions::{Target, run};
 use k8r_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
+use k8r_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
 use k8r_core::kinds::{Kind, Menu, group_of};
 use k8r_core::kubeconfig::Entry;
 use k8r_core::model::{Cell, ObjectRef, Row};
@@ -30,9 +32,11 @@ use k8r_core::usage::{self, Usages};
 use k8r_core::watch::{self, Items, Query, Update};
 
 use crate::act;
-use crate::dock::{Dock, Link};
+use crate::charts::{self, ChartDrawer};
+use crate::dock::{Dock, Link, ShowRelease};
 use crate::drawer::Drawer;
 use crate::forwards;
+use crate::helm::{self, ReleaseDrawer};
 use crate::list::{Layout, ListEvent, ListView, now};
 use crate::overview::{ClusterOverview, OpenSettings, WorkloadsOverview};
 use crate::store::store;
@@ -47,6 +51,36 @@ const FORWARDS: &str = "port-forwards";
 const FORWARDS_TITLE: &str = "Port Forwarding";
 const CLUSTER: &str = "cluster-overview";
 const WORKLOADS: &str = "workloads-overview";
+const RELEASES: &str = "helm-releases";
+const CHARTS: &str = "helm-charts";
+
+/// What the rows of a list are.
+#[derive(Clone)]
+enum Rows {
+    Kind(ApiResource),
+    Forwards,
+    Releases,
+    Charts,
+}
+
+/// The pages of a group that show no kind of the API.
+fn own_pages(menu: Menu) -> &'static [(&'static str, &'static str)] {
+    match menu {
+        Menu::Workloads => &[(WORKLOADS, "Overview")],
+        Menu::Network => &[(FORWARDS, FORWARDS_TITLE)],
+        Menu::Helm => &[(CHARTS, "Charts"), (RELEASES, "Releases")],
+        _ => &[],
+    }
+}
+
+/// The open panel at the right side.
+struct Panel {
+    view: AnyView,
+    /// The view, when it shows an object.
+    object: Option<Entity<Drawer>>,
+    release: Option<Entity<ReleaseDrawer>>,
+    _events: Subscription,
+}
 
 /// A page that is not a list.
 enum Overview {
@@ -76,7 +110,12 @@ pub struct ClusterPane {
     dock: Option<Entity<Dock>>,
     /// The open menu of a row and its place.
     menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
-    drawer: Option<(Entity<Drawer>, Subscription)>,
+    drawer: Option<Panel>,
+    /// The rows of the open list of releases or of charts, by the uid of their row.
+    releases: BTreeMap<Arc<str>, Arc<Release>>,
+    charts: BTreeMap<Arc<str>, Chart>,
+    /// The release that opens when it is in the list.
+    wanted: Option<String>,
     drawer_width: f32,
     namespaces: Entity<NamespaceFilter>,
     expanded: BTreeMap<String, bool>,
@@ -87,7 +126,7 @@ pub struct ClusterPane {
     _extra: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _list_events: Vec<Subscription>,
-    _dock: Option<Subscription>,
+    _dock: Option<[Subscription; 2]>,
     _menu: Task<()>,
 }
 
@@ -140,6 +179,9 @@ impl ClusterPane {
             dock: None,
             menu: None,
             drawer: None,
+            releases: BTreeMap::new(),
+            charts: BTreeMap::new(),
+            wanted: None,
             drawer_width: DRAWER_WIDTH,
             namespaces,
             expanded: view.expanded,
@@ -213,24 +255,155 @@ impl ClusterPane {
     fn open_dock(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
         let dock = cx.new(|cx| Dock::new(Some(link), cx));
         dock.update(cx, |dock, cx| dock.restart_forwards(window, cx));
-        self._dock = Some(cx.observe(&dock, |this, _, cx| {
+        let changed = cx.observe(&dock, |this, _, cx| {
             if this.page == FORWARDS {
                 this.show_forwards(cx);
             }
             cx.notify();
-        }));
+        });
+        let asked = cx.subscribe_in(&dock, window, |this, _, ShowRelease { namespace, name }, window, cx| {
+            this.wanted = Some(format!("{namespace}/{name}"));
+            let selected = this.namespaces.read(cx).selected.clone();
+            if !selected.is_empty() && !selected.contains(namespace) {
+                this.namespaces.update(cx, |filter, cx| filter.select(vec![namespace.clone()], cx));
+            }
+            if this.page == RELEASES { this.show_wanted(window, cx) } else { this.navigate(RELEASES.into(), window, cx) }
+        });
+        self._dock = Some([changed, asked]);
         self.dock = Some(dock);
+    }
+
+    /// Opens a list and saves what the user changes in it.
+    fn show_list(&mut self, list: Entity<ListView>, table: String, rows: Rows, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_list();
+        self._list_events.push(cx.subscribe_in(&list, window, move |this, list, event, window, cx| this.on_list_event(&table, &rows, list, event, window, cx)));
+        self.list = Some(list);
+        cx.notify();
     }
 
     fn open_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.layout(forwards::TABLE, cx);
         let list = cx.new(|cx| ListView::new(FORWARDS_TITLE, forwards::columns(), layout, window, cx));
-        self.close_list();
-        self._list_events.push(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
-            this.on_list_event(forwards::TABLE, None, list, event, window, cx);
-        }));
-        self.list = Some(list);
+        self.show_list(list, forwards::TABLE.into(), Rows::Forwards, window, cx);
         self.show_forwards(cx);
+    }
+
+    fn open_releases(&mut self, cluster: &Cluster, window: &mut Window, cx: &mut Context<Self>) {
+        let (layout, filter) = (self.layout(helm::TABLE, cx), self.namespaces.clone());
+        let list = cx.new(|cx| {
+            let mut list = ListView::new("Releases", helm::columns(), layout, window, cx);
+            list.filters = Some(filter.into());
+            list
+        });
+        self.show_list(list.clone(), helm::TABLE.into(), Rows::Releases, window, cx);
+        // A release can have a megabyte.
+        let query = Query { labels: RELEASE_LABELS.into(), page: 25, ..self.query(cluster, cx) };
+        let kinds: Vec<_> = ["Secret", "ConfigMap"].into_iter().filter_map(|k| cluster.kind("", k).map(|kind| (k, kind.clone()))).collect();
+        if kinds.is_empty() {
+            return list.update(cx, |list, cx| list.set_error(Some("You may not list Secrets in this cluster. Helm keeps its releases there.".into()), cx));
+        }
+        let lists: Vec<_> = kinds.into_iter().map(|(name, kind)| (name, watch::follow(cluster.client.clone(), kind, query.clone(), move |object| Release::read(name, object)))).collect();
+        self._watch = cx.spawn_in(window, async move |this, cx| {
+            // The first list has the default place of releases, so only its problems are shown.
+            let mut lists: Vec<_> = lists.into_iter().map(|(_, list)| (list, Items::default(), false)).collect();
+            loop {
+                let next = lists.iter_mut().enumerate().map(|(ix, (list, ..))| Box::pin(async move { (ix, list.updates.next().await) }));
+                let ((ix, update), ..) = futures::future::select_all(next).await;
+                let (Some(update), Some((_, items, loaded))) = (update, lists.get_mut(ix)) else { return };
+                let error = items.apply(update).err();
+                *loaded = true;
+                if ix > 0 && (error.is_some() || !lists.first().is_some_and(|l| l.2)) {
+                    continue;
+                }
+                let all = latest(lists.iter().flat_map(|(_, items, _)| items.iter()));
+                if this.update_in(cx, |this, window, cx| this.show_releases(all, error, window, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn show_releases(&mut self, all: Vec<Arc<Release>>, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = &self.list else { return };
+        let rows: Vec<_> = all.iter().map(|r| helm::row(r)).collect();
+        self.releases = rows.iter().map(|r| r.uid.clone()).zip(all).collect();
+        list.update(cx, |list, cx| {
+            list.update_rows(Update::Reset(None, rows), cx);
+            list.set_error(error.map(Into::into), cx);
+        });
+        if let Some(drawer) = self.drawer.as_ref().and_then(|d| d.release.clone()) {
+            let release = self.releases.get(&*helm::uid(drawer.read(cx).release())).cloned();
+            drawer.update(cx, |drawer, cx| drawer.set_release(release, window, cx));
+        }
+        self.show_wanted(window, cx);
+    }
+
+    /// Opens the release that another part of the app asked for.
+    fn show_wanted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.wanted.as_deref().and_then(|uid| self.releases.get(uid)).map(|r| helm::row(r)) else { return };
+        self.wanted = None;
+        if let Some(list) = self.list.clone() {
+            self.on_list_event(helm::TABLE, &Rows::Releases, &list, &ListEvent::Open(row), window, cx);
+        }
+    }
+
+    fn open_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.layout(charts::TABLE, cx);
+        let list = cx.new(|cx| {
+            let mut list = ListView::new("Charts", charts::columns(), layout, window, cx);
+            list.acts = false;
+            list.set_placeholder("Search Helm Charts...", window, cx);
+            list
+        });
+        self.show_list(list, charts::TABLE.into(), Rows::Charts, window, cx);
+        self.load_charts(window, cx);
+    }
+
+    /// Shows the charts of the files on this computer. Once in a run of the app the files are loaded again.
+    fn load_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        static UPDATED: AtomicBool = AtomicBool::new(false);
+        let Some(dock) = self.dock.clone() else { return };
+        self._watch = cx.spawn_in(window, async move |this, cx| {
+            let updates = !UPDATED.swap(true, Ordering::Relaxed);
+            for update in [false, true].into_iter().take(1 + usize::from(updates)) {
+                let work = dock.update(cx, |dock, cx| {
+                    dock.with_helm(
+                        move |helm| async move {
+                            // An old file is better than none, so the problem is only a note.
+                            let problem = if update { helm.update().await.err() } else { None };
+                            let (charts, mut problems) = helm.charts().await?;
+                            problems.extend(problem.map(|e| e.to_string()));
+                            Ok((charts, problems))
+                        },
+                        cx,
+                    )
+                });
+                let result = work.await;
+                if update && !result.as_ref().is_ok_and(|(_, problems)| problems.is_empty()) {
+                    UPDATED.store(false, Ordering::Relaxed);
+                }
+                // The page can be closed before the answer comes.
+                let shown = this.update_in(cx, |this, window, cx| this.show_charts(result, window, cx));
+                if shown.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn show_charts(&mut self, result: Result<(Vec<Chart>, Vec<String>), String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = &self.list else { return };
+        match result {
+            Ok((all, problems)) => {
+                let rows = all.iter().map(charts::row).collect();
+                self.charts = charts::by_uid(all);
+                list.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
+                if !problems.is_empty() {
+                    window.push_notification(Notification::warning(problems.join("\n")), cx);
+                }
+            }
+            Err(error) => list.update(cx, |list, cx| list.set_error(Some(error.into()), cx)),
+        }
     }
 
     fn show_forwards(&self, cx: &mut Context<Self>) {
@@ -317,8 +490,10 @@ impl ClusterPane {
         if let Some(list) = &self.list {
             list.update(cx, |_, cx| cx.notify());
         }
-        if let Some((drawer, _)) = &self.drawer {
-            drawer.update(cx, |drawer, cx| drawer.tick(cx));
+        match &self.drawer {
+            Some(Panel { object: Some(drawer), .. }) => drawer.update(cx, |drawer, cx| drawer.tick(cx)),
+            Some(panel) => App::notify(cx, panel.view.entity_id()),
+            None => {}
         }
     }
 
@@ -329,6 +504,10 @@ impl ClusterPane {
         let (group, name) = page.split_once('/').unwrap_or(("", &page));
         if page == FORWARDS {
             self.open_forwards(window, cx);
+        } else if page == RELEASES {
+            self.open_releases(&cluster, window, cx);
+        } else if page == CHARTS {
+            self.open_charts(window, cx);
         } else if page == WORKLOADS {
             self.open_workloads(cluster, window, cx);
         } else if page == CLUSTER && cluster.kind("", "Node").is_some() {
@@ -370,6 +549,8 @@ impl ClusterPane {
     fn close_list(&mut self) {
         self.list = None;
         self.overview = None;
+        self.releases.clear();
+        self.charts.clear();
         self._watch = Task::ready(());
         self._extra.clear();
         self._list_events.clear();
@@ -520,9 +701,8 @@ impl ClusterPane {
             list.filters = filters;
             list
         });
-        self.close_list();
+        self.show_list(list.clone(), table.clone(), Rows::Kind(kind.api.clone()), window, cx);
         let query = self.query(cluster, cx);
-        let api = kind.api.clone();
         self._extra = match &*table {
             "storage_volume_claims" => vec![self.follow_claims(cluster, query.clone(), &list, cx)],
             "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx).into_iter().collect(),
@@ -540,11 +720,6 @@ impl ClusterPane {
                 }
             }
         });
-        self._list_events.push(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
-            this.on_list_event(&table, Some(&api), list, event, window, cx);
-        }));
-        self.list = Some(list);
-        cx.notify();
     }
 
     /// The pods of each claim, for the list of claims. The API does not have them in the claim.
@@ -580,49 +755,77 @@ impl ClusterPane {
         })
     }
 
-    /// `api` is `None` in the list of the port-forwards.
-    fn on_list_event(&mut self, table: &str, api: Option<&ApiResource>, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_list_event(&mut self, table: &str, rows: &Rows, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ListEvent::Menu(row, at) => match (api, &self.dock) {
-                (Some(api), _) => {
-                    if let Some(target) = self.target_of(api, row) {
-                        self.ask_menu(target, *at, window, cx);
-                    }
-                }
-                (None, Some(dock)) => {
-                    if let Some(menu) = forwards::popup(dock, &row.uid, window, cx) {
-                        self.show_menu(menu, *at, window, cx);
-                    }
-                }
-                (None, None) => {}
-            },
-            ListEvent::Remove(rows) => {
+            ListEvent::Menu(row, at) => {
                 let Some(dock) = self.dock.clone() else { return };
-                if let Some(api) = api {
-                    let targets = rows.iter().filter_map(|row| self.target_of(api, row)).collect();
-                    dock.update(cx, |dock, cx| dock.remove_all(targets, window, cx));
-                } else {
-                    let keys = rows.iter().map(|r| r.uid.to_string()).collect();
-                    dock.update(cx, |dock, cx| dock.remove_forwards(keys, window, cx));
+                let menu = match rows {
+                    Rows::Kind(api) => {
+                        if let Some(target) = self.target_of(api, row) {
+                            self.ask_menu(target, *at, window, cx);
+                        }
+                        None
+                    }
+                    Rows::Forwards => forwards::popup(&dock, &row.uid, window, cx),
+                    Rows::Releases => self.releases.get(&row.uid).map(|release| helm::popup(&dock, release, window, cx)),
+                    Rows::Charts => None,
+                };
+                if let Some(menu) = menu {
+                    self.show_menu(menu, *at, window, cx);
+                }
+            }
+            ListEvent::Remove(marked) => {
+                let Some(dock) = self.dock.clone() else { return };
+                match rows {
+                    Rows::Kind(api) => {
+                        let targets = marked.iter().filter_map(|row| self.target_of(api, row)).collect();
+                        dock.update(cx, |dock, cx| dock.remove_all(targets, window, cx));
+                    }
+                    Rows::Forwards => {
+                        let keys = marked.iter().map(|r| r.uid.to_string()).collect();
+                        dock.update(cx, |dock, cx| dock.remove_forwards(keys, window, cx));
+                    }
+                    Rows::Releases => {
+                        let releases = marked.iter().filter_map(|r| self.releases.get(&r.uid).cloned()).collect();
+                        dock.update(cx, |dock, cx| dock.uninstall(releases, window, cx));
+                    }
+                    Rows::Charts => {}
                 }
             }
             ListEvent::Open(row) => {
                 list.update(cx, |list, cx| list.set_open(Some(row.uid.clone()), cx));
-                let Some(api) = api else {
-                    // A forward has no details of its own, so its object opens.
-                    let forward = self.dock.as_ref().and_then(|dock| dock.read(cx).forward(&row.uid, cx));
-                    if let Some((forward, _)) = forward {
-                        self.follow(&forwards::target(&forward), window, cx);
+                match rows {
+                    Rows::Kind(api) => {
+                        let target = ObjectRef {
+                            api_version: api.api_version.as_str().into(),
+                            kind: api.kind.as_str().into(),
+                            namespace: row.namespace.clone(),
+                            name: row.name.clone(),
+                        };
+                        self.follow(&target, window, cx);
                     }
-                    return;
-                };
-                let target = ObjectRef {
-                    api_version: api.api_version.as_str().into(),
-                    kind: api.kind.as_str().into(),
-                    namespace: row.namespace.clone(),
-                    name: row.name.clone(),
-                };
-                self.follow(&target, window, cx);
+                    // A forward has no details of its own, so its object opens.
+                    Rows::Forwards => {
+                        let forward = self.dock.as_ref().and_then(|dock| dock.read(cx).forward(&row.uid, cx));
+                        if let Some((forward, _)) = forward {
+                            self.follow(&forwards::target(&forward), window, cx);
+                        }
+                    }
+                    Rows::Releases => {
+                        let (Status::Ready(cluster), Some(dock), Some(release)) = (&self.status, &self.dock, self.releases.get(&row.uid)) else { return };
+                        let (cluster, dock, release) = (cluster.clone(), dock.clone(), release.clone());
+                        let view = cx.new(|cx| ReleaseDrawer::new(dock, cluster, release, window, cx));
+                        self.show_panel(&view, window, cx);
+                        if let Some(panel) = &mut self.drawer {
+                            panel.release = Some(view);
+                        }
+                    }
+                    Rows::Charts => {
+                        let (Some(dock), Some(chart)) = (self.dock.clone(), self.charts.get(&row.uid)) else { return };
+                        let view = cx.new(|cx| ChartDrawer::new(dock, chart, window, cx));
+                        self.show_panel(&view, window, cx);
+                    }
+                }
             }
             ListEvent::Close => self.close_drawer(cx),
             ListEvent::Follow(target) => self.follow(target, window, cx),
@@ -662,11 +865,18 @@ impl ClusterPane {
         let cluster = cluster.clone();
         let source = self.source(&cluster, cx);
         let drawer = cx.new(|cx| Drawer::new(dock, (cluster, source), target.clone(), api, window, cx));
-        let events = cx.subscribe_in(&drawer, window, |this, _, event, window, cx| match event {
+        self.show_panel(&drawer, window, cx);
+        if let Some(panel) = &mut self.drawer {
+            panel.object = Some(drawer);
+        }
+    }
+
+    fn show_panel<V: Render + EventEmitter<ListEvent>>(&mut self, view: &Entity<V>, window: &mut Window, cx: &mut Context<Self>) {
+        let _events = cx.subscribe_in(view, window, |this, _, event, window, cx| match event {
             ListEvent::Close => this.close_drawer(cx),
             _ => this.on_link(event, window, cx),
         });
-        self.drawer = Some((drawer, events));
+        self.drawer = Some(Panel { view: view.clone().into(), object: None, release: None, _events });
         cx.notify();
     }
 
@@ -720,16 +930,17 @@ impl ClusterPane {
             (40, Menu::Config, "sidebar-item-config", "Config", "list"),
             (50, Menu::Network, "sidebar-item-network", "Network", "device_hub"),
             (60, Menu::Storage, "sidebar-item-storage", "Storage", "storage"),
+            (90, Menu::Helm, "sidebar-item-helm", "Helm", "helm"),
             (100, Menu::Access, "sidebar-item-user-management", "Access Control", "security"),
             (110, Menu::Custom, "sidebar-item-custom-resources", "Custom Resources", "extension"),
         ];
         for (order, menu, id, title, icon) in groups {
             let mut children = of(menu);
-            if menu == Menu::Workloads && !children.is_empty() {
-                children.insert(0, Child::page(WORKLOADS.into(), "Overview"));
-            }
-            if menu == Menu::Network {
-                children.push(Child::page(FORWARDS.into(), FORWARDS_TITLE));
+            let own = own_pages(menu).iter().map(|(page, title)| Child::page((*page).into(), *title));
+            match menu {
+                Menu::Workloads if children.is_empty() => {}
+                Menu::Workloads => drop(children.splice(0..0, own)),
+                _ => children.extend(own),
             }
             if menu == Menu::Custom {
                 let mut last = "";
@@ -751,7 +962,7 @@ impl ClusterPane {
             if children.is_empty() {
                 continue;
             }
-            let icon = if menu == Menu::Workloads {
+            let icon = if matches!(menu, Menu::Workloads | Menu::Helm) {
                 ui::svg_icon(icon, ui::ICON_SMALL).text_color(if children.iter().any(|c| c.id == self.page) { p.sidebar_active_color } else { p.text_color_secondary }).into_any_element()
             } else {
                 ui::material(icon, ui::ICON_SMALL).into_any_element()
@@ -796,18 +1007,18 @@ impl ClusterPane {
     /// The kinds of the open group, above the list. A page without a group has no tabs.
     fn render_tabs(&self, cluster: &Cluster, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let page_of = |k: &Arc<Kind>| key(&k.api.group, &k.api.kind);
-        let menu = if self.page == FORWARDS { Menu::Network } else if self.page == WORKLOADS { Menu::Workloads } else { cluster.kinds.iter().find(|k| page_of(k) == self.page)?.menu };
+        let own = [Menu::Workloads, Menu::Network, Menu::Helm].into_iter().find(|menu| own_pages(*menu).iter().any(|(page, _)| *page == self.page));
+        let menu = own.or_else(|| cluster.kinds.iter().find(|k| page_of(k) == self.page).map(|k| k.menu))?;
         if matches!(menu, Menu::Top | Menu::Custom) {
             return None;
         }
         let p = pal(cx);
         let (active, line) = (p.layout_tabs_active_color, p.primary);
         let kinds = cluster.kinds.iter().filter(|k| k.menu == menu).map(|kind| (page_of(kind), SharedString::from(kind.title.to_string())));
-        let tabs: Vec<_> = (menu == Menu::Workloads)
-            .then(|| (WORKLOADS.into(), "Overview".into()))
+        let mut pages: Vec<(String, SharedString)> = own_pages(menu).iter().map(|(page, title)| ((*page).into(), (*title).into())).collect();
+        if menu == Menu::Workloads { pages.extend(kinds) } else { drop(pages.splice(0..0, kinds)) }
+        let tabs: Vec<_> = pages
             .into_iter()
-            .chain(kinds)
-            .chain((menu == Menu::Network).then(|| (FORWARDS.into(), FORWARDS_TITLE.into())))
             .map(|(page, title)| {
                 let current = page == self.page;
                 div()
@@ -921,11 +1132,10 @@ impl ClusterPane {
         let mut items = store(cx).read(cx).state.favorites.items.clone();
         items.sort_by_key(|f| f.order);
         let find = |f: Favorite| {
-            if f.id == FORWARDS || f.title == FORWARDS_TITLE {
-                return Some(Child::page(FORWARDS.into(), f.title));
-            }
-            if f.id == WORKLOADS {
-                return Some(Child::page(WORKLOADS.into(), f.title));
+            let own = [Menu::Workloads, Menu::Network, Menu::Helm].into_iter().flat_map(own_pages);
+            // `Overview` alone names more than one page.
+            if let Some((page, _)) = own.into_iter().find(|(page, title)| f.id == *page || f.title == *title && *title != "Overview") {
+                return Some(Child::page((*page).into(), f.title));
             }
             let built_in = cluster.kinds.iter().find(|k| key(&k.api.group, &k.api.kind) == f.id || k.title == f.title);
             let custom = || cluster.custom.iter().find(|c| key(&c.api.group, &c.api.kind) == f.id);
@@ -994,7 +1204,7 @@ impl Render for ClusterPane {
             Status::Ready(cluster) => {
                 let cluster = cluster.clone();
                 let blue = pal(cx).blue;
-                let drawer = self.drawer.as_ref().map(|(drawer, _)| {
+                let drawer = self.drawer.as_ref().map(|Panel { view: drawer, .. }| {
                     div().absolute().top_0().right_0().h_full().max_w(relative(0.95)).w(px(self.drawer_width)).child(drawer.clone()).child(
                         div()
                             .id("drawer-edge")

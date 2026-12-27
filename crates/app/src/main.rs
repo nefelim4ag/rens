@@ -37,6 +37,10 @@ use std::borrow::Cow;
 
 use gpui_kit::*;
 
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// The icons of Freelens, then the ones of GPUI Kit.
 struct Assets;
 

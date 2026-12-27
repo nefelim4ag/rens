@@ -106,8 +106,12 @@ const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
 
 /// The text of a secret value, or `None` when it is not base64 or not text.
 pub fn decode(base64: &str) -> Option<String> {
+    String::from_utf8(decode_bytes(base64)?).ok()
+}
+
+pub(crate) fn decode_bytes(base64: &str) -> Option<Vec<u8>> {
     let bytes: k8s_openapi::ByteString = serde_json::from_value(Value::String(base64.into())).ok()?;
-    String::from_utf8(bytes.0).ok()
+    Some(bytes.0)
 }
 
 /// The part that all kinds have.

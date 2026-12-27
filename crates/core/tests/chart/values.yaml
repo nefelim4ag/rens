@@ -1,0 +1,4 @@
+# The seconds that the hook before each change needs.
+wait: 0
+text: hello
+remove: me

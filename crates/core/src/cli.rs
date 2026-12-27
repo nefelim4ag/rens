@@ -22,6 +22,7 @@ use crate::{Error, Result, edit, files, kubeconfig};
 pub struct Cli {
     pub kubeconfig: PathBuf,
     pub kubectl: PathBuf,
+    pub helm: Option<PathBuf>,
     /// What each program gets: the environment of the login shell and `KUBECONFIG`.
     pub env: Env,
 }
@@ -30,11 +31,10 @@ impl Cli {
     /// Blocks on files.
     pub fn new(path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env) -> Result<Self> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
-        let own = [&settings.preferences.kubectl_path, &preferences.kubectl_binaries_path].into_iter().find(|p| !p.trim().is_empty());
-        let kubectl = match own {
-            Some(path) => files::expand(path.trim()),
-            None => find("kubectl", env).ok_or_else(|| Error::Command("kubectl is not in the PATH of the login shell. Install it, or set its path in the settings.".into()))?,
-        };
+        let program = |own: [&String; 2], name| own.into_iter().find(|p| !p.trim().is_empty()).map(|p| files::expand(p.trim())).or_else(|| find(name, env));
+        let kubectl = program([&settings.preferences.kubectl_path, &preferences.kubectl_binaries_path], "kubectl");
+        let kubectl = kubectl.ok_or_else(|| Error::Command("kubectl is not in the PATH of the login shell. Install it, or set its path in the settings.".into()))?;
+        let helm = program([&settings.preferences.helm_path, &preferences.helm_binaries_path], "helm");
         let config = isolated(kubeconfig::read(path)?, path, context, settings.preferences.https_proxy.trim())?;
         let text = serde_json::to_vec(&config).map_err(|e| Error::Kubeconfig(e.to_string()))?;
         // shortcut: a crash leaves the file in the private temporary folder, delete old ones at the start if that matters
@@ -43,7 +43,7 @@ impl Cli {
         files::write_private(&kubeconfig, &text)?;
         let mut env = env.clone();
         env.insert("KUBECONFIG".into(), kubeconfig.display().to_string());
-        Ok(Self { kubeconfig, kubectl, env })
+        Ok(Self { kubeconfig, kubectl, helm, env })
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -280,7 +280,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let config = own.join("kubeconfig");
         let env = Env::from([("HOME".to_owned(), home.display().to_string()), ("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "dumb".to_owned())]);
-        let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), env };
+        let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), helm: None, env };
         for (shell, seen, history) in [("/bin/zsh", " .zshenv .zprofile .zshrc .zlogin", ".zsh_history"), ("/bin/bash", " .bash_profile", ".bash_history")] {
             let (args, env) = cli.shell(shell).unwrap();
             let mut child = std::process::Command::new(shell).args(args).arg("-i").env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();

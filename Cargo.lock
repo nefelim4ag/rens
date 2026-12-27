@@ -4222,6 +4222,7 @@ dependencies = [
 name = "k8r-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "futures",
  "http",
  "jiff 0.2.46",

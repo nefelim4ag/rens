@@ -9,6 +9,7 @@ pub mod edit;
 pub mod error;
 pub mod files;
 pub mod format;
+pub mod helm;
 pub mod json;
 pub mod kinds;
 pub mod kubeconfig;

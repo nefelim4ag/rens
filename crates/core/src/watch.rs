@@ -100,6 +100,8 @@ pub struct Query {
     pub fallback: Vec<String>,
     pub labels: String,
     pub fields: String,
+    /// How many objects one answer has. Zero means the usual number.
+    pub page: u32,
 }
 
 /// What is kept of an object of a list.
@@ -200,7 +202,11 @@ fn events(client: &Client, kind: &Kind, query: &Query, namespace: Option<&str>) 
         label_selector: Some(query.labels.clone()).filter(|s| !s.is_empty()),
         field_selector: Some(query.fields.clone()).filter(|s| !s.is_empty()),
         // A CRD can have a schema of a megabyte.
-        page_size: Some(if kind.api.kind == "CustomResourceDefinition" { 25 } else { 500 }),
+        page_size: Some(match query.page {
+            0 if kind.api.kind == "CustomResourceDefinition" => 25,
+            0 => 500,
+            page => page,
+        }),
         ..Default::default()
     };
     let scope: Option<Arc<str>> = namespace.map(Into::into);

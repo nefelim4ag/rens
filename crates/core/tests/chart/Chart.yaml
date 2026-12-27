@@ -1,0 +1,5 @@
+apiVersion: v2
+name: small
+description: A chart for the tests of k8r
+version: 1.0.0
+appVersion: "1.10"

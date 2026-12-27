@@ -239,6 +239,7 @@ impl Drawer {
                 fallback: self.cluster.namespaces.clone(),
                 labels: query.labels.clone(),
                 fields: query.fields.clone(),
+                ..Query::default()
             };
             let mut updates = watch::list(self.cluster.client.clone(), kind.clone(), list);
             let id = query.clone();

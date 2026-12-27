@@ -1,6 +1,7 @@
 //! Tests that change a cluster. They refuse every context except `kind-k8r-test`:
 //! `cargo test -p k8r-core --test changes -- --ignored`
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -8,9 +9,11 @@ use k8r_core::actions::{Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_
 use k8r_core::cli::{self, Cli, Forward};
 use k8r_core::cluster::{Cluster, RUNTIME, connect};
 use k8r_core::edit;
+use k8r_core::helm::{self, Change, Helm, NewRepository, Release};
 use k8r_core::logs::{self, Source};
 use k8r_core::shell_env::Env;
 use k8r_core::state::{ClusterSettings, Preferences};
+use k8r_core::watch::{self, Items, Query};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -21,7 +24,15 @@ async fn test_cluster() -> (Cluster, Cli) {
     let path = k8r_core::files::home().join(".cache/k8r-test/kubeconfig");
     let entries = k8r_core::kubeconfig::scan(&path).unwrap();
     assert!(matches!(&entries[..], [e] if e.context == CONTEXT && e.server.starts_with("https://127.0.0.1:")), "not the test cluster");
-    let env: Env = std::env::vars().collect();
+    let mut env: Env = std::env::vars().collect();
+    // The repositories of the user must not change.
+    let folder = k8r_core::files::home().join(".cache/k8r-test/helm");
+    for (name, file) in [("HELM_REPOSITORY_CONFIG", "repositories.yaml"), ("HELM_REPOSITORY_CACHE", "cache"), ("HELM_CACHE_HOME", "cachehome")] {
+        env.insert(name.into(), folder.join(file).display().to_string());
+    }
+    // Helm must not follow these to another cluster.
+    env.insert("HELM_KUBECONTEXT".into(), "wrong".into());
+    env.insert("HELM_NAMESPACE".into(), "wrong".into());
     let settings = ClusterSettings::default();
     let cluster = connect(&path, CONTEXT, &settings, &env, |_| ()).await.unwrap();
     assert!(cluster.version.starts_with('v'));
@@ -178,5 +189,106 @@ fn cron_job_and_node() {
         drop(shell);
         tokio::task::spawn_blocking(cli::finish).await.unwrap();
         until("node shell", &pod, Value::is_null).await;
+    });
+}
+
+/// The last revision of a release, when it is as `test` wants it.
+async fn release(cluster: &Cluster, name: &str, test: impl Fn(&Release) -> bool) -> Option<Arc<Release>> {
+    let query = Query { labels: helm::RELEASES.into(), page: 25, ..Query::default() };
+    let mut list = watch::follow(cluster.client.clone(), cluster.kind("", "Secret").unwrap().clone(), query, |object| Release::read("Secret", object));
+    let mut items = Items::default();
+    let wait = async {
+        loop {
+            items.apply(list.updates.next().await.unwrap()).unwrap();
+            if let Some(release) = helm::latest(items.iter()).into_iter().find(|r| &*r.name == name && test(r)) {
+                return release;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait).await.ok()
+}
+
+#[test]
+#[ignore = "changes the kind cluster k8r-test and needs helm"]
+fn a_release_from_install_to_uninstall() {
+    RUNTIME.block_on(async {
+        let (cluster, cli) = test_cluster().await;
+        let tool = Helm::new(Arc::new(cli), true).unwrap();
+        let name = unique_name("live");
+        let chart = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/chart");
+        let details = async |release: &Release| helm::details(target(&cluster, "", &release.kind, release.namespace.as_deref(), &release.object)).await.unwrap();
+
+        // Helm reads YAML 1.1, so each of these texts is another value without quotes.
+        let own = json!({"on": "on", "n": "n", "y": "y", "012": "012", "a": ["1e3", "null", "~", "1.10", "0x1F", "0o14", "1_000", "2020-01-01", "12:30:45", "=", "<<", ".inf", "true", "", " x ", "a: b", "# c", "- d", "0b1", "+1", "off"],
+            "lines": "one\n  two\n\n", "tab": "a\tb", "remove": null, "number": 1.5, "big": 12345678, "flag": true, "empty": {}, "list": []});
+        let change = Change { name: name.clone(), namespace: "demo".into(), chart: chart.into(), version: "1.0.0".into(), values: edit::text(&own, true).unwrap(), force: false };
+        let (made, log) = tool.install(change.clone()).await.unwrap();
+        assert_eq!(made, name);
+        assert!(log.contains("The text is hello."), "{log}");
+        assert!(tool.install(change.clone()).await.unwrap_err().to_string().contains("in use"));
+        let first = release(&cluster, &name, |_| true).await.unwrap();
+        assert_eq!((first.revision, &*first.chart, &*first.version, &*first.app_version, &*first.status), (1, "small", "1.0.0", "1.10", "deployed"));
+        let loaded = details(&first).await;
+        assert_eq!(loaded.own, own);
+        assert_eq!((&loaded.all["text"], loaded.all.get("remove"), loaded.notes.trim()), (&json!("hello"), None, "The text is hello."));
+        assert_eq!(loaded.resources.unwrap()[0].name.to_string(), format!("{name}-small"));
+
+        // The text of all values gives the same values, and an empty text removes them.
+        tool.upgrade(Change { values: edit::text(&loaded.all, true).unwrap(), force: true, ..change.clone() }, "Secret").await.unwrap();
+        let second = release(&cluster, &name, |r| r.revision == 2 && &*r.status == "deployed").await.unwrap();
+        assert_eq!(details(&second).await.own, loaded.all);
+        tool.upgrade(Change { values: String::new(), ..change.clone() }, "Secret").await.unwrap();
+        let third = release(&cluster, &name, |r| r.revision == 3).await.unwrap();
+        assert!(details(&third).await.own.as_object().is_none_or(|o| o.is_empty()));
+        assert!(tool.upgrade(Change { values: "a: [".into(), ..change.clone() }, "Secret").await.unwrap_err().to_string().contains("yaml"));
+
+        let history = tool.history(&name, "demo", "Secret").await.unwrap();
+        assert_eq!(history.iter().map(|r| r.revision).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!((&*history[2].chart, &*history[2].app_version, &*history[2].status), ("small-1.0.0", "1.10", "superseded"));
+        tool.rollback(&name, "demo", 1, "Secret").await.unwrap();
+        let fourth = release(&cluster, &name, |r| r.revision == 4 && &*r.status == "deployed").await.unwrap();
+        assert_eq!(details(&fourth).await.own, own);
+
+        // Nobody waits for this one, as after a closed tab, and Helm finishes it.
+        let slow = tool.clone();
+        let task = k8r_core::actions::run(async move { slow.upgrade(Change { values: "wait: 4".into(), ..change }, "Secret").await });
+        drop(task);
+        drop(tool);
+        assert!(release(&cluster, &name, |r| r.revision == 5 && &*r.status == "pending-upgrade").await.is_some());
+        assert!(release(&cluster, &name, |r| r.revision == 5 && &*r.status == "deployed").await.is_some());
+
+        let (_, cli) = test_cluster().await;
+        let tool = Helm::new(Arc::new(cli), true).unwrap();
+        tool.uninstall(&name, "demo", "Secret").await.unwrap();
+        assert!(tool.uninstall(&name, "demo", "Secret").await.unwrap_err().to_string().contains("not found"));
+    });
+}
+
+#[test]
+#[ignore = "changes the Helm repositories of the test cluster and needs the internet"]
+fn repositories_and_charts() {
+    RUNTIME.block_on(async {
+        let (_, cli) = test_cluster().await;
+        let tool = Helm::new(Arc::new(cli), true).unwrap();
+        let names = async || tool.repositories().await.unwrap().into_iter().map(|r| r.name).collect::<Vec<_>>();
+        assert!(names().await.contains(&"metrics-server".to_owned()));
+        let new = NewRepository { name: "live-test".into(), url: "https://kubernetes-sigs.github.io/metrics-server/".into(), username: "someone".into(), password: "not a secret".into(), ..NewRepository::default() };
+        tool.add_repository(new).await.unwrap();
+        assert!(names().await.contains(&"live-test".to_owned()));
+        let bad = NewRepository { name: "live-bad".into(), url: "https://127.0.0.1:1/".into(), ..NewRepository::default() };
+        assert!(tool.add_repository(bad).await.is_err());
+
+        let (charts, problems) = tool.charts().await.unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(charts.iter().any(|c| &*c.repository == "prometheus-community" && c.newest.name == "kube-prometheus-stack"));
+        let versions = tool.versions(None, "metrics-server").await.unwrap();
+        assert!(versions.iter().any(|(r, _)| &**r == "live-test") && versions.iter().any(|(r, _)| &**r == "metrics-server"));
+        assert!(versions.windows(2).all(|w| helm::order(&w[0].1.version, &w[1].1.version).is_ge()));
+        let newest = &versions[0].1.version;
+        assert!(tool.show("readme", "metrics-server/metrics-server", newest).await.unwrap().contains("# Kubernetes Metrics Server"));
+        assert!(tool.show("values", "metrics-server/metrics-server", newest).await.unwrap().contains("# "));
+        assert!(tool.show("values", "metrics-server/none", newest).await.is_err());
+        tool.remove_repository("live-test").await.unwrap();
+        assert!(!names().await.contains(&"live-test".to_owned()));
     });
 }

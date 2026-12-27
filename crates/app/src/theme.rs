@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 use gpui_kit::*;
-use k8r_core::model::Tone;
-use k8r_core::state::Preferences;
-use k8r_core::theme::{Color, Palette, TerminalPalette, Theme, Variant};
+use rens_core::model::Tone;
+use rens_core::state::Preferences;
+use rens_core::theme::{Color, Palette, TerminalPalette, Theme, Variant};
 
 use crate::store::store;
 use crate::ui::{self, px};
@@ -19,7 +19,7 @@ pub const MONO: &str = "RobotoMono Nerd Font";
 /// GPUI takes a font with characters of different widths when it does not know the name.
 pub fn mono(name: &str, cx: &App) -> SharedString {
     let system = cx.text_system();
-    let missing = system.resolve_font(&font("k8r: no such font"));
+    let missing = system.resolve_font(&font("rens: no such font"));
     let names = [name.to_owned(), format!("{name} Nerd Font"), format!("{name} Mono")];
     let found = names.into_iter().find(|n| !name.is_empty() && system.resolve_font(&font(n.clone())) != missing);
     found.map_or_else(|| MONO.into(), Into::into)
@@ -60,7 +60,7 @@ pub fn tone(tone: Tone, cx: &App) -> Hsla {
 
 /// Applies the theme of the preferences. A name that is not known gives the default theme.
 /// `accent` belongs to the open cluster. It is empty when the one of the preferences counts.
-pub fn load(preferences: &Preferences, accent: &str, cx: &mut App) -> k8r_core::Result<()> {
+pub fn load(preferences: &Preferences, accent: &str, cx: &mut App) -> rens_core::Result<()> {
     let dark = match preferences.theme_variant.as_str() {
         "dark" => true,
         "light" => false,

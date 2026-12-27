@@ -75,7 +75,7 @@ async fn send(url: &Uri, net: &Net) -> Result<Response<Body>> {
     let client = Client::try_from(config)?;
     let path = url.path_and_query().map_or("/", |p| p.as_str());
     // Some servers, such as the one of GitHub, refuse a request without a name of the client.
-    let request = Request::get(path).header(header::USER_AGENT, "k8r").body(Body::empty()).map_err(|e| Error::Invalid(e.to_string()))?;
+    let request = Request::get(path).header(header::USER_AGENT, "rens").body(Body::empty()).map_err(|e| Error::Invalid(e.to_string()))?;
     client.send(request).await.map_err(Into::into)
 }
 

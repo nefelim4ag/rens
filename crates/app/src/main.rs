@@ -83,7 +83,7 @@ fn options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
         titlebar: Some(TitlebarOptions {
-            title: Some("k8r".into()),
+            title: Some("Rens".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.), px(13.))),
         }),
@@ -114,11 +114,11 @@ fn main() {
         logs::bind_keys(cx);
         commands::init(cx);
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
-            eprintln!("k8r: cannot load the fonts: {error}");
+            eprintln!("rens: cannot load the fonts: {error}");
         }
         let started = store::init(cx).and_then(|()| theme::load(&store::store(cx).read(cx).state.preferences.clone(), "", cx));
         if let Err(error) = started {
-            eprintln!("k8r: {error}");
+            eprintln!("rens: {error}");
             std::process::exit(1);
         }
         if std::env::args().any(|a| a == "--bench") {

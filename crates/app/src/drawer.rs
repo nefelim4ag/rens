@@ -1,4 +1,4 @@
-//! The panel with the details of one object. It draws `k8r_core::details` and knows no kinds.
+//! The panel with the details of one object. It draws `rens_core::details` and knows no kinds.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -14,16 +14,16 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::{Target, run, token_secrets};
-use k8r_core::cluster::{ApiResource, Cluster};
-use k8r_core::details::{self, Detail, Part, Port, Related};
-use k8r_core::kinds::Kind;
-use k8r_core::model::{Cell, Meter, ObjectRef, Row, Tone};
-use k8r_core::overview::fill_pod;
-use k8r_core::prometheus::Prometheus;
-use k8r_core::usage::{self, Usages};
-use k8r_core::watch::{self, Errors, Query, Update};
-use k8r_core::{format, json::Json, menu};
+use rens_core::actions::{Target, run, token_secrets};
+use rens_core::cluster::{ApiResource, Cluster};
+use rens_core::details::{self, Detail, Part, Port, Related};
+use rens_core::kinds::Kind;
+use rens_core::model::{Cell, Meter, ObjectRef, Row, Tone};
+use rens_core::overview::fill_pod;
+use rens_core::prometheus::Prometheus;
+use rens_core::usage::{self, Usages};
+use rens_core::watch::{self, Errors, Query, Update};
+use rens_core::{format, json::Json, menu};
 use serde_json::Value;
 
 use crate::act::container_item;
@@ -941,7 +941,7 @@ impl Drawer {
         } else {
             // The pod that uses the most CPU is the first one.
             let cpu = |r: &Row| list.kind.column("cpuUsage").and_then(|ix| r.cells.get(ix)).cloned().unwrap_or_default();
-            rows.sort_by(|a, b| k8r_core::model::natural(&a.name, &b.name).then_with(|| a.uid.cmp(&b.uid)));
+            rows.sort_by(|a, b| rens_core::model::natural(&a.name, &b.name).then_with(|| a.uid.cmp(&b.uid)));
             rows.sort_by(|a, b| cpu(b).compare(&cpu(a)));
         }
         let hidden = rows.len().saturating_sub(RELATED_ROWS);
@@ -967,7 +967,7 @@ impl Drawer {
                     let value = row.cells.get(*ix)?;
                     // The text of an event is what the user came to read, so it is not cut.
                     let content = match value {
-                        k8r_core::model::Cell::Text(text) if is_event => div().child(SharedString::from(text.clone())).into_any_element(),
+                        rens_core::model::Cell::Text(text) if is_event => div().child(SharedString::from(text.clone())).into_any_element(),
                         _ => match list.kind.columns.get(*ix).and_then(|c| self.share_of_node(&c.id, value, cx)) {
                             Some(bar) => bar,
                             None => render_cell(*ix, value, now, cx),

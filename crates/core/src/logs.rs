@@ -57,7 +57,7 @@ pub enum Update {
     Lines(Vec<Line>),
     /// The first lines of all sources are here.
     Loaded,
-    /// The log of a source cannot be read now. k8r tries again.
+    /// The log of a source cannot be read now. Rens tries again.
     Failed(u16, String),
 }
 

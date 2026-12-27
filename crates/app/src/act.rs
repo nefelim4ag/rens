@@ -17,12 +17,12 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::{DEFAULT_IMAGE, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, run, unique_name};
-use k8r_core::cli::{self, Cli};
-use k8r_core::json::Json;
-use k8r_core::menu::{self, Action, Debug};
-use k8r_core::kubeconfig::Entry;
-use k8r_core::{Result, edit, files};
+use rens_core::actions::{DEFAULT_IMAGE, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, run, unique_name};
+use rens_core::cli::{self, Cli};
+use rens_core::json::Json;
+use rens_core::menu::{self, Action, Debug};
+use rens_core::kubeconfig::Entry;
+use rens_core::{Result, edit, files};
 use serde_json::Value;
 
 use crate::dock::Dock;
@@ -86,7 +86,7 @@ fn act(dock: &WeakEntity<Dock>, object: &Arc<Value>, action: Action) -> impl Fn(
 }
 
 /// A container with the square of its state.
-pub fn container_item(title: String, state: k8r_core::model::Brick) -> PopupMenuItem {
+pub fn container_item(title: String, state: rens_core::model::Brick) -> PopupMenuItem {
     let name = title.clone();
     PopupMenuItem::element(move |_, cx| div().flex().items_center().gap(px(8.)).child(brick(&state, cx)).child(title.clone())).accessibility_label(name)
 }
@@ -396,7 +396,7 @@ impl Dock {
         let image = if image.trim().is_empty() { DEFAULT_IMAGE.to_owned() } else { image };
         let containers: Vec<_> = pod.list("/spec/containers").iter().map(|c| c.str("/name").to_owned()).collect();
         let names: Vec<_> = containers.iter().map(String::as_str).collect();
-        let chosen = k8r_core::logs::default_container(pod, &names).unwrap_or_default().to_owned();
+        let chosen = rens_core::logs::default_container(pod, &names).unwrap_or_default().to_owned();
         let form = cx.new(|cx| DebugForm {
             containers: containers.clone(),
             target: chosen,

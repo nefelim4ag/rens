@@ -1,5 +1,5 @@
 # One set of features for every debug command, so dependencies are not rebuilt between them.
 [alias]
-b = "build --workspace --features k8r/driver"
-t = "test --workspace --features k8r/driver"
-lint = "clippy --workspace --all-targets --features k8r/driver"
+b = "build --workspace --features rens/driver"
+t = "test --workspace --features rens/driver"
+lint = "clippy --workspace --all-targets --features rens/driver"

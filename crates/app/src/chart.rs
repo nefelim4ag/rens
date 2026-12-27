@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::chart::{axis_text, exact_text, has_bars, parts, point_time, ticks, time_ticks};
-use k8r_core::details::metrics::{Color, Unit};
-use k8r_core::prometheus::Window as Times;
+use rens_core::chart::{axis_text, exact_text, has_bars, parts, point_time, ticks, time_ticks};
+use rens_core::details::metrics::{Color, Unit};
+use rens_core::prometheus::Window as Times;
 
 use crate::theme::pal;
 use crate::ui::px;

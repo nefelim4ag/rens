@@ -1,21 +1,21 @@
-//! Checks against a real API server. They use only the context `kind-k8r-test` of a kubeconfig of their own:
-//! `cargo test -p k8r-core --test kind -- --ignored`
+//! Checks against a real API server. They use only the context `kind-rens-test` of a kubeconfig of their own:
+//! `cargo test -p rens-core --test kind -- --ignored`
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt;
-use k8r_core::cluster::{Cluster, RUNTIME, connect};
-use k8r_core::kinds::KINDS;
-use k8r_core::prometheus::{Prometheus, Provider, Range, Scope};
-use k8r_core::shell_env::Env;
-use k8r_core::state::{ClusterPreferences, ClusterSettings, PrometheusProvider, PrometheusService};
-use k8r_core::watch::{self, Query, Update};
+use rens_core::cluster::{Cluster, RUNTIME, connect};
+use rens_core::kinds::KINDS;
+use rens_core::prometheus::{Prometheus, Provider, Range, Scope};
+use rens_core::shell_env::Env;
+use rens_core::state::{ClusterPreferences, ClusterSettings, PrometheusProvider, PrometheusService};
+use rens_core::watch::{self, Query, Update};
 
-const CONTEXT: &str = "kind-k8r-test";
+const CONTEXT: &str = "kind-rens-test";
 
 fn kubeconfig() -> PathBuf {
-    k8r_core::files::home().join(".cache/k8r-test/kubeconfig")
+    rens_core::files::home().join(".cache/rens-test/kubeconfig")
 }
 
 async fn cluster(settings: &ClusterSettings) -> Cluster {
@@ -27,7 +27,7 @@ async fn soon<T>(work: impl Future<Output = T>) -> T {
 }
 
 #[test]
-#[ignore = "needs the kind cluster k8r-test"]
+#[ignore = "needs the kind cluster rens-test"]
 fn connects_and_lists_every_kind() {
     RUNTIME.block_on(async {
         let cluster = cluster(&ClusterSettings::default()).await;
@@ -58,11 +58,11 @@ fn connects_and_lists_every_kind() {
             let mut open = watch::object(cluster.client.clone(), kind.api.clone(), namespace, row.name.to_string());
             async move {
                 let object = soon(open.updates.next()).await.unwrap().unwrap().unwrap();
-                let details = k8r_core::details::of(&object);
+                let details = rens_core::details::of(&object);
                 // The common part shows the name. A kind with a panel of its own shows more than an unknown kind.
                 let mut unknown = object.clone();
                 unknown["kind"] = "NoSuchKind".into();
-                (kind.api.kind.clone(), details.len() > k8r_core::details::of(&unknown).len())
+                (kind.api.kind.clone(), details.len() > rens_core::details::of(&unknown).len())
             }
         });
         let bare: Vec<_> = futures::future::join_all(panels).await.into_iter().filter(|(_, more)| !more).map(|(kind, _)| kind).collect();
@@ -72,7 +72,7 @@ fn connects_and_lists_every_kind() {
 }
 
 #[test]
-#[ignore = "needs the kind cluster k8r-test"]
+#[ignore = "needs the kind cluster rens-test"]
 fn lists_by_namespace_and_follows_one_object() {
     RUNTIME.block_on(async {
         let settings = ClusterSettings { accessible_namespaces: vec!["kube-system".into(), "default".into()], ..Default::default() };
@@ -92,7 +92,7 @@ fn lists_by_namespace_and_follows_one_object() {
         let mut open = watch::object(cluster.client.clone(), pods.api.clone(), pod.namespace.as_deref().map(Into::into), pod.name.to_string());
         let object = soon(open.updates.next()).await.unwrap().unwrap().unwrap();
         assert_eq!((object["kind"].as_str(), object["metadata"]["name"].as_str()), (Some("Pod"), Some(&*pod.name)));
-        assert!(!k8r_core::details::of(&object).is_empty());
+        assert!(!rens_core::details::of(&object).is_empty());
         let mut gone = watch::object(cluster.client, pods.api.clone(), Some("default".into()), "no-such-pod".into());
         assert!(soon(gone.updates.next()).await.unwrap().unwrap().is_none());
     });
@@ -100,7 +100,7 @@ fn lists_by_namespace_and_follows_one_object() {
 
 /// Needs metrics-server and the chart `prometheus-community/prometheus` in the namespace `monitoring`.
 #[test]
-#[ignore = "needs the kind cluster k8r-test"]
+#[ignore = "needs the kind cluster rens-test"]
 fn prometheus_accepts_every_query() {
     RUNTIME.block_on(async {
         let cluster = cluster(&ClusterSettings::default()).await;
@@ -118,7 +118,7 @@ fn prometheus_accepts_every_query() {
         assert_eq!(found.provider().await.unwrap(), Provider::Helm);
         let nodes = found.ask(&Scope::Nodes, &["cpuUsage", "memoryUsage", "fsUsage", "memoryCapacity"], window).await.unwrap();
         for (name, series) in &nodes {
-            assert_eq!(series[0].labels["node"], "k8r-test-control-plane", "{name}");
+            assert_eq!(series[0].labels["node"], "rens-test-control-plane", "{name}");
             assert!(series[0].points.last().is_some_and(|(_, v)| *v > 0.), "{name}");
         }
         assert!(with("lens", "").provider().await.is_err());
@@ -129,7 +129,7 @@ fn prometheus_accepts_every_query() {
         let pod_names = "cpuUsage cpuRequests cpuLimits memoryUsage memoryRequests memoryLimits fsUsage fsWrites fsReads networkReceive networkTransmit";
         let cases = [
             (Scope::Cluster(Vec::new()), cluster_names),
-            (Scope::Cluster(vec![name("k8r-test-control-plane"), name("x")]), cluster_names),
+            (Scope::Cluster(vec![name("rens-test-control-plane"), name("x")]), cluster_names),
             (Scope::Nodes, cluster_names),
             (pods(""), pod_names),
             (pods("pod, container, namespace"), pod_names),
@@ -148,14 +148,14 @@ fn prometheus_accepts_every_query() {
             println!("{provider:?}: {full} of {} queries have numbers", answers.len());
         }
 
-        let usage = k8r_core::usage::pods(&cluster.client, &[], &[]).await.unwrap();
+        let usage = rens_core::usage::pods(&cluster.client, &[], &[]).await.unwrap();
         assert!(usage.values().any(|u| u.memory > 1e6), "{usage:?}");
-        assert!(k8r_core::usage::nodes(&cluster.client).await.unwrap().values().all(|u| u.cpu > 0.));
+        assert!(rens_core::usage::nodes(&cluster.client).await.unwrap().values().all(|u| u.cpu > 0.));
     });
 }
 
 #[test]
-#[ignore = "needs the kind cluster k8r-test"]
+#[ignore = "needs the kind cluster rens-test"]
 fn pages_and_rows_have_the_same_objects() {
     RUNTIME.block_on(async {
         let cluster = cluster(&ClusterSettings::default()).await;

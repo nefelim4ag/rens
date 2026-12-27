@@ -14,13 +14,13 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::run;
-use k8r_core::json::Json;
-use k8r_core::logs::{self, Line, PAGE, Source, Update};
-use k8r_core::model::natural;
-use k8r_core::theme::TerminalPalette;
-use k8r_core::watch::{self, Query};
-use k8r_core::{details, files, format, menu};
+use rens_core::actions::run;
+use rens_core::json::Json;
+use rens_core::logs::{self, Line, PAGE, Source, Update};
+use rens_core::model::natural;
+use rens_core::theme::TerminalPalette;
+use rens_core::watch::{self, Query};
+use rens_core::{details, files, format, menu};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
@@ -404,7 +404,7 @@ impl LogView {
         }
     }
 
-    fn set_preference(&self, change: impl FnOnce(&mut k8r_core::state::LogPreferences), cx: &mut Context<Self>) {
+    fn set_preference(&self, change: impl FnOnce(&mut rens_core::state::LogPreferences), cx: &mut Context<Self>) {
         store(cx).update(cx, |store, cx| store.change(cx, |state| change(&mut state.preferences.log_viewer_preferences)));
         // The height of each line is another one now.
         self.list.remeasure();
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(line.text, "a réd x\ty");
         let marks: Vec<_> = line.marks.iter().map(|(at, s)| (*at, s.bold, s.fg)).collect();
         assert_eq!(marks, [(2, true, Some(Color::Named(NamedColor::Red))), (6, false, None), (7, false, Some(Color::Indexed(200)))]);
-        let theme = k8r_core::theme::ThemeSource::parse(k8r_core::theme::BUILT_IN[0]).unwrap().resolve(k8r_core::theme::Variant::Dark, None).unwrap();
+        let theme = rens_core::theme::ThemeSource::parse(rens_core::theme::BUILT_IN[0]).unwrap().resolve(rens_core::theme::Variant::Dark, None).unwrap();
         let palette = theme.terminal.map(crate::theme::hsla);
         let plain = TextRun { len: 0, font: font(FONT), color: white(), background_color: None, underline: None, strikethrough: None };
         let found: Vec<_> = Regex::new("d x").unwrap().find_iter(&line.text).map(|m| m.range()).collect();

@@ -41,7 +41,7 @@ impl Cli {
     /// `config` is the content of the file at `path`. Blocks on files.
     pub fn new(config: &Kubeconfig, path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env, loaded: &Loaded) -> Result<Self> {
         let kubectl = program(&[&settings.preferences.kubectl_path, &loaded.kubectl, &preferences.kubectl_binaries_path], "kubectl", env);
-        let kubectl = kubectl.ok_or_else(|| Error::Command("k8r has no kubectl. It is not in the PATH of the login shell, and it was not downloaded. Set its path in the settings.".into()))?;
+        let kubectl = kubectl.ok_or_else(|| Error::Command("Rens has no kubectl. It is not in the PATH of the login shell, and it was not downloaded. Set its path in the settings.".into()))?;
         let helm = program(&[&settings.preferences.helm_path, &preferences.helm_binaries_path, &loaded.helm], "helm", env);
         let mut config = isolated(config.clone(), path, context, settings.preferences.https_proxy.trim())?;
         let namespace = settings.preferences.default_namespace.trim();
@@ -69,7 +69,7 @@ impl Cli {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let text = serde_json::to_vec(config).map_err(|e| Error::Kubeconfig(e.to_string()))?;
         // shortcut: a crash leaves the file in the private temporary folder, delete old ones at the start if that matters
-        let name = format!("k8r-{}-{}/kubeconfig", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
+        let name = format!("rens-{}-{}/kubeconfig", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
         let kubeconfig = std::env::temp_dir().join(name);
         files::write_private(&kubeconfig, &text)?;
         for env in [&mut env, &mut helm_env] {
@@ -135,11 +135,11 @@ impl Cli {
         let args = match Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or_default() {
             "zsh" => {
                 // zsh reads its files from ZDOTDIR. Each of these runs the one of the user.
-                let run = |name: &str| format!("ZDOTDIR=\"$K8R_ZDOTDIR\"\n[ -r \"$ZDOTDIR/{name}\" ] && . \"$ZDOTDIR/{name}\"\nK8R_ZDOTDIR=\"$ZDOTDIR\"\n");
+                let run = |name: &str| format!("ZDOTDIR=\"$RENS_ZDOTDIR\"\n[ -r \"$ZDOTDIR/{name}\" ] && . \"$ZDOTDIR/{name}\"\nRENS_ZDOTDIR=\"$ZDOTDIR\"\n");
                 let back = format!("ZDOTDIR={own}\n");
                 // The global file has put the history into ZDOTDIR.
-                let history = format!("[ \"$HISTFILE\" = {own}/.zsh_history ] && HISTFILE=\"$K8R_ZDOTDIR/.zsh_history\"\n");
-                let last = format!("unset K8R_ZDOTDIR\n{set}");
+                let history = format!("[ \"$HISTFILE\" = {own}/.zsh_history ] && HISTFILE=\"$RENS_ZDOTDIR/.zsh_history\"\n");
+                let last = format!("unset RENS_ZDOTDIR\n{set}");
                 for (name, text) in [
                     (".zshenv", run(".zshenv") + &back),
                     (".zprofile", run(".zprofile") + &back),
@@ -149,7 +149,7 @@ impl Cli {
                     files::write_private(&folder.join(name), text.as_bytes())?;
                 }
                 let dir = env.get("ZDOTDIR").or(env.get("HOME")).cloned().unwrap_or_default();
-                env.insert("K8R_ZDOTDIR".into(), dir);
+                env.insert("RENS_ZDOTDIR".into(), dir);
                 env.insert("ZDOTDIR".into(), folder.display().to_string());
                 vec!["--login".into()]
             }
@@ -213,7 +213,7 @@ impl Drop for Cli {
         if let Some(folder) = self.kubeconfig.parent()
             && let Err(error) = std::fs::remove_dir_all(folder)
         {
-            eprintln!("k8r: cannot delete {}: {error}", folder.display());
+            eprintln!("rens: cannot delete {}: {error}", folder.display());
         }
     }
 }

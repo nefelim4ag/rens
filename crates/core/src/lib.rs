@@ -1,4 +1,4 @@
-//! Everything k8r does that is not drawing: clusters, resources, actions and settings.
+//! Everything Rens does that is not drawing: clusters, resources, actions and settings.
 
 pub mod actions;
 pub mod chart;

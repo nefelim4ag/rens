@@ -14,11 +14,11 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::run;
-use k8r_core::format::{set_zone, zones};
-use k8r_core::state::{Preferences, ZOOM_STEPS};
-use k8r_core::theme::{ACCENTS, Color, LIMIT, Theme, ThemeSource, Variant};
-use k8r_core::{files, http};
+use rens_core::actions::run;
+use rens_core::format::{set_zone, zones};
+use rens_core::state::{Preferences, ZOOM_STEPS};
+use rens_core::theme::{ACCENTS, Color, LIMIT, Theme, ThemeSource, Variant};
+use rens_core::{files, http};
 
 use crate::charts::{Choice, Choices, choices, fill};
 use crate::forms::Done;
@@ -105,7 +105,7 @@ const FIELDS: [Field; 12] = [
         read: |p| p.download_custom_mirror.clone(),
         write: |p, v| set(&mut p.download_custom_mirror, is_url(v, &["http://", "https://"]).then(|| v.into())),
     },
-    Field { title: "Directory for binaries", placeholder: "The folder of k8r", help: "", read: |p| p.download_binaries_path.clone(), write: |p, v| path(&mut p.download_binaries_path, v) },
+    Field { title: "Directory for binaries", placeholder: "The folder of Rens", help: "", read: |p| p.download_binaries_path.clone(), write: |p, v| path(&mut p.download_binaries_path, v) },
     Field { title: "Path to kubectl binary", placeholder: "kubectl from the PATH of the login shell", help: "", read: |p| p.kubectl_binaries_path.clone(), write: |p, v| path(&mut p.kubectl_binaries_path, v) },
     Field { title: "Path to helm binary", placeholder: "helm from the PATH of the login shell", help: "", read: |p| p.helm_binaries_path.clone(), write: |p, v| path(&mut p.helm_binaries_path, v) },
     Field {
@@ -120,14 +120,14 @@ const FIELDS: [Field; 12] = [
     Field {
         title: "Font family",
         placeholder: "RobotoMono Nerd Font",
-        help: "A font of this computer. Empty: the font of k8r.",
+        help: "A font of this computer. Empty: the font of Rens.",
         read: |p| p.editor_configuration.font_family.clone(),
         write: |p, v| set(&mut p.editor_configuration.font_family, Some(v.into())),
     },
     Field {
         title: "Terminal Shell Path",
         placeholder: "The login shell",
-        help: "The full path of a shell. New terminals use it. The environment of the clusters comes from it after a restart of k8r.",
+        help: "The full path of a shell. New terminals use it. The environment of the clusters comes from it after a restart of Rens.",
         read: |p| p.shell.clone(),
         write: |p, v| set(&mut p.shell, (v.is_empty() || Path::new(v).is_file()).then(|| v.into())),
     },
@@ -135,7 +135,7 @@ const FIELDS: [Field; 12] = [
     Field {
         title: "Font family",
         placeholder: "RobotoMono Nerd Font",
-        help: "A font of this computer with characters of one width. Empty: the font of k8r.",
+        help: "A font of this computer with characters of one width. Empty: the font of Rens.",
         read: |p| p.terminal_config.font_family.clone(),
         write: |p, v| set(&mut p.terminal_config.font_family, Some(v.into())),
     },
@@ -274,10 +274,10 @@ impl PreferencesPage {
         let zones = Select::new(&self.zones).id("time-zone").accessibility_label("Locale Timezone").menu_max_h(px(320.));
         page("Application", cx)
             .child(section("Auto-Hide Hotbar", cx).child(switch("hide-hotbar", "Automatically hide Hotbar", now.hotbar_auto_hide, |p, on| p.hotbar_auto_hide = on)))
-            .when(cfg!(target_os = "macos"), |el| el.child(section("Menu-bar Settings", cx).child(switch("tray", "Show k8r in the menu bar", now.show_tray_icon, |p, on| p.show_tray_icon = on))))
+            .when(cfg!(target_os = "macos"), |el| el.child(section("Menu-bar Settings", cx).child(switch("tray", "Show Rens in the menu bar", now.show_tray_icon, |p, on| p.show_tray_icon = on))))
             .child(section("Sidebar menu order", cx).child(div().flex().items_center().justify_between().child("Reset sidebar menu order to the original settings").child(reset)))
-            .child(section("Start-up", cx).child(Switch::new("login").checked(now.open_at_login).label("Automatically start k8r on login").on_click(|on, window, cx| {
-                match k8r_core::login::set(*on) {
+            .child(section("Start-up", cx).child(Switch::new("login").checked(now.open_at_login).label("Automatically start Rens on login").on_click(|on, window, cx| {
+                match rens_core::login::set(*on) {
                     Ok(()) => change(cx, |p| p.open_at_login = *on),
                     Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
                 }
@@ -473,7 +473,7 @@ impl PreferencesPage {
     fn render_terminal(&self, cx: &mut Context<Self>) -> Div {
         let now = preferences(cx).clone();
         let themes = store(cx).read(cx).themes();
-        let mut titles = vec![SharedString::from("Match the theme of k8r")];
+        let mut titles = vec![SharedString::from("Match the theme of Rens")];
         let mut values = vec![(String::new(), Variant::Dark)];
         for (theme, _) in &themes.all {
             let variants = theme.variants();
@@ -596,7 +596,7 @@ fn import(from: Origin, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-/// Writes a theme into the folder of k8r, after a question when one with this name is there.
+/// Writes a theme into the folder of Rens, after a question when one with this name is there.
 fn keep(theme: ThemeSource, text: String, window: &mut Window, cx: &mut App) {
     let themes = store(cx).read(cx).themes();
     let old = themes.all.iter().find(|(t, _)| t.name == theme.name);
@@ -606,7 +606,7 @@ fn keep(theme: ThemeSource, text: String, window: &mut Window, cx: &mut App) {
         window.push_notification(
             match done {
                 Ok(()) if unknown.is_empty() => Notification::success(format!("Imported the theme {}.", theme.display_name)),
-                Ok(()) => Notification::warning(format!("Imported the theme {}. k8r does not know these colors of it: {unknown}.", theme.display_name)),
+                Ok(()) => Notification::warning(format!("Imported the theme {}. Rens does not know these colors of it: {unknown}.", theme.display_name)),
                 Err(error) => Notification::error(format!("The theme cannot be saved: {error}")),
             },
             cx,
@@ -614,7 +614,7 @@ fn keep(theme: ThemeSource, text: String, window: &mut Window, cx: &mut App) {
     };
     match old {
         None => write(window, cx),
-        Some((old, None)) => window.push_notification(Notification::error(format!("The name {} belongs to a theme of k8r. Change metadata.name in the file.", old.name)), cx),
+        Some((old, None)) => window.push_notification(Notification::error(format!("The name {} belongs to a theme of Rens. Change metadata.name in the file.", old.name)), cx),
         Some((old, Some(_))) => {
             let (title, write) = (format!("Replace the theme {}?", old.display_name), std::rc::Rc::new(write));
             window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -638,9 +638,9 @@ fn export(name: String, file: Option<PathBuf>, window: &mut Window, cx: &mut App
                 .background_spawn(async move {
                     let text = match file {
                         Some(file) => files::read_text(&file, LIMIT as u64)?,
-                        None => k8r_core::theme::built_in(&name).unwrap_or_default().to_owned(),
+                        None => rens_core::theme::built_in(&name).unwrap_or_default().to_owned(),
                     };
-                    Ok::<_, k8r_core::Error>(std::fs::write(&target, text)?)
+                    Ok::<_, rens_core::Error>(std::fs::write(&target, text)?)
                 })
                 .await;
             // Without the window nobody can read the message.
@@ -662,7 +662,7 @@ fn remove_dialog(name: String, title: SharedString, file: PathBuf, window: &mut 
         let (name, file) = (name.clone(), file.clone());
         dialog
             .title(format!("Remove the theme {title}?"))
-            .description("Its file is deleted from the folder of k8r.")
+            .description("Its file is deleted from the folder of Rens.")
             .button_props(DialogButtonProps::default().ok_text("Remove").show_cancel(true))
             .on_ok(move |_, window, cx| {
                 match std::fs::remove_file(&file) {
@@ -693,7 +693,7 @@ impl Render for PreferencesPage {
             Tab::Proxy => page("Proxy", cx).child(self.field(PROXY, false, cx)).child(
                 section("Certificate Trust", cx)
                     .child(switch("trust-all", "Allow untrusted Certificate Authorities", preferences(cx).allow_untrusted_cas, |p, on| p.allow_untrusted_cas = on))
-                    .child(div().text_size(px(12.)).text_color(p.text_color_secondary).child("k8r then accepts any certificate for its own downloads. Some company proxies need it. It does not change the connections to clusters and the ones of Helm.")),
+                    .child(div().text_size(px(12.)).text_color(p.text_color_secondary).child("Rens then accepts any certificate for its own downloads. Some company proxies need it. It does not change the connections to clusters and the ones of Helm.")),
             ),
             Tab::Kubernetes => self.render_kubernetes(cx),
             Tab::Editor => {
@@ -741,9 +741,9 @@ impl Render for PreferencesPage {
 
 #[cfg(test)]
 mod tests {
-    use k8r_core::state::Preferences;
+    use rens_core::state::Preferences;
 
-    use k8r_core::theme::{ACCENTS, Color};
+    use rens_core::theme::{ACCENTS, Color};
 
     use super::{EDITOR_SIZE, FIELDS, FOLDER, PODS, PROXY, hex, hsla};
 

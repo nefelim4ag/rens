@@ -3,9 +3,9 @@
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use k8r_core::actions::names;
-use k8r_core::details::encode;
-use k8r_core::json::Json;
+use rens_core::actions::names;
+use rens_core::details::encode;
+use rens_core::json::Json;
 use serde_json::{Value, json};
 
 use super::*;

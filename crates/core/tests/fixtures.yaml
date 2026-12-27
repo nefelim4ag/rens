@@ -1,5 +1,5 @@
-# One object of each kind for the live tests. Only for the kind cluster k8r-test:
-# kubectl --kubeconfig ~/.cache/k8r-test/kubeconfig --context kind-k8r-test apply -f crates/core/tests/fixtures.yaml
+# One object of each kind for the live tests. Only for the kind cluster rens-test:
+# kubectl --kubeconfig ~/.cache/rens-test/kubeconfig --context kind-rens-test apply -f crates/core/tests/fixtures.yaml
 apiVersion: v1
 kind: Namespace
 metadata: {name: demo}

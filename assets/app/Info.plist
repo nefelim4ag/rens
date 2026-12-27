@@ -2,11 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleName</key><string>k8r</string>
-	<key>CFBundleDisplayName</key><string>k8r</string>
-	<key>CFBundleIdentifier</key><string>dev.k8r.app</string>
-	<key>CFBundleExecutable</key><string>k8r</string>
-	<key>CFBundleIconFile</key><string>k8r</string>
+	<key>CFBundleName</key><string>Rens</string>
+	<key>CFBundleDisplayName</key><string>Rens</string>
+	<key>CFBundleIdentifier</key><string>dev.rens.app</string>
+	<key>CFBundleExecutable</key><string>rens</string>
+	<key>CFBundleIconFile</key><string>rens</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>VERSION</string>
 	<key>CFBundleVersion</key><string>VERSION</string>

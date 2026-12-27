@@ -11,7 +11,7 @@ use crate::{Error, Result};
 
 pub type Env = BTreeMap<String, String>;
 
-const MARK: &str = "__k8r_env__";
+const MARK: &str = "__rens_env__";
 
 /// Runs the shell of the user once and reads what its start-up files export.
 pub async fn load(shell: Option<&str>) -> Result<Env> {
@@ -28,7 +28,7 @@ pub async fn load(shell: Option<&str>) -> Result<Env> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    // An interactive shell must not take the terminal that k8r may have been started from.
+    // An interactive shell must not take the terminal that Rens may have been started from.
     #[cfg(unix)]
     command.process_group(0);
     let output = tokio::time::timeout(Duration::from_secs(30), command.output())
@@ -59,13 +59,13 @@ mod tests {
 
     #[test]
     fn output_with_noise() {
-        let env = parse(b"hello\n__k8r_env__\nPATH=/a:/b\0MULTI=1\n2=3\0TERM=x\0EMPTY=\0__k8r_env__\nbye").unwrap();
+        let env = parse(b"hello\n__rens_env__\nPATH=/a:/b\0MULTI=1\n2=3\0TERM=x\0EMPTY=\0__rens_env__\nbye").unwrap();
         assert_eq!(env.get("PATH").unwrap(), "/a:/b");
         assert_eq!(env.get("MULTI").unwrap(), "1\n2=3");
         assert_eq!(env.get("EMPTY").unwrap(), "");
         assert!(!env.contains_key("TERM"));
         assert!(parse(b"no marks").is_none());
-        assert!(parse(b"__k8r_env__\nPATH=/a").is_none());
+        assert!(parse(b"__rens_env__\nPATH=/a").is_none());
     }
 
     #[tokio::test]

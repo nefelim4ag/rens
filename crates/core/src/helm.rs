@@ -330,7 +330,7 @@ pub struct Change {
 /// The notes of a chart are short. This only stops a program that prints without an end.
 const OUTPUT: u64 = 16 << 20;
 
-/// How long a change may take before k8r stops to wait. Helm itself waits five minutes for each step.
+/// How long a change may take before Rens stops to wait. Helm itself waits five minutes for each step.
 const CHANGE_TIME: Duration = Duration::from_secs(30 * 60);
 
 /// The `helm` program with the kubeconfig of one cluster.
@@ -344,7 +344,7 @@ pub struct Helm {
 
 impl Helm {
     pub fn new(cli: Arc<Cli>, server_side: bool) -> Result<Self> {
-        let program = cli.helm.clone().ok_or_else(|| Error::Command("k8r has no helm. It is not in the PATH of the login shell, and it could not be downloaded. Set its path in the settings.".into()))?;
+        let program = cli.helm.clone().ok_or_else(|| Error::Command("Rens has no helm. It is not in the PATH of the login shell, and it could not be downloaded. Set its path in the settings.".into()))?;
         Ok(Self { program, cli, server_side })
     }
 
@@ -386,7 +386,7 @@ impl Helm {
         let (out, err) = (self.cli.kubeconfig.with_file_name(format!("helm-{number}.out")), self.cli.kubeconfig.with_file_name(format!("helm-{number}.err")));
         let mut command = self.command(args, driver);
         command.stdout(std::fs::File::create(&out)?).stderr(std::fs::File::create(&err)?);
-        // The interrupt of a terminal that runs k8r must not reach Helm.
+        // The interrupt of a terminal that runs Rens must not reach Helm.
         #[cfg(unix)]
         command.process_group(0);
         let status = match tokio::time::timeout(CHANGE_TIME, finish(command, input)).await {

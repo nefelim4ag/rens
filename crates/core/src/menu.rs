@@ -137,7 +137,7 @@ fn owned<const N: usize>(args: [&str; N]) -> Vec<String> {
 /// The shell tells its process id in the title of the terminal, so that `hang_up` can end it later.
 /// `command -v` comes first, because a failed `exec` would end the script.
 /// shortcut: Linux containers only, add PowerShell when somebody has Windows nodes
-const SHELL: &str = r#"printf '\033]0;k8r-shell-pid=%s\007' "$$"; command -v bash >/dev/null 2>&1 && exec bash; command -v ash >/dev/null 2>&1 && exec ash; exec sh"#;
+const SHELL: &str = r#"printf '\033]0;rens-shell-pid=%s\007' "$$"; command -v bash >/dev/null 2>&1 && exec bash; command -v ash >/dev/null 2>&1 && exec ash; exec sh"#;
 
 pub fn shell(namespace: &str, pod: &str, container: &str) -> Vec<String> {
     owned(["exec", "-i", "-t", "-n", namespace, pod, "-c", container, "--", "sh", "-c", SHELL])
@@ -153,7 +153,7 @@ pub fn drain(node: &str) -> Vec<String> {
 
 /// The process id from the title that `shell` sets.
 pub fn shell_pid(title: &str) -> Option<u32> {
-    title.strip_prefix("k8r-shell-pid=")?.parse().ok()
+    title.strip_prefix("rens-shell-pid=")?.parse().ok()
 }
 
 /// Ends a shell in a container. The container keeps it when only the connection closes.
@@ -227,8 +227,8 @@ mod tests {
 
     #[test]
     fn a_shell_tells_its_pid() {
-        assert_eq!(shell_pid("k8r-shell-pid=42"), Some(42));
-        for title in ["k8r-shell-pid=-1", "k8r-shell-pid=1; rm", "bash", ""] {
+        assert_eq!(shell_pid("rens-shell-pid=42"), Some(42));
+        for title in ["rens-shell-pid=-1", "rens-shell-pid=1; rm", "bash", ""] {
             assert_eq!(shell_pid(title), None, "{title}");
         }
     }

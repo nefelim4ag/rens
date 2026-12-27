@@ -447,7 +447,7 @@ mod tests {
         (now["status"]["ready"], now["spec"]["replicas"], now["metadata"]["resourceVersion"]) = (2.into(), 3.into(), "2".into());
         now["metadata"]["annotations"]["a.b/c"] = "d".into();
         assert!(conflicts(&first, &now, &save).is_empty());
-        // The mark of k8r is not a change of the user.
+        // The mark of Rens is not a change of the user.
         let mut bare = first.clone();
         bare["metadata"].as_object_mut().unwrap().remove("annotations");
         assert!(conflicts(&bare, &now, &save).is_empty());

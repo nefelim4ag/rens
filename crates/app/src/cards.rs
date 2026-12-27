@@ -3,8 +3,8 @@
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::format::bytes;
-use k8r_core::overview::{Health, StatusCount};
+use rens_core::format::bytes;
+use rens_core::overview::{Health, StatusCount};
 
 use crate::theme::{pal, tone};
 use crate::ui::{self, px};

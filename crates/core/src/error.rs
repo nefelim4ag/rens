@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Every failure `k8r-core` reports. The text is shown to the user as is.
+/// Every failure `rens-core` reports. The text is shown to the user as is.
 #[derive(Debug)]
 pub enum Error {
     Theme(String),

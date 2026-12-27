@@ -1,11 +1,11 @@
-//! The start of k8r after the user logs in.
+//! The start of Rens after the user logs in.
 
 use std::path::{Path, PathBuf};
 
 use crate::{Error, Result, files};
 
 fn file() -> PathBuf {
-    if cfg!(target_os = "macos") { files::home().join("Library/LaunchAgents/dev.k8r.app.plist") } else { files::home().join(".config/autostart/k8r.desktop") }
+    if cfg!(target_os = "macos") { files::home().join("Library/LaunchAgents/dev.rens.app.plist") } else { files::home().join(".config/autostart/rens.desktop") }
 }
 
 pub fn set(on: bool) -> Result<()> {
@@ -27,12 +27,12 @@ fn write(file: &Path, program: &Path, on: bool) -> Result<()> {
 
 fn content(program: &str, is_mac: bool) -> String {
     if !is_mac {
-        return format!("[Desktop Entry]\nType=Application\nName=k8r\nExec=\"{program}\"\n");
+        return format!("[Desktop Entry]\nType=Application\nName=Rens\nExec=\"{program}\"\n");
     }
     let program = program.replace('&', "&amp;").replace('<', "&lt;");
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n\
-         <key>Label</key><string>dev.k8r.app</string>\n<key>ProgramArguments</key><array><string>{program}</string></array>\n<key>RunAtLoad</key><true/>\n<key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n"
+         <key>Label</key><string>dev.rens.app</string>\n<key>ProgramArguments</key><array><string>{program}</string></array>\n<key>RunAtLoad</key><true/>\n<key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n"
     )
 }
 
@@ -42,10 +42,10 @@ mod tests {
 
     #[test]
     fn on_and_off() {
-        let folder = std::env::temp_dir().join(format!("k8r-login-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("rens-login-{}", std::process::id()));
         let file = folder.join("a/x.plist");
-        write(&file, Path::new("/Apps/A & B/k8r"), true).unwrap();
-        assert!(std::fs::read_to_string(&file).unwrap().contains(if cfg!(target_os = "macos") { "<string>/Apps/A &amp; B/k8r</string>" } else { "Exec=\"/Apps/A & B/k8r\"" }));
+        write(&file, Path::new("/Apps/A & B/rens"), true).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains(if cfg!(target_os = "macos") { "<string>/Apps/A &amp; B/rens</string>" } else { "Exec=\"/Apps/A & B/rens\"" }));
         write(&file, Path::new("/x"), false).unwrap();
         write(&file, Path::new("/x"), false).unwrap();
         assert!(!file.exists());

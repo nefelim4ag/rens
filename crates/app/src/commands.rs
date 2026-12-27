@@ -14,7 +14,7 @@ use crate::theme::pal;
 use crate::ui::px;
 
 actions!(
-    k8r,
+    rens,
     [About, OpenPreferences, Hide, HideOthers, Quit, NewCluster, CloseWindow, GoBack, GoForward, OpenCatalog, OpenTerminal, OpenPalette, Reload, ActualSize, ZoomIn, ZoomOut, OpenWelcome, OpenLicenses]
 );
 
@@ -44,7 +44,7 @@ fn on<A: Action>(act: Act, cx: &mut App) {
     });
 }
 
-fn zoom(cx: &mut App, zoom: fn(&k8r_core::state::Preferences) -> u32) {
+fn zoom(cx: &mut App, zoom: fn(&rens_core::state::Preferences) -> u32) {
     store(cx).update(cx, |store, cx| store.change(cx, |state| state.preferences.zoom = zoom(&state.preferences)));
 }
 
@@ -52,7 +52,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
-    on::<About>(|_, window, cx| message("About k8r", concat!("k8r ", env!("CARGO_PKG_VERSION"), "\n\nA native desktop app for Kubernetes. Its look and its functions follow Freelens.").into(), window, cx), cx);
+    on::<About>(|_, window, cx| message("About Rens", concat!("Rens ", env!("CARGO_PKG_VERSION"), "\n\nA native desktop app for Kubernetes. Its look and its functions follow Freelens.").into(), window, cx), cx);
     on::<OpenLicenses>(|_, window, cx| message("Licenses", concat!(include_str!("../../../NOTICE"), "\n\n", include_str!("../../../assets/LICENSE-freelens")).into(), window, cx), cx);
     on::<OpenPreferences>(|shell, window, cx| shell.go(Page::Preferences, window, cx), cx);
     on::<NewCluster>(|shell, window, cx| shell.go(Page::AddCluster, window, cx), cx);
@@ -90,14 +90,14 @@ pub fn init(cx: &mut App) {
     }
     let line = MenuItem::separator;
     cx.set_menus([
-        Menu::new("k8r").items([
-            MenuItem::action("About k8r", About),
+        Menu::new("Rens").items([
+            MenuItem::action("About Rens", About),
             line(),
             MenuItem::action("Preferences", OpenPreferences),
             line(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             line(),
-            MenuItem::action("Hide k8r", Hide),
+            MenuItem::action("Hide Rens", Hide),
             MenuItem::action("Hide Others", HideOthers),
             line(),
             MenuItem::action("Quit", Quit),

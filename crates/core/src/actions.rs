@@ -186,7 +186,7 @@ impl Target {
         let make = |now: &Value| {
             let other = values.iter().find(|(key, seen, _)| value_of(now, key) != *seen);
             if let Some((key, ..)) = other {
-                return Err(Error::Conflict(format!("The value {key} changed in the cluster after you opened it. k8r did not save your text.")));
+                return Err(Error::Conflict(format!("The value {key} changed in the cluster after you opened it. Rens did not save your text.")));
             }
             Ok((None, Patch::Merge(json!({"metadata": {"resourceVersion": now.at("/metadata/resourceVersion")}, if is_secret { "stringData" } else { "data" }: data}))))
         };
@@ -231,9 +231,9 @@ impl Target {
             {
                 return Ok(now);
             }
-            return Err(Error::Kube(format!("k8r does not know if the change is saved, because {lost}. Your text is still here. Save again to check it.")));
+            return Err(Error::Kube(format!("Rens does not know if the change is saved, because {lost}. Your text is still here. Save again to check it.")));
         }
-        Err(Error::Kube(format!("The object changes all the time, so k8r could not save. {refused}")))
+        Err(Error::Kube(format!("The object changes all the time, so Rens could not save. {refused}")))
     }
 
     /// Makes a new object: `body` has the fields that its kind needs.
@@ -251,7 +251,7 @@ impl Target {
         let make = |now: &Value| {
             let places = edit::conflicts(first, now, save);
             if !places.is_empty() {
-                return Err(Error::Conflict(format!("The cluster has other changes in {} since you opened the object. k8r did not save your text.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
+                return Err(Error::Conflict(format!("The cluster has other changes in {} since you opened the object. Rens did not save your text.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
             }
             let version = now.at("/metadata/resourceVersion").clone();
             Ok(match save.clone() {
@@ -348,7 +348,7 @@ fn job_of(cron_job: &Value, name: &str) -> Result<Value> {
     }))
 }
 
-/// A name for an object that k8r makes: `prefix` and five letters or digits, at most 63 characters.
+/// A name for an object that Rens makes: `prefix` and five letters or digits, at most 63 characters.
 pub fn unique_name(prefix: &str) -> String {
     let time = jiff::Timestamp::now().as_nanosecond().unsigned_abs();
     let digit = |i: u32| char::from_digit((time / 1000 / 36u128.pow(i) % 36) as u32, 36).unwrap_or('0');
@@ -375,7 +375,7 @@ enum Made {
 }
 
 /// Has a value that no other pod has.
-const MARK: &str = "k8r/node-shell";
+const MARK: &str = "rens/node-shell";
 
 pub const NODE_SHELL_NAMESPACE: &str = "kube-system";
 pub const DEFAULT_IMAGE: &str = "docker.io/library/alpine";
@@ -425,12 +425,12 @@ impl Drop for NodeShell {
                 Made::Perhaps(mark) => match timed(pods.get_opt(&name)).await {
                     Ok(Some(pod)) if pod.value.at("/metadata/annotations").get(MARK).and_then(Value::as_str) == Some(&mark) => pod.value.str("/metadata/uid").to_owned(),
                     Ok(_) => return,
-                    Err(error) => return eprintln!("k8r: perhaps the pod {NODE_SHELL_NAMESPACE}/{name} is still there: {error}"),
+                    Err(error) => return eprintln!("rens: perhaps the pod {NODE_SHELL_NAMESPACE}/{name} is still there: {error}"),
                 },
             };
             let params = DeleteParams { preconditions: Some(Preconditions { uid: Some(uid), resource_version: None }), ..DeleteParams::default() };
             if let Err(error) = timed(pods.delete(&name, &params)).await {
-                eprintln!("k8r: cannot delete the pod {NODE_SHELL_NAMESPACE}/{name}: {error}");
+                eprintln!("rens: cannot delete the pod {NODE_SHELL_NAMESPACE}/{name}: {error}");
             }
         });
     }

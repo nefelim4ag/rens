@@ -1,13 +1,13 @@
-//! `k8r --bench`: scrolls 10 000 synthetic rows and prints frame times. It measures the engine, not a cluster.
+//! `rens --bench`: scrolls 10 000 synthetic rows and prints frame times. It measures the engine, not a cluster.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::*;
-use k8r_core::kinds::Column;
-use k8r_core::model::{Brick, Cell, ObjectRef, Row, Tone};
-use k8r_core::watch::Update;
+use rens_core::kinds::Column;
+use rens_core::model::{Brick, Cell, ObjectRef, Row, Tone};
+use rens_core::watch::Update;
 
 use crate::list::{Layout, ListView, ROW_HEIGHT};
 use crate::theme::pal;

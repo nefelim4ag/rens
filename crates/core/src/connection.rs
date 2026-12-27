@@ -125,7 +125,7 @@ async fn new_client(recipe: &Recipe, known: Option<&Uri>, progress: impl Fn(&str
     }
     config.connect_timeout = Some(CONNECT);
     // The cluster writes this name into the managed fields of what the user changes.
-    if let (Ok(name), Ok(value)) = ("user-agent".parse(), "k8r".parse()) {
+    if let (Ok(name), Ok(value)) = ("user-agent".parse(), "rens".parse()) {
         config.headers.push((name, value));
     }
     let proxy = recipe.settings.preferences.https_proxy.trim();

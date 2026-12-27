@@ -11,11 +11,11 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputSt
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::files;
-use k8r_core::kubeconfig::{self, Entry};
-use k8r_core::prometheus::Provider;
-use k8r_core::state::{ClusterPreferences, ClusterSettings, PrometheusProvider, PrometheusService, app_folder};
-use k8r_core::theme::{ACCENTS, Color};
+use rens_core::files;
+use rens_core::kubeconfig::{self, Entry};
+use rens_core::prometheus::Provider;
+use rens_core::state::{ClusterPreferences, ClusterSettings, PrometheusProvider, PrometheusService};
+use rens_core::theme::{ACCENTS, Color};
 
 use crate::cluster::display_name;
 use crate::preferences::hex;
@@ -50,7 +50,8 @@ impl AddCluster {
 
     fn add(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
-        match kubeconfig::add_pasted(&text, &app_folder("k8r").join("kubeconfigs")) {
+        let folder = store(cx).read(cx).kubeconfig_folder();
+        match kubeconfig::add_pasted(&text, &folder) {
             Ok(entries) => {
                 store(cx).update(cx, |store, cx| {
                     // The next check of the files finds them too, but that can take 3 s.
@@ -92,7 +93,7 @@ impl Render for AddCluster {
         };
         div().id("add-cluster").size_full().overflow_y_scroll().p(px(24.)).flex().justify_center().child(
             page("Add clusters", cx)
-                .child("Paste a kubeconfig. k8r keeps it in a file of its own and does not change ~/.kube/config.")
+                .child("Paste a kubeconfig. Rens keeps it in a file of its own and does not change ~/.kube/config.")
                 .child(div().h(px(420.)).border_1().border_color(p.border_color).child(Editor::new(&self.editor).h(relative(1.))))
                 .child(div().text_color(color).child(note))
                 .child(div().flex().child(
@@ -176,7 +177,7 @@ const METRICS: &[(Field, IsShown)] = &[
     (
         (
             ADDRESS,
-            "<namespace>/<service>:<port>. Empty: k8r looks for the service.",
+            "<namespace>/<service>:<port>. Empty: Rens looks for the service.",
             |s| service(s).address(),
             // The page tells the user about a text that is not an address.
             |s, v| change_service(s, |p| _ = p.set_address(&v)),
@@ -195,7 +196,7 @@ const METRICS: &[(Field, IsShown)] = &[
     (
         (
             "Prometheus ingress/route",
-            "The external URL of Prometheus. k8r then connects to it directly and not through the API server.",
+            "The external URL of Prometheus. Rens then connects to it directly and not through the API server.",
             |s| service(s).direct_url,
             |s, v| change_service(s, |p| p.direct_url = v),
         ),
@@ -204,7 +205,7 @@ const METRICS: &[(Field, IsShown)] = &[
     (
         (
             TOKEN,
-            "The token of a service account that can read the metrics. k8r sends it only to the ingress or route above, and keeps it in its settings file.",
+            "The token of a service account that can read the metrics. Rens sends it only to the ingress or route above, and keeps it in its settings file.",
             |s| service(s).bearer_token,
             |s, v| change_service(s, |p| p.bearer_token = v),
         ),
@@ -231,7 +232,7 @@ fn image_of(path: &Path) -> Result<String, String> {
     if crate::icons::small(&bytes, 128).is_none() {
         return Err("This is not a PNG, JPEG, GIF or WebP image.".into());
     }
-    Ok(format!("data:image;base64,{}", k8r_core::details::encode(bytes)))
+    Ok(format!("data:image;base64,{}", rens_core::details::encode(bytes)))
 }
 
 /// The changes of the connection work after a reconnect.
@@ -297,7 +298,7 @@ impl ClusterForm {
         let is_lost = PATHS.contains(title) && !text.trim().is_empty() && !files::expand(text.trim()).exists();
         let (note, color) = if is_lost {
             ("This path is not on this computer.", p.color_error)
-        } else if is_bad { ("This is not an address. Write <namespace>/<service>:<port>. k8r uses the last correct address.", p.color_error) } else { (*help, p.text_color_secondary) };
+        } else if is_bad { ("This is not an address. Write <namespace>/<service>:<port>. Rens uses the last correct address.", p.color_error) } else { (*help, p.text_color_secondary) };
         let field = if *title == TOKEN { Input::new(input).mask_toggle() } else { Input::new(input) };
         div().flex().flex_col().gap(px(6.)).child(*title).child(field.aria_label(*title)).child(div().text_size(px(12.)).text_color(color).child(note))
     }
@@ -332,7 +333,7 @@ impl ClusterForm {
             .child(line("icon-colors").child(ui::avatar(&display_name(&settings.cluster_name, &self.entry), settings, 40.)).child(auto).children(icons).child(ColorPicker::new(icon_picker).accessibility_label("Another icon color")).child(image))
             .child("Accent Color")
             .child(line("accent-colors").child(default).children(accents).child(ColorPicker::new(accent_picker).accessibility_label("Another accent color")))
-            .child(div().text_size(px(12.)).text_color(p.text_color_secondary).child("k8r has this accent while the cluster is open."))
+            .child(div().text_size(px(12.)).text_color(p.text_color_secondary).child("Rens has this accent while the cluster is open."))
     }
 
     fn choose_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -355,7 +356,7 @@ impl ClusterForm {
             let on = *on;
             this.change(cx, |settings| settings.preferences.skip_namespace_authorization_check = on);
         }));
-        let note = "The connection is then faster, but k8r can show kinds that you may not read. The settings of this part work after a reconnect.";
+        let note = "The connection is then faster, but Rens can show kinds that you may not read. The settings of this part work after a reconnect.";
         div().flex().flex_col().gap(px(8.)).child("Performance").child(check).child(div().text_size(px(12.)).text_color(pal(cx).text_color_secondary).child(note))
     }
 

@@ -11,9 +11,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::run;
-use k8r_core::cli::Cli;
-use k8r_core::helm::{self, Helm, NewRepository, Repository};
+use rens_core::actions::run;
+use rens_core::cli::Cli;
+use rens_core::helm::{self, Helm, NewRepository, Repository};
 
 use crate::charts::{Choice, Choices, choices, fill};
 use crate::store::store;
@@ -127,7 +127,7 @@ impl Repositories {
         });
     }
 
-    fn with_helm<T: Send + 'static, F: Future<Output = k8r_core::Result<T>> + Send + 'static>(&self, work: impl FnOnce(Helm) -> F + Send + 'static, cx: &mut Context<Self>) -> Task<Result<T, String>> {
+    fn with_helm<T: Send + 'static, F: Future<Output = rens_core::Result<T>> + Send + 'static>(&self, work: impl FnOnce(Helm) -> F + Send + 'static, cx: &mut Context<Self>) -> Task<Result<T, String>> {
         let store = store(cx).read(cx);
         let (env, preferences) = (store.env(), store.state.preferences.clone());
         let loaded = crate::store::programs(None, String::new(), cx);
@@ -160,7 +160,7 @@ impl Repositories {
         cx.notify();
     }
 
-    fn change<F: Future<Output = k8r_core::Result<()>> + Send + 'static>(&mut self, done: String, work: impl FnOnce(Helm) -> F + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
+    fn change<F: Future<Output = rens_core::Result<()>> + Send + 'static>(&mut self, done: String, work: impl FnOnce(Helm) -> F + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }

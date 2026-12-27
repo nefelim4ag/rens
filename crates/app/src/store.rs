@@ -9,15 +9,15 @@ use std::time::Duration;
 use futures::{FutureExt as _, StreamExt as _};
 use futures::future::Shared;
 use gpui_kit::*;
-use k8r_core::cluster::RUNTIME;
-use k8r_core::format::set_zone;
-use k8r_core::http::{self, Net};
-use k8r_core::kubeconfig::{self, Entry};
-use k8r_core::programs::{self, Loaded};
-use k8r_core::shell_env::{self, Env};
-use k8r_core::state::{self, ClusterSettings, ClusterView, State};
-use k8r_core::theme::{self, Themes};
-use k8r_core::{Error, Result, files};
+use rens_core::cluster::RUNTIME;
+use rens_core::format::set_zone;
+use rens_core::http::{self, Net};
+use rens_core::kubeconfig::{self, Entry};
+use rens_core::programs::{self, Loaded};
+use rens_core::shell_env::{self, Env};
+use rens_core::state::{self, ClusterSettings, ClusterView, State};
+use rens_core::theme::{self, Themes};
+use rens_core::{Error, Result, files};
 
 /// Ready when the login shell has finished. Every connection waits for it.
 pub type ShellEnv = Shared<Task<std::result::Result<Arc<Env>, Arc<str>>>>;
@@ -50,7 +50,7 @@ pub fn store(cx: &App) -> Entity<Store> {
 
 /// Reads the saved state. An error means that the file is damaged, and the app must not write over it.
 pub fn init(cx: &mut App) -> Result<()> {
-    let path = std::env::var_os("K8R_STATE").map_or_else(|| state::app_folder("k8r").join("state.json"), PathBuf::from);
+    let path = std::env::var_os("RENS_STATE").map_or_else(|| state::app_folder("Rens").join("state.json"), PathBuf::from);
     let (state, notes) = State::load(&path, &state::app_folder("Freelens"))?;
     set_zone(&state.preferences.locale_timezone);
     let store = cx.new(|cx| Store::new(state, path, notes, cx));
@@ -89,7 +89,7 @@ pub fn programs(version: Option<String>, own: String, cx: &App) -> Task<std::res
 
 fn report(result: Result<()>) {
     if let Err(error) = result {
-        eprintln!("k8r: {error}");
+        eprintln!("rens: {error}");
     }
 }
 
@@ -144,7 +144,7 @@ impl Store {
             }
         });
         for note in &notes {
-            eprintln!("k8r: import: {note}");
+            eprintln!("rens: import: {note}");
         }
         let themes = Rc::new(Themes::read(&themes_beside(&path)));
         Self { state, path, entries: Vec::new(), notes, env, themes, save: None, _sync }
@@ -152,6 +152,11 @@ impl Store {
 
     pub fn theme_folder(&self) -> PathBuf {
         themes_beside(&self.path)
+    }
+
+    /// Keep pasted kubeconfigs next to the selected state file, including when RENS_STATE points to an existing profile.
+    pub fn kubeconfig_folder(&self) -> PathBuf {
+        self.path.with_file_name("kubeconfigs")
     }
 
     pub fn themes(&self) -> Rc<Themes> {
@@ -184,7 +189,8 @@ impl Store {
     /// The synced files and folders, then the files that were added by hand.
     fn sources(&self) -> Vec<PathBuf> {
         let synced = self.state.preferences.sync_kubeconfig_entries.iter().map(|e| files::expand(&e.file_path));
-        let own = self.state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| is_own(p));
+        let folders = [self.kubeconfig_folder(), state::app_folder("Freelens").join("kubeconfigs")];
+        let own = self.state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| folders.iter().any(|folder| p.starts_with(folder)));
         let mut seen = HashSet::new();
         synced.chain(own).filter(|p| seen.insert(p.clone())).collect()
     }
@@ -224,11 +230,6 @@ impl Store {
 
 fn themes_beside(state: &Path) -> PathBuf {
     state.with_file_name("themes")
-}
-
-/// A file in the folder where Freelens or k8r keeps pasted kubeconfigs.
-fn is_own(path: &Path) -> bool {
-    ["Freelens", "k8r"].iter().any(|app| path.starts_with(state::app_folder(app).join("kubeconfigs")))
 }
 
 /// A file that cannot be read now, for example because another program writes it, keeps its `old` entries.

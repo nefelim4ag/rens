@@ -12,9 +12,9 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::kinds::Column;
-use k8r_core::model::{Brick, Cell, Meter, ObjectRef, Row};
-use k8r_core::watch::{Errors, Update};
+use rens_core::kinds::Column;
+use rens_core::model::{Brick, Cell, Meter, ObjectRef, Row};
+use rens_core::watch::{Errors, Update};
 
 use crate::icons::Icons;
 use crate::theme::{pal, tone};
@@ -512,7 +512,7 @@ pub fn render_cell<V: EventEmitter<ListEvent>>(ix: usize, cell: &Cell, now: i64,
             .text_color(if *value { p.color_success } else { p.color_error })
             .child(if *value { "True" } else { "False" })
             .into_any_element(),
-        Cell::Age(created) => div().truncate().child(k8r_core::format::age(now - created)).into_any_element(),
+        Cell::Age(created) => div().truncate().child(rens_core::format::age(now - created)).into_any_element(),
         Cell::Status(text, t) => {
             div().truncate().text_color(tone(*t, cx)).child(SharedString::from(text.clone())).into_any_element()
         }
@@ -661,12 +661,12 @@ impl Render for ListView {
 mod tests {
     use std::sync::Arc;
 
-    use k8r_core::model::{Cell, Row};
+    use rens_core::model::{Cell, Row};
 
     use super::{order, put, take};
 
     fn row(uid: usize, value: usize) -> Arc<Row> {
-        let kind = k8r_core::kinds::KINDS.iter().find(|k| k.api.kind == "Namespace").unwrap();
+        let kind = rens_core::kinds::KINDS.iter().find(|k| k.api.kind == "Namespace").unwrap();
         let mut row = kind.row(&serde_json::json!({"metadata": {"name": "n", "uid": uid.to_string()}}));
         row.cells = [Cell::text(format!("pod-{value}")), Cell::int(value as i64 % 3)].into();
         Arc::new(row)

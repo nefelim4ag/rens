@@ -1,15 +1,20 @@
-# Соответствие Freelens 2.2.0
+# Rens feature parity with Freelens 2.2.0
 
-Список получен из исходников тега `v2.2.0`. Статусы: `[x]` готово и проверено на экране или живым тестом, `[~]` готово, но проверено не полностью. Для панелей: живой тест строит панель каждого вида из реального объекта, но экран просмотрен не у всех, `[ ]` не сделано, `[-]` исключено.
+This checklist is based on the Freelens source at tag `v2.2.0`.
 
-## Исключено по решению пользователя
+- `[x]` Implemented and verified in the UI or with a live test.
+- `[~]` Implemented and partially verified. Live tests build each type of details panel from a real object. Only some panels have been checked visually.
+- `[ ]` Pending.
+- `[-]` Out of scope.
 
-- [-] Расширения: страница Extensions, загрузчик, API, настройки расширений
-- [-] Marketplace: страница, индекс, реестр установки
-- [-] Команды `Extensions: Installed`, `Extensions: Marketplace`, пункт меню `Extensions`
-- [-] Сборки для Linux и Windows (отложены), настройки образа node shell для Windows остаются
+## Excluded at the user's request
 
-## Списки ресурсов
+- [-] Extensions page, loader, API and settings
+- [-] Marketplace page, index and installation registry
+- [-] `Extensions: Installed` and `Extensions: Marketplace` commands and the `Extensions` menu item
+- [-] Linux and Windows builds are deferred. Settings for the Windows node shell image remain available.
+
+## Resource lists
 
 - [x] Horizontal Pod Autoscalers (`configuration_hpa`): Name, Namespace, Metrics, Min Pods, Max Pods, Replicas, Age, Conditions
 - [x] Leases (`configuration_leases`): Name, Namespace, Holder, Age
@@ -26,7 +31,7 @@
 - [x] Validating Admission Policies (`config_validating_admission_policies`): Name, Validations, Age
 - [x] Validating Admission Policy Bindings (`config_validating_admission_policy_bindings`): Name, Policy, Actions, Age
 - [x] Validating Webhook Configs (`config_validating_webhook_configurations`): Name, Webhooks, Age
-- [~] Vertical Pod Autoscalers (`configuration_vpa`): Name, Namespace, Mode, Age, Conditions. В kind нет этого CRD
+- [~] Vertical Pod Autoscalers (`configuration_vpa`): Name, Namespace, Mode, Age, Conditions. The kind test cluster lacks this CRD.
 - [x] Custom Resources (`crd`): Resource, Group, Version, Short Names, Scope, Age
 - [x] view.tsx (`custom`): Name, Namespace, Age
 - [x] Events (`events`): Type, Reason, Message, Namespace, Involved Object, Source, Count, Last Seen
@@ -38,7 +43,7 @@
 - [x] Network Policies (`network_policies`): Name, Namespace, Policy Types, Age
 - [x] Services (`network_services`): Name, Namespace, Type, Cluster IP, External IP, Ports, Age, Status
 - [x] Nodes (`nodes`): Name, CPU, Memory, Disk, Pods, Instance Type, Node Group, Capacity, Roles, Taints, Version, Kernel Version, Internal IP, Age, Schedulable, Conditions.
-- [~] Pod Security Policies (`access_pod_security_policies`): Name, Privileged, Volumes, Age. В новых версиях Kubernetes этого вида нет
+- [~] Pod Security Policies (`access_pod_security_policies`): Name, Privileged, Volumes, Age. Recent Kubernetes versions no longer support this resource kind.
 - [x] Storage Classes (`storage_classes`): Name, Provisioner, Reclaim Policy, Default, Age
 - [x] Volume Attachments (`storage_volume_attachments`): Name, Attacher, Node, Persistent Volume, Attached, Age
 - [x] Persistent Volume Claims (`storage_volume_claims`): Name, Namespace, Storage class, Size, Pods, Age, Status
@@ -58,11 +63,11 @@
 - [x] Replication Controllers (`workload_replication_controllers`): Name, Namespace, Desired, Current, Ready, Selector
 - [x] Stateful Sets (`workload_statefulsets`): Name, Namespace, Ready, Desired, Age
 
-Отличия:
+### Differences
 
-- Freelens меняет местами колонки Desired и Current у Replication Controllers. Здесь порядок верный.
+- Rens corrects the reversed Desired and Current columns in the Freelens Replication Controllers list.
 
-## Панель подробностей
+## Details panels
 
 - [x] certificate-signing-request-details
 - [~] config-map-details
@@ -104,7 +109,7 @@
 - [~] pod-details-topology-spread-constraints
 - [~] pod-disruption-budgets-details
 - [~] pod-security-policy-details
-- [-] port-forward-details. Щелчок по строке открывает объект, потому что в панели Freelens те же поля, что в строке
+- [-] port-forward-details. Clicking a row opens the underlying object because the Freelens details panel repeats the fields in the row.
 - [~] priority-classes-details
 - [x] release-details
 - [x] release-details-content
@@ -131,55 +136,55 @@
 - [~] vpa-details
 - [x] weblink-details.injectable
 
-Отличия:
+### Differences
 
-- `MemoryPressure`, `DiskPressure`, `PIDPressure` и `NetworkUnavailable` со статусом `False` имеют нейтральный бейдж. Freelens красит их как ошибку.
-- Secret не показывает Last Applied Configuration, потому что там могут быть открытые значения.
-- Значения ConfigMap в переменных окружения читаются один раз, когда открывается панель.
-- Replication Controller масштабируется из меню в том же окне, что и Deployment. В Freelens ползунок стоит в самой панели.
-- `resourceFieldRef` учитывает делитель так же, как kubelet.
+- `MemoryPressure`, `DiskPressure`, `PIDPressure` and `NetworkUnavailable` use a neutral badge when their status is `False`. Freelens displays an error badge.
+- Secret details omit Last Applied Configuration because it may contain plaintext values.
+- Rens reads ConfigMap values referenced by environment variables once, when the panel opens.
+- The Replication Controller menu opens the same scaling dialog as the Deployment menu. Freelens puts a slider in the panel.
+- Rens applies the `resourceFieldRef` divisor the same way the kubelet does.
 
-## Действия над объектами
+## Resource actions
 
-Все действия проверены через интерфейс на кластере kind.
+All actions were tested through the UI on a kind cluster.
 
 - [x] Edit
-- [x] Delete, force delete, снятие finalizers. Отличие: k8r передаёт UID, поэтому новый объект с тем же именем остаётся
-- [x] Массовое удаление
+- [x] Delete, force delete and remove finalizers. Rens sends the UID to protect any replacement object with the same name.
+- [x] Bulk deletion
 - [x] Pod: Shell, Attach, Logs, Debug
 - [x] Workload: Logs, Scale, Restart
-- [-] Deployment: Rollback. В Freelens 2.2.0 этого действия нет, есть только откат релиза Helm (M4)
+- [-] Deployment rollback. Freelens 2.2.0 only supports rollback for Helm releases (M4).
 - [x] ReplicaSet, ReplicationController: Scale
 - [x] Job: Logs, Suspend, Resume
 - [x] CronJob: Trigger, Suspend, Resume
-- [x] Node: Shell, Cordon, Uncordon, Drain, Stop draining. Остановка проверена с поддельным kubectl: его процесс завершается
-- [x] ServiceAccount: Kubeconfig. Нужен секрет с токеном, как в Freelens. `current-context` указывает на существующий контекст, в Freelens нет
+- [x] Node: Shell, Cordon, Uncordon, Drain, Stop draining. A test with a mock `kubectl` confirmed that stopping a drain terminates the process.
+- [x] ServiceAccount: Kubeconfig. Both apps require a Secret containing a token. Rens sets `current-context` to an existing context. Freelens leaves a reference to a missing context.
 - [x] IngressClass: Set as default
-- [x] Service/Pod port: Start, Stop, Open port-forward. Открытие браузера не проверено
-- [x] Secret: показ и правка значений
-- [~] Кнопка «+» над списком создаёт Namespace, Secret, ResourceQuota, ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding. На экране созданы Namespace, Secret, ResourceQuota и RoleBinding, живым тестом ServiceAccount и RoleBinding
-- [x] RoleBinding, ClusterRoleBinding: добавление и удаление субъектов
-- [x] ConfigMap: правка значений. Значения больше 50 000 байт и двоичные только для чтения
+- [x] Service/Pod port: Start, Stop, Open port-forward. Opening the browser remains untested.
+- [x] View and edit Secret values
+- [~] The `+` button above the list creates Namespace, Secret, ResourceQuota, ServiceAccount, Role, ClusterRole, RoleBinding and ClusterRoleBinding objects. UI checks covered Namespace, Secret, ResourceQuota and RoleBinding. Live tests covered ServiceAccount and RoleBinding.
+- [x] Add and remove subjects in RoleBinding and ClusterRoleBinding objects
+- [x] Edit ConfigMap values. Binary values and values larger than 50,000 bytes are read-only.
 
 ## Dock
 
-- [x] Terminal (kubectl shell кластера)
-- [~] Logs: контейнер, timestamps, previous, follow, поиск, скачивание, несколько pod. Запись файла проверена тестом, системный диалог нет
-- [x] Create resource с шаблонами. Отличие: k8r сначала выполняет `kubectl create`. Для объектов, которые уже есть, он спрашивает и затем выполняет `kubectl apply`
-- [x] Edit resource: managed fields, sort keys, Save / Save & Close. Отличие: если те же места в кластере изменил кто-то другой, k8r не сохраняет. Он предлагает сравнить версии, перенести свои правки или отказаться от них. Списки Kubernetes он объединяет по их ключам: контейнеры, тома и переменные по `name`, `volumeMounts` по `mountPath`, порты по номеру и протоколу. Остальные списки он берёт из текста пользователя целиком. Места, где правка пользователя заменяет чужую, он называет
+- [x] Terminal (cluster shell with `kubectl`)
+- [~] Logs: container selection, timestamps, previous logs, follow mode, search, downloads and multiple pods. Tests covered file writes. The native file dialog remains untested.
+- [x] Create resources from templates. Rens runs `kubectl create` first. If an object already exists, Rens asks for confirmation before running `kubectl apply`.
+- [x] Edit resources, show managed fields, sort keys, Save and Save & Close. When someone else changes the same fields in the cluster, Rens pauses the save and offers to compare versions, reapply your edits or discard them. It matches containers, volumes and environment variables by `name`, `volumeMounts` by `mountPath` and ports by number and protocol. For other lists, it keeps your entire list. Rens identifies the places where your edits override someone else's changes.
 - [x] Install chart
 - [x] Upgrade chart
-- [~] Полный экран, сворачивание, изменение высоты и закрытие вкладок. Сворачивание на экране не проверено
+- [~] Full screen, minimize, resize vertically and close tabs. Minimizing tabs remains untested in the UI.
 
-Отличия:
+### Differences
 
-- Терминал не передаёт мышь программам и не поддерживает ввод через IME.
-- Shell в контейнерах Windows не поддерживается.
-- Лог выделяется целыми строками.
-- Возобновлённый Job показывает «Running». В Freelens он остаётся «Suspended».
-- Логи workload читаются не более чем из 20 подов. Это число меняется в настройках, как в Freelens.
+- The terminal does not forward mouse events to programs or support input via an IME.
+- Shell sessions in Windows containers are unsupported.
+- Log selection covers whole lines.
+- A resumed Job shows “Running”. Freelens continues to show “Suspended”.
+- Workload logs cover up to 20 pods by default. Both apps let you change this limit in settings.
 
-## Палитра команд
+## Command palette
 
 - [x] Catalog: Open
 - [x] Preferences: Open
@@ -190,9 +195,9 @@
 - [x] Hotbar: Add Hotbar ...
 - [x] Hotbar: Remove Hotbar ...
 - [x] Hotbar: Rename Hotbar ...
-- [x] Переход к любому пункту сайдбара
+- [x] Navigate to any sidebar item
 
-## Меню приложения
+## Application menu
 
 - [x] Edit
 - [x] Add Cluster
@@ -200,40 +205,40 @@
 - [x] File
 - [x] Help
 - [x] Welcome
-- [-] Documentation. У k8r нет своего сайта
+- [-] Documentation. Rens has no dedicated website.
 - [x] Licenses
-- [-] Support. У k8r нет своего сайта
-- [-] What's new. У k8r нет страницы выпусков
+- [-] Support. Rens has no dedicated website.
+- [-] What's new. Rens has no releases page.
 - [x] Quit
 - [x] Back
 - [x] Forward
 - [x] Catalog
 - [x] Command Palette...
-- [x] Reload. Загружает заново страницу кластера, а не всё окно
+- [x] Reload refreshes only the cluster page.
 - [x] View
 - [x] Actual Size
 - [x] Zoom In
 - [x] Zoom Out
 
-Сочетания клавиш те же, что в Freelens. Нажатия в самом системном меню на экране не проверены.
+Keyboard shortcuts match Freelens. Selecting items directly from the native menu remains untested.
 
-## Настройки приложения
+## Application preferences
 
 - [x] Auto-Hide Hotbar
 - [x] Menu-bar Settings
 - [x] Sidebar menu order
-- [~] Start-up. Файл входа пишется и удаляется в тесте. Вход в систему не проверен
+- [~] Start-up. Tests cover creating and removing the login item file. Launching at login remains untested.
 - [x] Locale Timezone
-- [~] Font family. Внутри k8r только RobotoMono, остальные берутся из системы. Короткое имя тоже подходит: `Liberation` находит Liberation Mono, `FiraCode` находит FiraCode Nerd Font. Неизвестное имя даёт RobotoMono
+- [~] Font family. Rens bundles only RobotoMono for this setting and uses system fonts for other choices. Short names work too. `Liberation` finds Liberation Mono and `FiraCode` finds FiraCode Nerd Font. Unknown names fall back to RobotoMono.
 - [x] Font size
-- [~] Line numbers. Только On и Off: Relative и Interval в редакторе GPUI Kit нет
-- [~] Minimap. Нет: в редакторе GPUI Kit её нет
+- [~] Line numbers. The GPUI Kit editor supports On and Off. Relative and Interval are unavailable.
+- [~] Minimap. The GPUI Kit editor has no minimap.
 - [x] Tab size
 - [x] Pods in a combined logs tab
 - [x] Path to helm binary
 - [x] Server-side apply
 - [x] Synced Items
-- [x] Kubectl binary download. Freelens поставляет kubectl и helm вместе с приложением. k8r берёт их из PATH, а если helm там нет, загружает его. Контрольные суммы те же
+- [x] Kubectl binary download. Freelens bundles `kubectl` and `helm`. Rens looks for them in `PATH` and downloads `helm` if it is missing. Both apps use the same checksums.
 - [x] Directory for binaries
 - [x] Download mirror
 - [x] Custom mirror URL
@@ -244,21 +249,21 @@
 - [x] Theme
 - [x] Files not applied
 - [x] Zoom
-- [~] Certificate Trust. Не проверено с чужим сертификатом
-- [~] HTTP Proxy. Терминал получает переменную. Загрузка через живой прокси не проверена
-- [~] Terminal copy & paste. Мышью не проверено
+- [~] Certificate Trust. Untested with an untrusted certificate.
+- [~] HTTP Proxy. The terminal receives the environment variable. Downloads through a live proxy remain untested.
+- [~] Terminal copy & paste. Mouse interaction remains untested.
 - [x] Terminal Shell Path
 - [x] Terminal theme
 - [x] Kubeconfig syncs
-- [~] Themes: выбор, импорт, экспорт. Системные диалоги файлов на экране не проверены
+- [~] Select, import and export themes. Native file dialogs remain untested in the UI.
 
-## Настройки кластера
+## Cluster settings
 
 - [x] Accessible Namespaces
 - [x] Path to kubectl binary
 - [x] Path to helm binary
 - [x] Label
-- [~] Icon Color. Картинка: PNG, JPEG, GIF или WebP до 1 МБ, SVG нет. Системный диалог на экране не проверен
+- [~] Icon Color. Custom icons can be PNG, JPEG, GIF or WebP files up to 1 MB. SVG is unsupported. The native file dialog remains untested in the UI.
 - [x] Accent Color
 - [x] Kubeconfig
 - [x] Working Directory
@@ -267,74 +272,74 @@
 - [x] Cluster Name
 - [x] Performance
 - [x] Node shell image for Linux
-- [~] Node shell image for Windows. Не проверено на узле с Windows
+- [~] Node shell image for Windows. Untested on a Windows node.
 - [x] Image pull secret
 - [x] Debug container image
 - [x] Prometheus
 - [x] Prometheus service address
 - [x] Prometheus HTTPS requests
 - [x] Custom path prefix
-- [~] Prometheus ingress/route. Не проверено на OpenShift
-- [~] Bearer token. Не проверено на OpenShift
+- [~] Prometheus ingress/route. Untested on OpenShift.
+- [~] Bearer token. Untested on OpenShift.
 - [x] Prometheus request method
 - [x] Filesystem mountpoints
-- [~] HTTP Proxy. Живым тестом проверен `proxy-url` из kubeconfig, поле формы не проверено
+- [~] HTTP Proxy. A live test covered `proxy-url` in the kubeconfig. The form field remains untested.
 
-## Каркас
+## Application shell
 
-- [~] Каталог: категории, поиск, сортировка, меню сущности, подробности, добавление в хотбар. Скрывать колонки нельзя. Версия и дистрибутив видны только у подключённого кластера
+- [~] Catalog with categories, search, sorting, item menus, details and an option to add items to the hotbar. Columns are always visible. Version and distribution appear only for connected clusters.
 - [x] Weblinks
-- [~] Добавление кластера из текста и файлов. Системный диалог выбора файлов на экране не проверен
-- [x] Синхронизация kubeconfig
-- [x] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие
-- [x] Welcome. Открывается из меню Help
-- [x] Избранное и Favorites Overview
-- [x] Поиск по сайдбару и порядок пунктов
-- [x] Фильтр namespace
-- [x] Права и новые CRD перечитываются каждые 15 минут. Freelens показывает новый CRD сразу
-- [x] История вперёд/назад
-- [~] Уведомления
-- [x] Обзор кластера
-- [x] Обзор workloads
+- [~] Add clusters from pasted text or files. The native file picker remains untested in the UI.
+- [x] Kubeconfig synchronization
+- [x] Create, rename, delete, drag and auto-hide hotbars
+- [x] Open the Welcome page from the Help menu
+- [x] Favorites and Favorites Overview
+- [x] Search and reorder sidebar items
+- [x] Namespace filter
+- [x] Rens refreshes permissions and discovers new CRDs every 15 minutes. Freelens displays new CRDs immediately.
+- [x] Back and forward navigation
+- [~] Notifications
+- [x] Cluster overview
+- [x] Workloads overview
 - [x] Port Forwarding
-- [x] Helm: Charts, Releases, репозитории
-- [x] Автономный терминал. Открывается кнопкой справа в верхней панели
-- [x] Трей. Пункты меню вызваны из кода, мышью не нажаты. Без окна кластеры отключаются, и пробросы портов останавливаются
-- [x] Импорт данных Freelens
-- [x] Обрыв связи (в Freelens такой полосы нет): нижняя полоса становится оранжевой и показывает время обрыва, ошибку, время до следующей попытки и кнопку `Try now`. Строки остаются на экране, списки, логи и пробросы портов продолжаются сами
-- [~] Сон компьютера: k8r сразу соединяется заново. Проверено с подставным сигналом о сне, настоящий сон не проверялся. Терминалы в подах после обрыва сами не восстанавливаются
+- [x] Helm charts, releases and repositories
+- [x] Open a standalone terminal with the button on the right of the top bar.
+- [x] System tray. Tests invoked menu items programmatically. Mouse clicks remain untested. When the window closes, Rens disconnects from clusters and stops port forwarding.
+- [x] Import data from Freelens
+- [x] Connection loss. The bottom bar turns orange and shows when the connection dropped, the error, a countdown to the next attempt and a `Try now` button. Rows stay visible. Lists, logs and port forwarding resume automatically. Freelens has no equivalent bar.
+- [~] System sleep. Rens starts reconnecting immediately on wake. Tests simulated a sleep event. Actual system sleep remains untested. Pod terminals do not reconnect automatically.
 
-## Метрики и обзоры
+## Metrics and overviews
 
-Проверено на кластере kind с Prometheus (чарт `prometheus-community/prometheus` 31.3.1) и metrics-server. Переключатель Control plane / Worker проверен с временным поддельным узлом.
+Tests ran on a kind cluster with Prometheus (chart `prometheus-community/prometheus` 31.3.1) and metrics-server. A temporary mock node was used to test the Control plane / Worker switch.
 
-Не проверено:
+### Untested cases
 
-- Настоящие установки Lens, OpenShift, Stacklight, Prometheus Operator и Google Managed Prometheus. Проверено только то, что Prometheus принимает все их запросы.
-- Числа на графиках PersistentVolumeClaim и Ingress: в тестовом кластере их нет, панель показывает «Metrics not available at the moment».
-- Предупреждение «Specified limits are higher than node capacity!» и значок предупреждения о версии kubelet на экране. Правило для версий kubelet проверяет unit-тест.
+- Real deployments of Lens, OpenShift, Stacklight, Prometheus Operator and Google Managed Prometheus. Tests only confirmed that Prometheus accepts all their queries.
+- Values on PersistentVolumeClaim and Ingress charts. The test cluster lacks these metrics, so the panel shows “Metrics not available at the moment”.
+- The “Specified limits are higher than node capacity!” warning and the kubelet version warning icon in the UI. A unit test covers the kubelet version rule.
 
-Отличия:
+### Differences
 
-- Линии графиков прямые. Freelens рисует сглаженные кривые.
-- Ширина и сортировка колонок в таблицах обзоров не сохраняются, меню колонок в них нет.
-- Прямой URL и токен Prometheus действуют только для провайдера OpenShift. Freelens применяет их и после выбора другого провайдера, хотя поля уже скрыты.
-- Кластер, которого нет на экране, не запрашивает метрики. Проверено по счётчику запросов API-сервера: 0 запросов в Prometheus за 110 с.
+- Rens connects data points with straight lines. Freelens draws smooth curves.
+- Overview tables do not retain column widths or sort order and have no column menu.
+- Rens uses the direct Prometheus URL and token only for the OpenShift provider. Freelens continues using them after the user switches providers and the fields disappear.
+- Rens stops requesting metrics for clusters that are off screen. The API server request counter recorded zero Prometheus requests in 110 seconds.
 
 ## Helm
 
-Проверено на кластере kind с Helm 4.3.0 и отдельным списком репозиториев: установка, обновление, изменение values, откат, удаление одного и нескольких релизов, добавление и удаление репозитория.
+Tests ran on a kind cluster with Helm 4.3.0 and a separate repository list. They covered installation, upgrades, editing values, rollbacks, removing single and multiple releases, and adding and removing repositories.
 
-Не проверено:
+### Untested cases
 
-- Helm 3. Для него k8r не передаёт аргументы server-side apply, но на настоящем Helm 3 это не запускалось.
-- Репозиторий со своим CA и с сертификатом клиента. Репозиторий с паролем проверен: пароль не виден в списке процессов и в тексте ошибки.
-- Выбор файла ключа и сертификата в системном диалоге.
+- Helm 3. Rens omits server-side apply arguments for Helm 3. This behavior remains untested with an actual Helm 3 binary.
+- Repositories with a custom CA and a client certificate. Tests with a password-protected repository confirmed that the password stays out of the process list and error messages.
+- Selecting a key file and a certificate in the native file dialog.
 
-Отличия:
+### Differences
 
-- Репозитории открываются кнопкой Repositories на странице Charts. В настройках они появятся в M5.
-- Релизы приходят через watch, поэтому список обновляется сам. Freelens опрашивает Helm.
-- Если закрыть вкладку во время установки, Helm закончит работу, а результат придёт уведомлением.
-- Иконка чарта в формате SVG заменяется иконкой Helm, как в Freelens.
-- В README не показываются вложенные ссылки вида `[[текст](адрес)](адрес)`.
+- The Repositories button on the Charts page opens the repository list. Access from preferences is planned for M5.
+- Rens watches for release changes and updates the list automatically. Freelens polls Helm.
+- If you close the tab during installation, Helm finishes the operation and Rens sends a notification with the result.
+- Both apps substitute the Helm icon for SVG chart icons.
+- The README viewer omits nested links such as `[[text](url)](url)`.

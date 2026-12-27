@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use gpui_kit::component::input::Input;
-use k8r_core::cluster::RUNTIME;
-use k8r_core::state::WebLink;
+use rens_core::cluster::RUNTIME;
+use rens_core::state::WebLink;
 
 use super::*;
 use crate::drawer::{frame, item, title_bar};
@@ -128,7 +128,7 @@ fn face(thing: &Thing, size: f32, cx: &App) -> Div {
 impl Shell {
     fn things(&self, cx: &App) -> Vec<Thing> {
         let store = store(cx).read(cx);
-        let home = k8r_core::files::home().display().to_string();
+        let home = rens_core::files::home().display().to_string();
         let thing = |id: &str, name: String, category| Thing { id: id.into(), name, category, labels: Vec::new(), status: "active", is_good: false, version: String::new(), distro: "" };
         let general = GENERAL.iter().map(|(id, name, ..)| thing(id, (*name).into(), Category::General));
         let clusters = store.entries.iter().map(|entry| {
@@ -158,7 +158,7 @@ impl Shell {
             let net = store(cx).read(cx).net(cx);
             cx.spawn(async move |this, cx| {
                 let Ok(net) = net.await else { return };
-                let Ok(good) = RUNTIME.spawn(async move { k8r_core::http::answers(&link.url, &net).await }).await else { return };
+                let Ok(good) = RUNTIME.spawn(async move { rens_core::http::answers(&link.url, &net).await }).await else { return };
                 // The window can be closed before the answer comes.
                 _ = this.update(cx, |this, cx| {
                     this.catalog.links.insert(link.id, (good, Instant::now()));
@@ -192,7 +192,7 @@ impl Shell {
         let Some(link) = web_link(id, cx) else { return };
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let id = link.id.clone();
-            dialog.title(format!("Remove the web link \"{}\" from k8r?", link.name)).button_props(DialogButtonProps::default().ok_text("Remove").show_cancel(true)).on_ok(move |_, _, cx| {
+            dialog.title(format!("Remove the web link \"{}\" from Rens?", link.name)).button_props(DialogButtonProps::default().ok_text("Remove").show_cancel(true)).on_ok(move |_, _, cx| {
                 store(cx).update(cx, |store, cx| store.change(cx, |state| state.web_links.retain(|l| l.id != id)));
                 true
             })
@@ -218,7 +218,7 @@ impl Shell {
                 store(cx).update(cx, |store, cx| {
                     store.change(cx, |state| {
                         // The first number that is free.
-                        if let Some(id) = (1..).map(|n| format!("k8r-link-{n}")).find(|id| !state.web_links.iter().any(|l| l.id == *id)) {
+                        if let Some(id) = (1..).map(|n| format!("rens-link-{n}")).find(|id| !state.web_links.iter().any(|l| l.id == *id)) {
                             state.web_links.push(WebLink { id, name, url });
                         }
                     });
@@ -291,7 +291,7 @@ impl Shell {
         let mut shown: Vec<_> = all.into_iter().filter(|t| category.is_none_or(|c| c == t.category) && columns.iter().any(|c| t.cell(*c).to_lowercase().contains(&needle))).collect();
         let (by, down) = self.catalog.sort;
         shown.sort_by(|a, b| {
-            let order = k8r_core::model::natural(&a.cell(by), &b.cell(by)).then_with(|| k8r_core::model::natural(&a.name, &b.name));
+            let order = rens_core::model::natural(&a.cell(by), &b.cell(by)).then_with(|| rens_core::model::natural(&a.name, &b.name));
             if down { order.reverse() } else { order }
         });
         let wide = |column: Column| match column {

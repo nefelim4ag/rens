@@ -1,4 +1,4 @@
-# From Freelens. The SHA-256 of the programs that k8r may load: program, version, system, processor, program file, archive.
+# From Freelens. The SHA-256 of the programs that Rens may load: program, version, system, processor, program file, archive.
 kubectl	1.22.17	macos	aarch64	b2d881bd6d3c688645cbc9e5b4cf4fe8945e1cfc3f2c07c795d2ee605ce4e568	
 kubectl	1.23.17	macos	aarch64	3b4590d67b31e3a94a9633064571c981907555da5376c34960cddfcd552f6114	
 kubectl	1.24.17	macos	aarch64	7addbe3f1e22a366fa05aed4f268e77e83d902b40a5854e192b4205ed92e5f8d	

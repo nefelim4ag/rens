@@ -14,8 +14,8 @@ use gpui_kit::component::input::{EditorState, TabSize};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::state::ClusterPreferences;
-use k8r_core::theme::Color;
+use rens_core::state::ClusterPreferences;
+use rens_core::theme::Color;
 
 use crate::store::store;
 
@@ -146,7 +146,7 @@ pub fn data_picture(icon: &str) -> Option<Arc<RenderImage>> {
     let (_, data) = icon.strip_prefix("data:")?.split_once(";base64,")?;
     PICTURES.with_borrow_mut(|all| {
         if !all.contains_key(icon) {
-            all.insert(icon.to_owned(), k8r_core::details::decode_bytes(data).and_then(|bytes| crate::icons::small(&bytes, 128)).map(Arc::new));
+            all.insert(icon.to_owned(), rens_core::details::decode_bytes(data).and_then(|bytes| crate::icons::small(&bytes, 128)).map(Arc::new));
         }
         all.get(icon).cloned().flatten()
     })

@@ -23,8 +23,8 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui_kit::component::input::{Copy, Paste};
 use gpui_kit::*;
-use k8r_core::shell_env::Env;
-use k8r_core::theme::TerminalPalette;
+use rens_core::shell_env::Env;
+use rens_core::theme::TerminalPalette;
 
 use crate::store::store;
 use crate::theme::{self, ActiveTheme};
@@ -139,7 +139,7 @@ impl Terminal {
         let mut env: HashMap<_, _> = program.env.into_iter().collect();
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
-        env.insert("TERM_PROGRAM".into(), "k8r".into());
+        env.insert("TERM_PROGRAM".into(), "rens".into());
         env.entry("LANG".into()).or_insert_with(|| "en_US.UTF-8".into());
         let options = Options {
             shell: Some(Shell::new(program.path, program.args)),
@@ -202,7 +202,7 @@ impl Terminal {
                 cx.emit(Exited((!status.success()).then(|| status.to_string())));
                 cx.notify();
             }
-            TermEvent::Title(title) if self.pid.is_none() => self.pid = k8r_core::menu::shell_pid(&title),
+            TermEvent::Title(title) if self.pid.is_none() => self.pid = rens_core::menu::shell_pid(&title),
             // The rest is about the bell and a clipboard that programs may not use.
             _ => {}
         }

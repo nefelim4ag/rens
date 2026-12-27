@@ -12,10 +12,10 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::run;
-use k8r_core::chart::{RANGES, field_time, range_title, read_range};
-use k8r_core::details::Metrics;
-use k8r_core::prometheus::{Answer, Prometheus, Range, Scope, Window as Times};
+use rens_core::actions::run;
+use rens_core::chart::{RANGES, field_time, range_title, read_range};
+use rens_core::details::Metrics;
+use rens_core::prometheus::{Answer, Prometheus, Range, Scope, Window as Times};
 
 use crate::chart::{Chart, Line, color};
 use crate::list::now;
@@ -215,7 +215,7 @@ impl Charts {
                     let most = self.metrics.pods.filter(|_| query == "podCapacity")?;
                     Some(points("podUsage")?.into_iter().map(|(t, _)| (t, most)).collect())
                 };
-                let line = |l: &k8r_core::details::metrics::Line| {
+                let line = |l: &rens_core::details::metrics::Line| {
                     let points = points(l.query).or_else(|| of_node(l.query)).unwrap_or_default();
                     Line { label: l.label, color: color(l.color, cx), points, dashed: false }
                 };

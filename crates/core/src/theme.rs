@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn themes_of_the_user() {
-        let folder = std::env::temp_dir().join(format!("k8r-themes-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("rens-themes-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let own = "apiVersion: freelens.app/v1\nkind: Theme\nmetadata: {name: own}\nspec: {displayName: Own, author: Me, dark: {colors: {primary: '#102030', primry: '#102030'}}}";
         let files = [("a.yaml", own.to_owned()), ("b.yml", own.to_owned()), ("c.yaml", own.replace("own}", "../x}")), ("d.json", "{".into()), ("e.yaml", own.replace("own}", "e}").replace("#102030", "red-ish")), ("f.txt", "no".into())];

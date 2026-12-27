@@ -9,7 +9,7 @@ The data changes every 30 frames. Date: 2026-12-26.
 | `gpui` 0.3.0 (run 2) | 119 MB | 2.7 ms | 4.8 ms | 6.1 ms |
 | `gpui-fast` 0.1.24 | 174 MB | 1.3 ms | 2.7 ms | 4.6 ms |
 
-The limits were 150 MB and 8 ms at p95. k8r uses `gpui`, because `gpui-fast` is over the memory limit.
+The limits were 150 MB and 8 ms at p95. Rens uses `gpui`, because `gpui-fast` is over the memory limit.
 The numbers do not include GPU time. The window was not active, so GPUI held it at 30 frames in a second.
 
 Freelens 2.2.0 on the same machine used about 554 MB (sum of the footprint of its five processes, with real clusters open).
@@ -26,7 +26,7 @@ Release build with the UI driver, the same machine and date. One kind cluster wi
 | Window hidden, the UI driver has no command | 52 MB | 0.00 s in 30 s |
 
 During a `wait` command the UI driver draws a frame each 16 ms in a hidden window. That alone takes about 10 % of a core,
-so a CPU number from such a run says nothing about k8r.
+so a CPU number from such a run says nothing about Rens.
 
 Freelens 2.2.0 used 556 MB (sum of its five processes) at that time, but with other clusters open.
 The two loads are not the same. A comparison on one cluster is not done yet, because a second Freelens would write to the data of the user.
@@ -87,12 +87,12 @@ One run visits the pages one after another.
 | Panel of a node with charts and its pods | 92 MB | 1.04 s |
 | Cluster overview with charts | 92 MB | 1.39 s |
 
-`k8r.app` has 33 MB and `k8r.dmg` has 15 MB. Freelens 2.2.0 has 587 MB on the disk.
+`Rens.app` has 33 MB and `Rens.dmg` has 15 MB. Freelens 2.2.0 has 587 MB on the disk.
 The memory of Freelens on the same cluster is still not measured.
 
 # Time to open a list
 
-3,030 pods with 10 kB of JSON each, release build of `k8r-core`. The slow connection adds 40 ms in each direction and has 50 Mbit/s. Date: 2026-12-27.
+3,030 pods with 10 kB of JSON each, release build of `rens-core`. The slow connection adds 40 ms in each direction and has 50 Mbit/s. Date: 2026-12-27.
 
 | Case | Before | After |
 |---|---|---|
@@ -100,7 +100,7 @@ The memory of Freelens on the same cluster is still not measured.
 | First rows, slow connection | 1.01 s | 0.15 to 0.16 s |
 | All rows, slow connection | 1.01 s | 0.99 s |
 
-A list that was open before, or that k8r read after the connection, is on the screen at once. Its rows are old until the cluster answers.
+A list that was open before, or that Rens read after the connection, is on the screen at once. Its rows are old until the cluster answers.
 The footprint with the pod list is 78 MB, and it was 72 MB. The peak is 108 MB in both cases.
 
 # CPU at rest and a lost connection
@@ -111,17 +111,17 @@ Release build with the UI driver and an open list of 30 pods. No driver command 
 |---|---|---|
 | The window is visible | 0.15 s in 18 s | 0.8 % |
 | The window is hidden with cmd-h | 0.01 s in 12 s | 0.1 % |
-| No server, k8r tries to connect | 0.08 s in 14 s | 0.6 % |
+| No server, Rens tries to connect | 0.08 s in 14 s | 0.6 % |
 
-k8r checks the connection each 10 s, and each 60 s for a cluster that is not on the screen. It waits 10 s for the answer.
+Rens checks the connection each 10 s, and each 60 s for a cluster that is not on the screen. It waits 10 s for the answer.
 The tries to connect again start after 2, 5, 10, 20 and then 30 s.
 After the connection came back, a port-forward answered after 3 to 5 s. The server went away at four different moments of the check period.
 A program that gets the credentials runs only once at a time. It does not run while the API server cannot be reached.
 
 # One changed row in a long list
 
-`k8r --bench`, release build, the mean of 100 changes. Date: 2026-12-27.
-Before, k8r sorted the full list after each update. Now it moves only the changed rows.
+`rens --bench`, release build, the mean of 100 changes. Date: 2026-12-27.
+Before, Rens sorted the full list after each update. Now it moves only the changed rows.
 
 | Rows in the list | Before | After |
 |---|---|---|

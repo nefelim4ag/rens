@@ -11,12 +11,12 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::run;
-use k8r_core::cli::Forward;
-use k8r_core::details::Port;
-use k8r_core::kinds::Column;
-use k8r_core::model::{Cell, ObjectRef, Row, Tone};
-use k8r_core::state::PortForward;
+use rens_core::actions::run;
+use rens_core::cli::Forward;
+use rens_core::details::Port;
+use rens_core::kinds::Column;
+use rens_core::model::{Cell, ObjectRef, Row, Tone};
+use rens_core::state::PortForward;
 
 use crate::dock::Dock;
 use crate::store::store;

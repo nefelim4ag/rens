@@ -13,12 +13,12 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::{Target, run};
-use k8r_core::cluster::Cluster;
-use k8r_core::helm::{self, Change, Details, Helm, Release, Revision};
-use k8r_core::kinds::{Column, group_of};
-use k8r_core::model::{Cell, ObjectRef, Row, Tone};
-use k8r_core::{edit, format, json};
+use rens_core::actions::{Target, run};
+use rens_core::cluster::Cluster;
+use rens_core::helm::{self, Change, Details, Helm, Release, Revision};
+use rens_core::kinds::{Column, group_of};
+use rens_core::model::{Cell, ObjectRef, Row, Tone};
+use rens_core::{edit, format, json};
 
 use crate::charts;
 use crate::dock::Dock;
@@ -124,7 +124,7 @@ impl Dock {
     /// Runs work with Helm. Once started it ends also when nobody waits for its answer.
     pub fn with_helm<T: Send + 'static, F>(&self, work: impl FnOnce(Helm) -> F + Send + 'static, cx: &mut Context<Self>) -> Task<Result<T, String>>
     where
-        F: Future<Output = k8r_core::Result<T>> + Send + 'static,
+        F: Future<Output = rens_core::Result<T>> + Send + 'static,
     {
         let (cli, server_side) = (self.cli(cx), store(cx).read(cx).state.preferences.helm_server_side);
         cx.spawn(async move |_, _| {
@@ -142,7 +142,7 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> Task<Result<T, String>>
     where
-        F: Future<Output = k8r_core::Result<T>> + Send + 'static,
+        F: Future<Output = rens_core::Result<T>> + Send + 'static,
     {
         let work = self.with_helm(work, cx);
         let (sender, answer) = oneshot::channel();
@@ -362,7 +362,7 @@ impl ReleaseDrawer {
         let work = move |helm: Helm| async move {
             let versions = helm.versions(None, &chart.name).await?;
             let repository = helm::source(&versions, &chart).map(|(repository, _)| repository.clone());
-            let repository = repository.ok_or_else(|| k8r_core::Error::Invalid(format!("No Helm repository has the chart {} {}. Add its repository on the page Charts.", chart.name, chart.version)))?;
+            let repository = repository.ok_or_else(|| rens_core::Error::Invalid(format!("No Helm repository has the chart {} {}. Add its repository on the page Charts.", chart.name, chart.version)))?;
             let change = Change {
                 name: release.name.to_string(),
                 namespace: namespace(&release),
@@ -428,12 +428,12 @@ fn is_namespaced(cluster: &Cluster, object: &ObjectRef) -> bool {
 }
 
 /// Reads the values, the notes and the objects of a release.
-pub fn load(cluster: &Cluster, release: &Release) -> impl Future<Output = k8r_core::Result<Details>> + use<> {
+pub fn load(cluster: &Cluster, release: &Release) -> impl Future<Output = rens_core::Result<Details>> + use<> {
     // Its list came from this kind, so the cluster has it.
     let api = cluster.kind("", &release.kind).map(|k| k.api.clone());
     let (client, namespace, name) = (cluster.client.clone(), Some(namespace(release)), release.object.to_string());
     run(async move {
-        let api = api.ok_or_else(|| k8r_core::Error::Invalid("the cluster does not have the kind of the release".into()))?;
+        let api = api.ok_or_else(|| rens_core::Error::Invalid("the cluster does not have the kind of the release".into()))?;
         helm::details(Target { client, api, namespace, name, uid: None }).await
     })
 }
@@ -512,8 +512,8 @@ impl Render for ReleaseDrawer {
 
 #[cfg(test)]
 mod tests {
-    use k8r_core::helm::Release;
-    use k8r_core::model::Tone;
+    use rens_core::helm::Release;
+    use rens_core::model::Tone;
 
     #[test]
     fn the_status_of_a_release() {

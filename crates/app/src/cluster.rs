@@ -28,17 +28,17 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::{Target, run};
-use k8r_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
-use k8r_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
-use k8r_core::kinds::{Kind, Menu, group_of};
-use k8r_core::kubeconfig::Entry;
-use k8r_core::model::{Cell, ObjectRef, Row};
-use k8r_core::overview::{Pod, Requests, fill_node, fill_pod, requests};
-use k8r_core::prometheus::{Answer, Prometheus, Range, Scope};
-use k8r_core::state::Favorite;
-use k8r_core::usage::{self, Usages};
-use k8r_core::watch::{self, Items, Kept, Query, Update};
+use rens_core::actions::{Target, run};
+use rens_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
+use rens_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
+use rens_core::kinds::{Kind, Menu, group_of};
+use rens_core::kubeconfig::Entry;
+use rens_core::model::{Cell, ObjectRef, Row};
+use rens_core::overview::{Pod, Requests, fill_node, fill_pod, requests};
+use rens_core::prometheus::{Answer, Prometheus, Range, Scope};
+use rens_core::state::Favorite;
+use rens_core::usage::{self, Usages};
+use rens_core::watch::{self, Items, Kept, Query, Update};
 
 use crate::act;
 use crate::charts::{self, ChartDrawer};
@@ -228,7 +228,7 @@ impl ClusterPane {
     /// The version and the distribution of the open cluster.
     pub fn about(&self) -> Option<(String, &'static str)> {
         let Status::Ready(cluster) = &self.status else { return None };
-        Some((cluster.version.clone(), k8r_core::cluster::distribution(&cluster.version, &self.entry.server)))
+        Some((cluster.version.clone(), rens_core::cluster::distribution(&cluster.version, &self.entry.server)))
     }
 
     fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {

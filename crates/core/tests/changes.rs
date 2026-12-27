@@ -1,32 +1,32 @@
-//! Tests that change a cluster. They refuse every context except `kind-k8r-test`:
-//! `cargo test -p k8r-core --test changes -- --ignored`
+//! Tests that change a cluster. They refuse every context except `kind-rens-test`:
+//! `cargo test -p rens-core --test changes -- --ignored`
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use k8r_core::actions::{names, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_name};
-use k8r_core::cli::{self, Cli, Forward};
-use k8r_core::cluster::{Cluster, RUNTIME, connect};
-use k8r_core::edit;
-use k8r_core::helm::{self, Change, Helm, NewRepository, Release};
-use k8r_core::logs::{self, Source};
-use k8r_core::shell_env::Env;
-use k8r_core::state::{ClusterSettings, Preferences};
-use k8r_core::watch::{self, Items, Query};
+use rens_core::actions::{names, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_name};
+use rens_core::cli::{self, Cli, Forward};
+use rens_core::cluster::{Cluster, RUNTIME, connect};
+use rens_core::edit;
+use rens_core::helm::{self, Change, Helm, NewRepository, Release};
+use rens_core::logs::{self, Source};
+use rens_core::shell_env::Env;
+use rens_core::state::{ClusterSettings, Preferences};
+use rens_core::watch::{self, Items, Query};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const CONTEXT: &str = "kind-k8r-test";
+const CONTEXT: &str = "kind-rens-test";
 
 /// The only way for these tests to get a cluster. The file is not the one of the user, and the server is on this computer.
 async fn test_cluster() -> (Cluster, Cli) {
-    let path = k8r_core::files::home().join(".cache/k8r-test/kubeconfig");
-    let entries = k8r_core::kubeconfig::scan(&path).unwrap();
+    let path = rens_core::files::home().join(".cache/rens-test/kubeconfig");
+    let entries = rens_core::kubeconfig::scan(&path).unwrap();
     assert!(matches!(&entries[..], [e] if e.context == CONTEXT && e.server.starts_with("https://127.0.0.1:")), "not the test cluster");
     let mut env: Env = std::env::vars().collect();
     // The repositories of the user must not change.
-    let folder = k8r_core::files::home().join(".cache/k8r-test/helm");
+    let folder = rens_core::files::home().join(".cache/rens-test/helm");
     for (name, file) in [("HELM_REPOSITORY_CONFIG", "repositories.yaml"), ("HELM_REPOSITORY_CACHE", "cache"), ("HELM_CACHE_HOME", "cachehome")] {
         env.insert(name.into(), folder.join(file).display().to_string());
     }
@@ -62,7 +62,7 @@ fn containers(command: &str) -> Value {
 }
 
 #[test]
-#[ignore = "changes the kind cluster k8r-test"]
+#[ignore = "changes the kind cluster rens-test"]
 fn a_deployment_from_apply_to_delete() {
     RUNTIME.block_on(async {
         let (cluster, cli) = test_cluster().await;
@@ -72,7 +72,7 @@ fn a_deployment_from_apply_to_delete() {
             "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels},
                 "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("sleep 600")}}}, "status": {"x": 1}});
         let made = cli.create(object.clone()).await.unwrap();
-        assert!(matches!(cli.create(object.clone()).await, Err(k8r_core::Error::Conflict(_))));
+        assert!(matches!(cli.create(object.clone()).await, Err(rens_core::Error::Conflict(_))));
         // Without a warning about a missing configuration.
         cli.apply(object.clone()).await.unwrap();
         assert_eq!(made["metadata"]["name"], name.as_str());
@@ -102,7 +102,7 @@ fn a_deployment_from_apply_to_delete() {
 }
 
 #[test]
-#[ignore = "changes the kind cluster k8r-test"]
+#[ignore = "changes the kind cluster rens-test"]
 fn a_pod_with_logs_resize_and_forward() {
     RUNTIME.block_on(async {
         let (cluster, cli) = test_cluster().await;
@@ -179,7 +179,7 @@ fn a_pod_with_logs_resize_and_forward() {
 }
 
 #[test]
-#[ignore = "changes the kind cluster k8r-test"]
+#[ignore = "changes the kind cluster rens-test"]
 fn cron_job_and_node() {
     RUNTIME.block_on(async {
         let (cluster, cli) = test_cluster().await;
@@ -198,7 +198,7 @@ fn cron_job_and_node() {
         // The job belongs to the cron job, so it goes with it.
         until("jobs of the cron job", &job, Value::is_null).await;
 
-        let node = target(&cluster, "", "Node", None, "k8r-test-control-plane");
+        let node = target(&cluster, "", "Node", None, "rens-test-control-plane");
         node.cordon(true).await.unwrap();
         assert_eq!(node.get().await.unwrap()["spec"]["unschedulable"], true);
         node.cordon(false).await.unwrap();
@@ -229,7 +229,7 @@ async fn release(cluster: &Cluster, name: &str, test: impl Fn(&Release) -> bool)
 }
 
 #[test]
-#[ignore = "changes the kind cluster k8r-test and needs helm"]
+#[ignore = "changes the kind cluster rens-test and needs helm"]
 fn a_release_from_install_to_uninstall() {
     RUNTIME.block_on(async {
         let (cluster, cli) = test_cluster().await;
@@ -271,7 +271,7 @@ fn a_release_from_install_to_uninstall() {
 
         // Nobody waits for this one, as after a closed tab, and Helm finishes it.
         let slow = tool.clone();
-        let task = k8r_core::actions::run(async move { slow.upgrade(Change { values: "wait: 4".into(), ..change }, "Secret").await });
+        let task = rens_core::actions::run(async move { slow.upgrade(Change { values: "wait: 4".into(), ..change }, "Secret").await });
         drop(task);
         drop(tool);
         assert!(release(&cluster, &name, |r| r.revision == 5 && &*r.status == "pending-upgrade").await.is_some());
@@ -314,7 +314,7 @@ fn repositories_and_charts() {
 }
 
 #[test]
-#[ignore = "changes the kind cluster k8r-test"]
+#[ignore = "changes the kind cluster rens-test"]
 fn new_objects_and_subjects() {
     RUNTIME.block_on(async {
         let (cluster, _) = test_cluster().await;
@@ -342,11 +342,11 @@ fn new_objects_and_subjects() {
 }
 
 #[test]
-#[ignore = "needs the kind cluster k8r-test"]
+#[ignore = "needs the kind cluster rens-test"]
 fn streams_go_on_after_a_lost_connection() {
     RUNTIME.block_on(async {
         let ((cluster, _), (other, _)) = futures::join!(test_cluster(), test_cluster());
-        let name = unique_name("k8r-link");
+        let name = unique_name("rens-link");
         let pod = target(&other, "", "Pod", Some("default"), &name);
         let script = "i=0; while true; do i=$((i+1)); echo $i; sleep 0.3; done";
         let body = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default"},
@@ -395,11 +395,11 @@ fn streams_go_on_after_a_lost_connection() {
 }
 
 #[test]
-#[ignore = "changes the kind cluster k8r-test"]
+#[ignore = "changes the kind cluster rens-test"]
 fn nobody_changes_the_object_of_somebody_else() {
     RUNTIME.block_on(async {
         let (cluster, _) = test_cluster().await;
-        let name = unique_name("k8r-two");
+        let name = unique_name("rens-two");
         let map = target(&cluster, "", "ConfigMap", Some("default"), &name);
         let body = || json!({"data": {"a": "1", "b": "1"}, "metadata": {"finalizers": ["example.com/hold"]}});
         map.create(body()).await.unwrap();
@@ -410,7 +410,7 @@ fn nobody_changes_the_object_of_somebody_else() {
         let value = |key: &str, seen: &str, new: &str| (key.to_owned(), Some(seen.to_owned()), new.to_owned());
         map.set_data(&[value("b", "1", "2")]).await.unwrap();
         seen.set_data(&[value("a", "1", "2")]).await.unwrap();
-        assert!(matches!(seen.set_data(&[value("b", "1", "3")]).await, Err(k8r_core::Error::Conflict(_))));
+        assert!(matches!(seen.set_data(&[value("b", "1", "3")]).await, Err(rens_core::Error::Conflict(_))));
         assert_eq!(map.get().await.unwrap()["data"], json!({"a": "2", "b": "2"}));
 
         // Two writers at once: the server refuses many old versions, and each save must still succeed.
@@ -437,7 +437,7 @@ fn nobody_changes_the_object_of_somebody_else() {
         let mut without = first.clone();
         without["data"].as_object_mut().unwrap().remove("empty");
         map.save(&first, &edit::changes(&first, &without).unwrap().unwrap()).await.unwrap();
-        assert!(matches!(seen.set_data(&[value("empty", "", "new")]).await, Err(k8r_core::Error::Conflict(_))));
+        assert!(matches!(seen.set_data(&[value("empty", "", "new")]).await, Err(rens_core::Error::Conflict(_))));
 
         // An object with the same name and another uid.
         map.delete(Delete::Normal).await.unwrap();
@@ -467,7 +467,7 @@ fn nobody_changes_the_object_of_somebody_else() {
         mine["spec"]["template"]["spec"]["containers"][0]["image"] = "web:2".into();
         let save = edit::changes(&first, &mine).unwrap().unwrap();
         let error = deployment.save(&first, &save).await.unwrap_err();
-        assert!(matches!(&error, k8r_core::Error::Conflict(text) if text.contains("spec.template.spec.containers")), "{error}");
+        assert!(matches!(&error, rens_core::Error::Conflict(text) if text.contains("spec.template.spec.containers")), "{error}");
         let now = deployment.get().await.unwrap();
         assert_eq!(now["spec"]["template"]["spec"]["containers"][0]["image"], "sidecar:1");
         // The user looks at the new object and saves again.

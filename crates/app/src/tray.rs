@@ -84,7 +84,7 @@ fn make(main: MainThreadMarker, cx: &mut App) -> Tray {
     // SAFETY: this is the plain start of an NSObject.
     let target: Retained<Target> = unsafe { msg_send![super(Target::alloc(main).set_ivars(send)), init] };
     let menu = NSMenu::new(main);
-    for (title, tag) in [(ns_string!("Open k8r"), OPEN), (ns_string!("About k8r"), ABOUT), (ns_string!("Quit App"), QUIT)] {
+    for (title, tag) in [(ns_string!("Open Rens"), OPEN), (ns_string!("About Rens"), ABOUT), (ns_string!("Quit App"), QUIT)] {
         if tag == QUIT {
             menu.addItem(&NSMenuItem::separatorItem(main));
         }
@@ -105,7 +105,7 @@ fn make(main: MainThreadMarker, cx: &mut App) -> Tray {
         // The system gives a template the colour of the menu bar.
         image.setTemplate(true);
         button.setImage(Some(&image));
-        button.setToolTip(Some(ns_string!("k8r")));
+        button.setToolTip(Some(ns_string!("Rens")));
     }
     item.setMenu(Some(&menu));
     Tray { item, _target: target }

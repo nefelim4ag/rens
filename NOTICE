@@ -1,4 +1,4 @@
-k8r contains files from Freelens (https://github.com/freelensapp/freelens), version 2.2.0:
+Rens contains files from Freelens (https://github.com/freelensapp/freelens), version 2.2.0:
 the themes in assets/themes, the icons in assets/icons, the resource templates in assets/templates
 the Prometheus queries in crates/core/src/prometheus/queries.tsv
 and the checksums in crates/core/src/programs.tsv.

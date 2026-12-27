@@ -1,4 +1,4 @@
-//! Everything k8r remembers. The fields have the names of the Freelens stores, so an import is a plain read.
+//! Everything Rens remembers. The fields have the names of the Freelens stores, so an import is a plain read.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -549,7 +549,7 @@ mod tests {
         write("lens-weblink-store.json", "not json");
         write("lens-local-storage/a.json", r#"{"sidebar": {"width": 240, "expanded": {"x": true}}, "selected_namespaces": ["prod"], "table_settings": {"sortParams": {"nodes": {"sortBy": "age", "orderBy": "desc"}}}}"#);
 
-        let path = dir.0.join("k8r/state.json");
+        let path = dir.0.join("Rens/state.json");
         let (state, notes) = State::load(&path, &freelens).unwrap();
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert_eq!(state.clusters.len(), 1);

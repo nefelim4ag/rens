@@ -1,3 +1,3 @@
 # small
 
-A chart for the tests of k8r.
+A chart for the tests of Rens.

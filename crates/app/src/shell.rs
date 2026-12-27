@@ -15,9 +15,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::format;
-use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
-use k8r_core::theme::Themes;
+use rens_core::format;
+use rens_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
+use rens_core::theme::Themes;
 
 use crate::commands::{self, Command, OpenedPalette, Palette};
 use crate::cluster::{ClusterPane, PageLeft, display_name};
@@ -94,7 +94,7 @@ impl Shell {
             cx.on_app_quit(|this, cx| {
                 this.stop(cx);
                 // It waits a short time for the pods and the shells that must end in the clusters.
-                k8r_core::cli::finish();
+                rens_core::cli::finish();
                 async {}
             }),
             // Escape closes the details, unless a field, a menu, a dialog or a terminal used the key.
@@ -222,7 +222,7 @@ impl Shell {
             Command::new("Clusters: Search ...", |shell, window, cx| {
                 let store = store(cx).read(cx);
                 let mut all: Vec<_> = store.entries.iter().map(|e| (display_name(&store.settings(&e.id).preferences.cluster_name, e), e.id.clone())).collect();
-                all.sort_by(|a, b| k8r_core::model::natural(&a.0, &b.0));
+                all.sort_by(|a, b| rens_core::model::natural(&a.0, &b.0));
                 let all = all.into_iter().map(|(name, id)| Command::new(name, move |shell, window, cx| shell.go(Page::Cluster(id.clone()), window, cx))).collect();
                 shell.open_palette("Activate cluster ...", all, window, cx);
             }),
@@ -292,7 +292,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(div().text_size(px(24.)).text_color(p.text_color_accent).child("Welcome to k8r!"))
+                .child(div().text_size(px(24.)).text_color(p.text_color_accent).child("Welcome to Rens!"))
                 .child("The contexts of your kubeconfig files are in the catalog. You can add more files and folders there, or paste a kubeconfig.")
                 .child(link("Browse Clusters in Catalog", "view_list", Page::Catalog))
                 .child(link("Open a Terminal", "terminal", Page::Terminal)),
@@ -372,7 +372,7 @@ impl Shell {
             return;
         }
         if let Err(error) = crate::theme::load(&new.0, &new.2, cx) {
-            eprintln!("k8r: {error}");
+            eprintln!("rens: {error}");
         }
         self.style = Some(new);
         cx.refresh_windows();
@@ -479,8 +479,8 @@ impl Shell {
         store(cx).update(cx, |store, cx| {
             store.change(cx, |state| {
                 // The first number that is free, so the id is new after a removal too.
-                let Some(n) = (1..).find(|n| !state.hotbars.iter().any(|h| h.id == format!("k8r-{n}"))) else { return };
-                let id = format!("k8r-{n}");
+                let Some(n) = (1..).find(|n| !state.hotbars.iter().any(|h| h.id == format!("rens-{n}"))) else { return };
+                let id = format!("rens-{n}");
                 state.hotbars.push(Hotbar { id: id.clone(), name: format!("Hotbar {n}"), items: vec![None; HOTBAR_CELLS] });
                 state.active_hotbar_id = id;
             });

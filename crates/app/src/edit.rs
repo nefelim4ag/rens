@@ -10,11 +10,11 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::actions::{Target, run};
-use k8r_core::cli::Cli;
-use k8r_core::edit::{self, Save};
-use k8r_core::json::Json;
-use k8r_core::Error;
+use rens_core::actions::{Target, run};
+use rens_core::cli::Cli;
+use rens_core::edit::{self, Save};
+use rens_core::json::Json;
+use rens_core::Error;
 use serde_json::Value;
 
 use crate::dock::Dock;
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn templates_are_objects() {
         for (name, text) in super::TEMPLATES {
-            let objects = k8r_core::edit::parse_all(text).unwrap();
+            let objects = rens_core::edit::parse_all(text).unwrap();
             assert!(!objects.is_empty() && objects.iter().all(|o| o["kind"].is_string()), "{name}");
         }
     }

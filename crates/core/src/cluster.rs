@@ -26,7 +26,7 @@ use crate::{Error, Result};
 pub static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
-        .thread_name("k8r-net")
+        .thread_name("rens-net")
         .enable_all()
         .build()
         // Without threads or sockets at start-up nothing in the app can work.
@@ -197,7 +197,7 @@ fn visible(discovery: &Discovery, rules: &Rules, crds: &HashSet<String>) -> (Vec
         .iter()
         .filter_map(|kind| {
             let group = discovery.get(&kind.api.group)?;
-            // The version k8r is written for, or the newest one the cluster has.
+            // The version Rens is written for, or the newest one the cluster has.
             let versions = std::iter::once(&*kind.api.version).chain(group.versions());
             let api = versions.flat_map(|v| group.versioned_resources(v)).map(|(api, _)| api).find(|api| api.kind == kind.api.kind)?;
             rules.may_list(&api).then(|| if api == kind.api { kind.clone() } else { Arc::new(kind.with_api(api)) })

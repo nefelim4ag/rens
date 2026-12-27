@@ -20,7 +20,7 @@ const CHECK: u64 = 10;
 /// The same for a cluster that is not on the screen.
 const HIDDEN: u64 = 60;
 
-/// What k8r knows about the connection.
+/// What Rens knows about the connection.
 pub(super) struct Health {
     trouble: Option<Trouble>,
     /// The last time that the connection was checked.
@@ -61,20 +61,20 @@ impl Health {
     }
 
     /// Notes the result of a check or of a try to connect. `true` when the user must see it.
-    fn end(&mut self, result: k8r_core::Result<()>) -> bool {
+    fn end(&mut self, result: rens_core::Result<()>) -> bool {
         (self.checking, self.checked) = (false, Instant::now());
         let old = self.trouble.take();
         let changed = old.is_some() || result.is_err();
         self.trouble = result.err().map(|error| Trouble {
             since: old.as_ref().map_or_else(now, |t| t.since),
-            moved: matches!(error, k8r_core::Error::Moved(_)),
+            moved: matches!(error, rens_core::Error::Moved(_)),
             error: error.to_string().into(),
             tries: old.map_or(0, |t| t.tries + 1),
         });
         changed
     }
 
-    /// A forward often ends before k8r knows that the connection is lost. Then it starts again later.
+    /// A forward often ends before Rens knows that the connection is lost. Then it starts again later.
     /// Only a check that starts after the end can tell.
     fn next_step(&mut self, has_ended: impl FnOnce() -> bool) -> Step {
         if self.trouble.is_some() || self.checking {
@@ -268,7 +268,7 @@ impl ClusterPane {
                     Ok(()) => renew.then(|| "The computer was asleep.".to_owned()),
                 };
                 if let Some(error) = error {
-                    // The user sees this while k8r connects again.
+                    // The user sees this while Rens connects again.
                     _ = this.update(cx, |this, cx| {
                         this.health.lose(error);
                         cx.notify();
@@ -332,7 +332,7 @@ impl ClusterPane {
 
 #[cfg(test)]
 mod tests {
-    use k8r_core::Error;
+    use rens_core::Error;
 
     use super::{Health, Step};
 

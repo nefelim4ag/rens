@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use image::{Frame, ImageReader, Limits};
-use k8r_core::actions::run;
-use k8r_core::http;
+use rens_core::actions::run;
+use rens_core::http;
 use tokio::sync::Semaphore;
 
 use crate::store::store;

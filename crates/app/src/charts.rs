@@ -14,9 +14,9 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::helm::{self, Change, Chart, Helm, Release, Version};
-use k8r_core::kinds::Column;
-use k8r_core::model::{Cell, Row};
+use rens_core::helm::{self, Change, Chart, Helm, Release, Version};
+use rens_core::kinds::Column;
+use rens_core::model::{Cell, Row};
 
 use crate::dock::{Dock, ShowRelease};
 use crate::drawer::{frame, item, link};

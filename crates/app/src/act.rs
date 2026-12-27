@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -275,7 +275,7 @@ impl Dock {
                     Ok(text) => SharedString::from(text),
                     Err(error) => return window.push_notification(Notification::error(error.to_string()), cx),
                 };
-                let editor = cx.new(|cx| EditorState::new(window, cx).language("yaml").default_value(text.clone()));
+                let editor = cx.new(|cx| ui::yaml_editor(window, cx).default_value(text.clone()));
                 window.open_alert_dialog(cx, move |dialog, _, _| {
                     let (copied, saved) = (text.clone(), text.clone());
                     dialog

@@ -7,8 +7,13 @@ use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 use gpui_kit::*;
 use k8r_core::model::Tone;
 use k8r_core::state::Preferences;
-use k8r_core::theme::{BUILT_IN, Color, Palette, TerminalPalette, Theme, ThemeSource, Variant};
+use k8r_core::theme::{Color, Palette, TerminalPalette, Theme, Variant};
+
+use crate::store::store;
 use crate::ui::{self, px};
+
+/// The font of the editors and of the terminal, if the settings name no other one.
+pub const MONO: &str = "RobotoMono Nerd Font";
 
 pub struct ActiveTheme {
     colors: Rc<Palette<Hsla>>,
@@ -51,26 +56,33 @@ pub fn load(preferences: &Preferences, cx: &mut App) -> k8r_core::Result<()> {
         _ => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
     };
     ui::set_zoom(preferences.zoom());
-    let (variant, accent) =
-        if dark { (Variant::Dark, &preferences.accent_color_dark) } else { (Variant::Light, &preferences.accent_color_light) };
-    let sources = BUILT_IN.iter().map(|yaml| ThemeSource::parse(yaml)).collect::<k8r_core::Result<Vec<_>>>()?;
-    let source = sources.iter().find(|s| s.name == preferences.theme).or(sources.first());
-    if let Some(source) = source {
-        apply(source.resolve(variant, Color::parse(accent))?, cx);
+    let themes = store(cx).read(cx).themes();
+    let Some(source) = themes.find(&preferences.theme) else { return Ok(()) };
+    let mut variant = if dark { Variant::Dark } else { Variant::Light };
+    if let [only] = source.variants()[..] {
+        variant = only;
     }
+    let accent = if variant == Variant::Dark { &preferences.accent_color_dark } else { &preferences.accent_color_light };
+    let mut theme = source.resolve(variant, Color::parse(accent))?;
+    if let Some((other, _)) = themes.all.iter().find(|(t, _)| t.name == preferences.terminal_theme) {
+        let variant = if preferences.terminal_theme_variant == "light" { Variant::Light } else { Variant::Dark };
+        theme.terminal = other.resolve(variant, None)?.terminal;
+    }
+    apply(theme, preferences, cx);
     Ok(())
 }
 
-fn apply(theme: Theme, cx: &mut App) {
+fn apply(theme: Theme, preferences: &Preferences, cx: &mut App) {
+    let editor = preferences.editor_configuration.clone();
     let mode = if theme.variant == Variant::Dark { ThemeMode::Dark } else { ThemeMode::Light };
     KitTheme::change(mode, None, cx);
     let (editor_bg, editor_fg) = (hsla(theme.editor_background), hsla(theme.editor_foreground));
     let p = theme.colors.map(hsla);
     KitTheme::update(cx, |kit| {
         kit.font_family = "Roboto".into();
-        kit.mono_font_family = "RobotoMono Nerd Font".into();
+        kit.mono_font_family = if editor.font_family.is_empty() { MONO.into() } else { editor.font_family.into() };
         kit.font_size = px(14.);
-        kit.mono_font_size = px(12.);
+        kit.mono_font_size = px(editor.font_size.clamp(6., 60.));
         kit.radius = px(3.);
         kit.radius_lg = px(3.);
         let c = &mut kit.colors;
@@ -104,6 +116,9 @@ fn apply(theme: Theme, cx: &mut App) {
         c.scrollbar_thumb_hover = p.scroll_bar_color;
         c.selection = p.primary.opacity(0.35);
         c.tab_bar = p.layout_tabs_background;
+        c.slider_bar = p.primary;
+        c.slider_thumb = p.text_color_accent;
+        c.switch_thumb = white();
         let style = &mut Arc::make_mut(&mut kit.highlight_theme).style;
         style.editor_background = Some(editor_bg);
         style.editor_foreground = Some(editor_fg);

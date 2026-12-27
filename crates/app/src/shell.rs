@@ -1,6 +1,7 @@
 //! The main window: the top bar, the hotbar, the catalog and the open clusters.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
@@ -19,7 +20,8 @@ use crate::cluster::{ClusterPane, PageLeft, display_name};
 use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
 use crate::overview::OpenSettings;
-use crate::store::store;
+use crate::preferences::PreferencesPage;
+use crate::store::{Store, store};
 use crate::theme::pal;
 use crate::ui::{self, px};
 
@@ -51,6 +53,8 @@ enum Page {
     Terminal,
     Cluster(String),
     Settings(String),
+    /// The settings of the app.
+    Preferences,
 }
 
 /// A page, and for a cluster the page inside it.
@@ -66,7 +70,15 @@ pub struct Shell {
     form: Option<AnyView>,
     /// The shells go on when the user leaves their page.
     terminals: Option<Entity<Dock>>,
+    /// The pointer is at the edge that shows a hidden hotbar.
+    hotbar_shown: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+actions!(k8r, [OpenPreferences]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(secondary!(","), OpenPreferences, None)]);
 }
 
 impl Shell {
@@ -85,7 +97,11 @@ impl Shell {
                 async {}
             }),
             // Escape closes the details, unless a field, a menu, a dialog or a terminal used the key.
-            cx.observe_keystrokes(|this, event, _, cx| {
+            cx.observe_keystrokes(|this, event, window, cx| {
+                if this.page == Page::Preferences && event.action.is_none() && event.keystroke.key == "escape" {
+                    this.step(true, window, cx);
+                    return;
+                }
                 if let Page::Cluster(id) = &this.page
                     && event.action.is_none()
                     && event.keystroke.key == "escape"
@@ -94,12 +110,21 @@ impl Shell {
                     pane.update(cx, |pane, cx| pane.close_drawer(cx));
                 }
             }),
-            cx.observe(&store(cx), |_, _, cx| cx.notify()),
-            cx.observe_window_appearance(window, |_, _, cx| {
-                let preferences = store(cx).read(cx).state.preferences.clone();
-                if let Err(error) = crate::theme::load(&preferences, cx) {
-                    eprintln!("k8r: {error}");
+            cx.observe(&store(cx), {
+                let of = |store: &Store| (store.state.preferences.clone(), store.themes());
+                let mut last = of(store(cx).read(cx));
+                move |_, store, cx| {
+                    let now = of(store.read(cx));
+                    if now.0 != last.0 || !Rc::ptr_eq(&now.1, &last.1) {
+                        last = now;
+                        apply(cx);
+                        cx.refresh_windows();
+                    }
+                    cx.notify();
                 }
+            }),
+            cx.observe_window_appearance(window, |_, _, cx| {
+                apply(cx);
                 cx.notify();
             }),
             cx.subscribe(&search, |_, _, event, cx| {
@@ -127,7 +152,7 @@ impl Shell {
             }
         })
         .detach();
-        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, _subscriptions }
+        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, hotbar_shown: false, _subscriptions }
     }
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,6 +183,12 @@ impl Shell {
             Page::Settings(id) => {
                 let Some(entry) = store(cx).read(cx).entry(&id).cloned() else { return false };
                 self.form = Some(cx.new(|cx| ClusterForm::new(entry, window, cx)).into());
+                return true;
+            }
+            Page::Preferences => {
+                let form = cx.new(|cx| PreferencesPage::new(window, cx));
+                self._subscriptions.push(cx.subscribe_in(&form, window, |this, _, _: &Done, window, cx| this.step(true, window, cx)));
+                self.form = Some(form.into());
                 return true;
             }
             Page::Cluster(id) => id,
@@ -397,6 +428,7 @@ impl Shell {
             )
             .child(div().flex_1())
             .child(ui::icon_button("terminals", "terminal", "Terminal", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Terminal, window, cx))).test_support())
+            .child(ui::icon_button("preferences", "settings", "Preferences", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Preferences, window, cx))).test_support())
     }
 
     fn render_hotbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -541,8 +573,16 @@ impl Shell {
     }
 }
 
+/// Shows the theme, the sizes and the fonts of the settings.
+fn apply(cx: &mut App) {
+    let preferences = store(cx).read(cx).state.preferences.clone();
+    if let Err(error) = crate::theme::load(&preferences, cx) {
+        eprintln!("k8r: {error}");
+    }
+}
+
 /// Asks for kubeconfig files and folders. The catalog follows them from then on.
-fn sync_files(window: &mut Window, cx: &mut Context<Shell>) {
+pub fn sync_files(window: &mut Window, cx: &mut App) {
     let options = PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Sync".into()) };
     let answer = cx.prompt_for_paths(options);
     window
@@ -562,13 +602,28 @@ impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.page {
             Page::Cluster(id) => self.clusters.get(id).map(|c| c.clone().into_any_element()),
-            Page::AddCluster | Page::Settings(_) => self.form.clone().map(IntoElement::into_any_element),
+            Page::AddCluster | Page::Settings(_) | Page::Preferences => self.form.clone().map(IntoElement::into_any_element),
             Page::Terminal => self.terminals.clone().map(IntoElement::into_any_element),
             Page::Catalog => None,
         };
         let content = content.unwrap_or_else(|| self.render_catalog(cx).into_any_element());
         let p = pal(cx);
+        let hides = store(cx).read(cx).state.preferences.hotbar_auto_hide;
+        let watch = cx.listener(|this: &mut Self, over: &bool, _, cx| {
+            this.hotbar_shown = *over;
+            cx.notify();
+        });
+        let hotbar = if !hides {
+            self.render_hotbar(cx).into_any_element()
+        } else if self.hotbar_shown {
+            // It lies over the page, so the page does not move.
+            div().w_0().h_full().child(deferred(div().id("hidden-hotbar").absolute().left_0().top_0().bottom_0().occlude().on_hover(watch).child(self.render_hotbar(cx)))).into_any_element()
+        } else {
+            div().id("hotbar-edge").absolute().left_0().top_0().bottom_0().w(px(8.)).occlude().on_hover(watch).into_any_element()
+        };
         div()
+            .relative()
+            .on_action(cx.listener(|this, _: &OpenPreferences, window, cx| this.go(Page::Preferences, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -576,7 +631,7 @@ impl Render for Shell {
             .text_color(p.text_color_primary)
             .text_size(px(14.))
             .child(self.render_top_bar(cx))
-            .child(div().flex().flex_1().min_h_0().child(self.render_hotbar(cx)).child(div().flex_1().min_w_0().h_full().child(content)))
+            .child(div().flex().flex_1().min_h_0().child(hotbar).child(div().flex_1().min_w_0().h_full().child(content)))
             .child(div().flex_none().h(px(21.)).bg(p.primary))
     }
 }

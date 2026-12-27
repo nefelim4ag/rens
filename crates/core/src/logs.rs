@@ -40,7 +40,7 @@ pub struct Source {
 impl Line {
     /// The time as the log shows it, in the time zone of this computer.
     pub fn stamp(&self) -> String {
-        self.time.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string()
+        self.time.to_zoned(crate::format::zone()).strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string()
     }
 }
 

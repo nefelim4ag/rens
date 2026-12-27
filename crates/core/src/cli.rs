@@ -25,25 +25,50 @@ pub struct Cli {
     pub helm: Option<PathBuf>,
     /// What each program gets: the environment of the login shell and `KUBECONFIG`.
     pub env: Env,
+    /// Helm loads charts from the internet, so it has the proxy of the app too.
+    pub helm_env: Env,
+}
+
+/// The first path that is set, or the program of this name in the `PATH` of `env`.
+fn program(own: &[&String], name: &str, env: &Env) -> Option<PathBuf> {
+    own.iter().find(|p| !p.trim().is_empty()).map(|p| files::expand(p.trim())).or_else(|| find(name, env))
 }
 
 impl Cli {
     /// Blocks on files.
     pub fn new(path: &Path, context: &str, settings: &ClusterSettings, preferences: &Preferences, env: &Env) -> Result<Self> {
-        static NUMBER: AtomicU32 = AtomicU32::new(0);
-        let program = |own: [&String; 2], name| own.into_iter().find(|p| !p.trim().is_empty()).map(|p| files::expand(p.trim())).or_else(|| find(name, env));
-        let kubectl = program([&settings.preferences.kubectl_path, &preferences.kubectl_binaries_path], "kubectl");
+        let kubectl = program(&[&settings.preferences.kubectl_path, &preferences.kubectl_binaries_path], "kubectl", env);
         let kubectl = kubectl.ok_or_else(|| Error::Command("kubectl is not in the PATH of the login shell. Install it, or set its path in the settings.".into()))?;
-        let helm = program([&settings.preferences.helm_path, &preferences.helm_binaries_path], "helm");
+        let helm = program(&[&settings.preferences.helm_path, &preferences.helm_binaries_path], "helm", env);
         let config = isolated(kubeconfig::read(path)?, path, context, settings.preferences.https_proxy.trim())?;
-        let text = serde_json::to_vec(&config).map_err(|e| Error::Kubeconfig(e.to_string()))?;
+        let mut helm_env = env.clone();
+        // As in Freelens, the proxy of the shell is stronger. The cluster itself has its own proxy setting.
+        if !["HTTPS_PROXY", "https_proxy"].iter().any(|name| env.contains_key(*name)) {
+            let server = config.clusters.first().and_then(|c| c.cluster.as_ref()?.server.as_ref()?.parse::<http::Uri>().ok());
+            crate::http::set_proxy(&mut helm_env, &preferences.https_proxy, server.as_ref().and_then(|s| s.host()));
+        }
+        Self::with(&config, kubectl, helm, env.clone(), helm_env)
+    }
+
+    /// For the commands of Helm that need no cluster. Blocks on files.
+    pub fn without_cluster(preferences: &Preferences, env: &Env) -> Result<Self> {
+        let helm = program(&[&preferences.helm_binaries_path], "helm", env);
+        let mut helm_env = env.clone();
+        crate::http::set_proxy(&mut helm_env, &preferences.https_proxy, None);
+        Self::with(&Kubeconfig::default(), PathBuf::from("kubectl"), helm, env.clone(), helm_env)
+    }
+
+    fn with(config: &Kubeconfig, kubectl: PathBuf, helm: Option<PathBuf>, mut env: Env, mut helm_env: Env) -> Result<Self> {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let text = serde_json::to_vec(config).map_err(|e| Error::Kubeconfig(e.to_string()))?;
         // shortcut: a crash leaves the file in the private temporary folder, delete old ones at the start if that matters
         let name = format!("k8r-{}-{}/kubeconfig", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
         let kubeconfig = std::env::temp_dir().join(name);
         files::write_private(&kubeconfig, &text)?;
-        let mut env = env.clone();
-        env.insert("KUBECONFIG".into(), kubeconfig.display().to_string());
-        Ok(Self { kubeconfig, kubectl, helm, env })
+        for env in [&mut env, &mut helm_env] {
+            env.insert("KUBECONFIG".into(), kubeconfig.display().to_string());
+        }
+        Ok(Self { kubeconfig, kubectl, helm, env, helm_env })
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -280,7 +305,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let config = own.join("kubeconfig");
         let env = Env::from([("HOME".to_owned(), home.display().to_string()), ("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("TERM".to_owned(), "dumb".to_owned())]);
-        let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), helm: None, env };
+        let cli = Cli { kubeconfig: config.clone(), kubectl: "kubectl".into(), helm: None, helm_env: env.clone(), env };
         for (shell, seen, history) in [("/bin/zsh", " .zshenv .zprofile .zshrc .zlogin", ".zsh_history"), ("/bin/bash", " .bash_profile", ".bash_history")] {
             let (args, env) = cli.shell(shell).unwrap();
             let mut child = std::process::Command::new(shell).args(args).arg("-i").env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();

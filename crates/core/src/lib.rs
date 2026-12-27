@@ -14,6 +14,7 @@ pub mod http;
 pub mod json;
 pub mod kinds;
 pub mod kubeconfig;
+pub mod login;
 pub mod logs;
 pub mod menu;
 pub mod model;

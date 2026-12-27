@@ -2,8 +2,10 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::files;
 
 /// `0xRRGGBBAA`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +58,8 @@ macro_rules! tokens {
         }
 
         impl $name {
+            const NAMES: &[&str] = &[$(stringify!($field)),*];
+
             /// Every token the file leaves out comes from `base`.
             fn read(values: &HashMap<String, String>, base: Option<&Self>) -> Result<Self> {
                 Ok(Self { $($field: token(values, stringify!($field), base.map(|b| b.$field))?),* })
@@ -155,6 +159,10 @@ struct Metadata {
 #[serde(rename_all = "camelCase")]
 struct Spec {
     display_name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    author: String,
     dark: Option<VariantSpec>,
     light: Option<VariantSpec>,
 }
@@ -221,9 +229,100 @@ pub const ACCENTS: &[(&str, Color)] = &[
     ("Gray", Color(0x6c757dff)),
 ];
 
+/// The themes of the app and of the user, and the files that are no themes.
+pub struct Themes {
+    /// The path is the file of a theme of the user.
+    pub all: Vec<(ThemeSource, Option<PathBuf>)>,
+    /// The name of a file and what is wrong with it.
+    pub invalid: Vec<(String, String)>,
+}
+
+/// A larger file is not a theme.
+pub const LIMIT: usize = 1 << 20;
+
+fn is_theme_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["yaml", "yml", "json"].contains(&e))
+}
+
+impl Themes {
+    /// Reads the folder of the user. A missing folder means that there are no own themes.
+    pub fn read(folder: &Path) -> Self {
+        // The built-in files are checked by a test.
+        let mut all: Vec<_> = BUILT_IN.iter().filter_map(|yaml| Some((ThemeSource::parse(yaml).ok()?, None))).collect();
+        let mut invalid = Vec::new();
+        let mut paths: Vec<_> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_theme_file(p)).collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match files::read_text(&path, LIMIT as u64).and_then(|text| ThemeSource::checked(&text)) {
+                Ok(theme) if all.iter().any(|(t, _)| t.name == theme.name) => invalid.push((name, format!("another theme has the name {}", theme.name))),
+                Ok(theme) => all.push((theme, Some(path))),
+                Err(error) => invalid.push((name, error.to_string())),
+            }
+        }
+        Self { all, invalid }
+    }
+
+    /// The theme with this name, or the default one.
+    pub fn find(&self, name: &str) -> Option<&ThemeSource> {
+        self.all.iter().find(|(t, _)| t.name == name).or(self.all.first()).map(|(t, _)| t)
+    }
+}
+
+/// The file of a theme of the app.
+pub fn built_in(name: &str) -> Option<&'static str> {
+    BUILT_IN.iter().copied().find(|yaml| ThemeSource::parse(yaml).is_ok_and(|t| t.name == name))
+}
+
+/// Where a theme with this name is kept.
+pub fn file_of(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{name}.theme.yaml"))
+}
+
 impl ThemeSource {
+    /// A theme from outside. Its name becomes a file name, and all its colours must be readable.
+    pub fn checked(yaml: &str) -> Result<Self> {
+        let theme = Self::parse(yaml)?;
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        if theme.name.is_empty() || theme.name.len() > 63 || theme.name.starts_with('.') || !theme.name.chars().all(is_plain) {
+            return Err(Error::Theme("metadata.name has 1 to 63 letters, digits, hyphens, dots or underscores".into()));
+        }
+        for variant in theme.variants() {
+            theme.resolve(variant, None)?;
+        }
+        Ok(theme)
+    }
+
+    pub fn variants(&self) -> Vec<Variant> {
+        let dark = self.spec.dark.is_some().then_some(Variant::Dark);
+        dark.into_iter().chain(self.spec.light.is_some().then_some(Variant::Light)).collect()
+    }
+
+    /// The names that have no meaning here, because they have a mistake or belong to a newer version.
+    pub fn unknown(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for spec in [&self.spec.dark, &self.spec.light].into_iter().flatten() {
+            for (values, names) in [(&spec.colors, Palette::NAMES), (&spec.terminal_colors, TerminalPalette::NAMES)] {
+                out.extend(values.keys().filter(|key| !names.iter().any(|n| camel(n) == **key)).cloned());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The description and the author in one line.
+    pub fn about(&self) -> String {
+        let author = if self.spec.author.is_empty() { String::new() } else { format!("by {}", self.spec.author) };
+        [self.spec.description.clone(), author].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+
     pub fn parse(yaml: &str) -> Result<Self> {
-        let file: ThemeFile = serde_saphyr::from_str(yaml).map_err(|e| Error::Theme(e.to_string()))?;
+        let file: ThemeFile = serde_saphyr::from_str(yaml).map_err(|e| {
+            // The next lines show a part of the file.
+            let text = e.to_string();
+            Error::Theme(text.lines().next().unwrap_or_default().trim_start_matches("error: ").to_owned())
+        })?;
         if file.api_version != "freelens.app/v1" || file.kind != "Theme" {
             return Err(Error::Theme(format!(
                 "expected kind Theme of freelens.app/v1, found {} of {}",
@@ -300,7 +399,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn themes_of_the_user() {
+        let folder = std::env::temp_dir().join(format!("k8r-themes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let own = "apiVersion: freelens.app/v1\nkind: Theme\nmetadata: {name: own}\nspec: {displayName: Own, author: Me, dark: {colors: {primary: '#102030', primry: '#102030'}}}";
+        let files = [("a.yaml", own.to_owned()), ("b.yml", own.to_owned()), ("c.yaml", own.replace("own}", "../x}")), ("d.json", "{".into()), ("e.yaml", own.replace("own}", "e}").replace("#102030", "red-ish")), ("f.txt", "no".into())];
+        files.iter().for_each(|(name, text)| std::fs::write(folder.join(name), text).unwrap());
+        let themes = Themes::read(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(themes.all.len(), BUILT_IN.len() + 1);
+        assert_eq!(themes.find("own").map(|t| (t.about(), t.variants(), t.unknown())), Some(("by Me".into(), vec![Variant::Dark], vec!["primry".to_owned()])));
+        assert_eq!(themes.find("gone").map(|t| t.name.as_str()), Some("freelens"));
+        assert_eq!(themes.invalid.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["b.yml", "c.yaml", "d.json", "e.yaml"]);
+    }
+
+    #[test]
     fn every_built_in_theme_resolves_in_both_variants() {
+        assert_eq!(Themes::read(Path::new("/no/such")).all.len(), BUILT_IN.len());
         for source in BUILT_IN {
             let theme = ThemeSource::parse(source).unwrap();
             for variant in [Variant::Dark, Variant::Light] {

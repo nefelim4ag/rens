@@ -40,7 +40,7 @@ use crate::helm::{self, ReleaseDrawer};
 use crate::icons::Icons;
 use crate::list::{Layout, ListEvent, ListView, now};
 use crate::overview::{ClusterOverview, OpenSettings, WorkloadsOverview};
-use crate::repositories::{self, Repositories};
+use crate::repositories;
 use crate::store::store;
 use crate::theme::pal;
 use crate::ui::{self, px};
@@ -103,7 +103,6 @@ pub struct ClusterPane {
     /// `group/Kind` of the open list.
     page: String,
     list: Option<Entity<ListView>>,
-    repositories: Option<(Entity<Repositories>, Subscription)>,
     /// Shown in place of the list.
     overview: Option<Overview>,
     source: Option<Arc<Prometheus>>,
@@ -189,7 +188,6 @@ impl ClusterPane {
             log: Vec::new(),
             page: if view.last_page.is_empty() { CLUSTER.into() } else { view.last_page },
             list: None,
-            repositories: None,
             overview: None,
             source: None,
             seen: Instant::now(),
@@ -226,7 +224,7 @@ impl ClusterPane {
         self.source = None;
         self.drawer = None;
         self.menu = None;
-        (self.dock, self.repositories) = (None, None);
+        self.dock = None;
         let store = store(cx).read(cx);
         let (settings, env, entry) = (store.settings(&self.entry.id), store.env(), self.entry.clone());
         let (progress, mut texts) = mpsc::unbounded::<String>();
@@ -370,7 +368,13 @@ impl ClusterPane {
     fn open_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.layout(charts::TABLE, cx);
         let button = cx.new(|_| RepositoriesButton);
-        let asked = cx.subscribe_in(&button, window, |this, _, OpenRepositories, window, cx| this.open_repositories(window, cx));
+        let asked = cx.subscribe_in(&button, window, |_, _, OpenRepositories, window, cx| {
+            let view = repositories::shared(window, cx);
+            view.update(cx, |view, cx| view.open(window, cx));
+            window.open_dialog(cx, move |dialog, _, _| dialog.title("Helm Repositories").width(px(640.)).child(view.clone()));
+        });
+        let shared = repositories::shared(window, cx);
+        let changed = cx.subscribe_in(&shared, window, |this, _, repositories::Changed, window, cx| this.load_charts(window, cx));
         let list = cx.new(|cx| {
             let mut list = ListView::new("Charts", charts::columns(), layout, window, cx);
             list.acts = false;
@@ -382,25 +386,8 @@ impl ClusterPane {
             list
         });
         self.show_list(list, charts::TABLE.into(), Rows::Charts, window, cx);
-        self._list_events.push(asked);
+        self._list_events.extend([asked, changed]);
         self.load_charts(window, cx);
-    }
-
-    fn open_repositories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dock) = self.dock.as_ref().map(Entity::downgrade) else { return };
-        // The view stays when the dialog is closed, so the end of a change is seen in any case.
-        let (view, _) = self.repositories.get_or_insert_with(|| {
-            let view = cx.new(|cx| Repositories::new(dock, window, cx));
-            let changed = cx.subscribe_in(&view, window, |this, _, _: &repositories::Changed, window, cx| {
-                if this.page == CHARTS {
-                    this.load_charts(window, cx);
-                }
-            });
-            (view, changed)
-        });
-        let view = view.clone();
-        view.update(cx, |view, cx| view.open(window, cx));
-        window.open_dialog(cx, move |dialog, _, _| dialog.title("Helm Repositories").width(px(640.)).child(view.clone()));
     }
 
     /// Shows the charts of the files on this computer. Once in a run of the app the files are loaded again.

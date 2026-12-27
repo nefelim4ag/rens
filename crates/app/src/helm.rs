@@ -284,7 +284,7 @@ impl EventEmitter<ListEvent> for ReleaseDrawer {}
 
 impl ReleaseDrawer {
     pub fn new(dock: Entity<Dock>, cluster: Arc<Cluster>, release: Arc<Release>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let values = cx.new(|cx| EditorState::new(window, cx).language("yaml").line_number(true).searchable(true));
+        let values = cx.new(|cx| ui::yaml_editor(window, cx));
         let mut this = Self {
             release,
             dock,

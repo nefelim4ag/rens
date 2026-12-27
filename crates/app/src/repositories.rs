@@ -1,5 +1,7 @@
 //! The repositories that Helm knows: their list, the public ones and the form for another one.
 
+use std::sync::Arc;
+
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -10,10 +12,10 @@ use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use k8r_core::actions::run;
+use k8r_core::cli::Cli;
 use k8r_core::helm::{self, Helm, NewRepository, Repository};
 
 use crate::charts::{Choice, Choices, choices, fill};
-use crate::dock::Dock;
 use crate::store::store;
 use crate::theme::pal;
 use crate::ui::{self, px};
@@ -42,7 +44,6 @@ struct Form {
 }
 
 pub struct Repositories {
-    dock: WeakEntity<Dock>,
     /// `None` while they load.
     active: Option<Vec<Repository>>,
     public: Vec<Repository>,
@@ -58,8 +59,22 @@ pub struct Repositories {
 
 impl EventEmitter<Changed> for Repositories {}
 
+struct Shared(Entity<Repositories>);
+
+impl Global for Shared {}
+
+/// The one view of the repositories. It stays when its place is closed, so the end of a change is seen in any case.
+pub fn shared(window: &mut Window, cx: &mut App) -> Entity<Repositories> {
+    if let Some(shared) = cx.try_global::<Shared>() {
+        return shared.0.clone();
+    }
+    let view = cx.new(|cx| Repositories::new(window, cx));
+    cx.set_global(Shared(view.clone()));
+    view
+}
+
 impl Repositories {
-    pub fn new(dock: WeakEntity<Dock>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let choices = choices(window, cx);
         let _choice = cx.subscribe_in(&choices, window, |this, _, SelectEvent::Confirm(name), window, cx| {
             let Some(chosen) = name.as_ref().and_then(|n| this.public.iter().find(|r| r.name == **n)).cloned() else { return };
@@ -70,7 +85,6 @@ impl Repositories {
             this.add(NewRepository { name: chosen.name, url: chosen.url, ..NewRepository::default() }, window, cx);
         });
         Self {
-            dock,
             active: None,
             public: Vec::new(),
             choices,
@@ -91,11 +105,11 @@ impl Repositories {
         if !self.public.is_empty() {
             return;
         }
-        let env = store(cx).read(cx).env();
+        let net = store(cx).read(cx).net(cx);
         self._public = cx.spawn_in(window, async move |this, cx| {
-            let Ok(env) = env.await else { return };
-            let result = run(async move { helm::public_repositories(&env).await }).await;
-            // The cluster can be closed before the answer comes.
+            let Ok(net) = net.await else { return };
+            let result = run(async move { helm::public_repositories(&net).await }).await;
+            // The window can be closed before the answer comes.
             _ = this.update_in(cx, |this: &mut Self, window, cx| {
                 match result {
                     Ok(all) => this.public = all,
@@ -107,14 +121,20 @@ impl Repositories {
     }
 
     fn with_helm<T: Send + 'static, F: Future<Output = k8r_core::Result<T>> + Send + 'static>(&self, work: impl FnOnce(Helm) -> F + Send + 'static, cx: &mut Context<Self>) -> Task<Result<T, String>> {
-        self.dock.update(cx, |dock, cx| dock.with_helm(work, cx)).unwrap_or_else(|_| Task::ready(Err("The cluster is disconnected.".into())))
+        let store = store(cx).read(cx);
+        let (env, preferences) = (store.env(), store.state.preferences.clone());
+        cx.background_spawn(async move {
+            let env = env.await.map_err(|e| e.to_string())?;
+            let cli = Cli::without_cluster(&preferences, &env).map_err(|e| e.to_string())?;
+            run(async move { work(Helm::new(Arc::new(cli), preferences.helm_server_side)?).await }).await.map_err(|e| e.to_string())
+        })
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let work = self.with_helm(|helm| async move { helm.repositories().await }, cx);
         self._load = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            // The cluster can be closed before the answer comes.
+            // The window can be closed before the answer comes.
             _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(all) => this.active = Some(all),
@@ -140,7 +160,7 @@ impl Repositories {
         (self.busy, self.error) = (true, None);
         self._work = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            // The cluster can be closed. Helm finishes its work, and the next look at the list shows it.
+            // The window can be closed. Helm finishes its work, and the next look at the list shows it.
             _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {

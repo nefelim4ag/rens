@@ -2,10 +2,9 @@
 
 use jiff::Zoned;
 use jiff::civil::DateTime;
-use jiff::tz::TimeZone;
 
 use crate::details::metrics::Unit;
-use crate::format::bytes_with;
+use crate::format::{bytes_with, zone};
 use crate::prometheus::{Range, Window};
 
 const HOUR: i64 = 3600;
@@ -58,7 +57,7 @@ pub fn exact_text(value: f64, unit: Unit) -> String {
 }
 
 fn local(time: i64) -> Option<Zoned> {
-    Some(jiff::Timestamp::from_second(time).ok()?.to_zoned(TimeZone::system()))
+    Some(jiff::Timestamp::from_second(time).ok()?.to_zoned(zone()))
 }
 
 fn print(time: i64, format: &str) -> String {
@@ -119,7 +118,7 @@ pub fn read_range(start: &str, end: &str, now: i64) -> Result<Range, String> {
         if text.trim().is_empty() {
             return Err(format!("{name} date is required"));
         }
-        let time = text.trim().parse::<DateTime>().ok().and_then(|t| t.to_zoned(TimeZone::system()).ok());
+        let time = text.trim().parse::<DateTime>().ok().and_then(|t| t.to_zoned(zone()).ok());
         time.map(|t| t.timestamp().as_second()).ok_or_else(|| format!("{name} date is invalid"))
     };
     let (start, end) = (read("Start", start)?, read("End", end)?);

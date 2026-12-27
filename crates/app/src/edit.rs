@@ -68,7 +68,7 @@ impl EditView {
     }
 
     fn new(dock: WeakEntity<Dock>, creates: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| EditorState::new(window, cx).language("yaml").line_number(true).searchable(true));
+        let editor = cx.new(|cx| ui::yaml_editor(window, cx));
         Self { editor, dock, loaded: None, creates, sorted: false, managed: false, busy: false, error: None, _work: Task::ready(()) }
     }
 

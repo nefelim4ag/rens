@@ -11,8 +11,10 @@ use gpui_kit::*;
 use k8r_core::cli::Cli;
 use k8r_core::cluster::Cluster;
 use k8r_core::files;
+use k8r_core::http::set_proxy;
 use k8r_core::kubeconfig::Entry;
 use k8r_core::shell_env::Env;
+use k8r_core::state::{ClusterSettings, Preferences};
 
 use crate::edit::{EditView, Saved};
 use crate::forwards::Forwards;
@@ -58,7 +60,8 @@ pub struct Dock {
     /// `None` for terminals without a cluster.
     pub link: Option<Link>,
     pub forwards: Forwards,
-    cli: Option<Arc<Cli>>,
+    /// The tools, and the settings they were made with.
+    cli: Option<(ClusterSettings, Preferences, Arc<Cli>)>,
     tabs: Vec<Tab>,
     active: u64,
     next: u64,
@@ -124,18 +127,23 @@ impl Dock {
 
     /// The command line tools of the cluster. The first call writes their kubeconfig.
     pub fn cli(&self, cx: &mut Context<Self>) -> Task<Result<Arc<Cli>, String>> {
-        if let Some(cli) = &self.cli {
-            return Task::ready(Ok(cli.clone()));
-        }
         let Some(Link { entry, .. }) = self.link.clone() else { return Task::ready(Err("This terminal has no cluster.".into())) };
         let store = store(cx).read(cx);
         let (settings, preferences, env) = (store.settings(&entry.id), store.state.preferences.clone(), store.env());
+        // Another path or proxy needs new tools. The old ones stay for the programs that use them.
+        if let Some((_, _, cli)) = self.cli.as_ref().filter(|(s, p, _)| *s == settings && *p == preferences) {
+            return Task::ready(Ok(cli.clone()));
+        }
         cx.spawn(async move |this, cx| {
             let env = env.await.map_err(|e| e.to_string())?;
-            let made = cx.background_spawn(async move { Cli::new(&entry.path, &entry.context, &settings, &preferences, &env) }).await;
-            let cli = Arc::new(made.map_err(|e| e.to_string())?);
+            let made = cx.background_spawn(async move {
+                let made = Cli::new(&entry.path, &entry.context, &settings, &preferences, &env);
+                made.map(|cli| (settings, preferences, Arc::new(cli)))
+            });
+            let made = made.await.map_err(|e| e.to_string())?;
+            let cli = made.2.clone();
             // Without the dock nobody needs to keep it.
-            _ = this.update(cx, |this, _| this.cli = Some(cli.clone()));
+            _ = this.update(cx, |this, _| this.cli = Some(made));
             Ok(cli)
         })
     }
@@ -202,7 +210,7 @@ impl Dock {
     /// The shell of the user, for the cluster of this dock or without one.
     pub fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = store(cx).read(cx);
-        let (own, env) = (store.state.preferences.shell.clone(), store.env());
+        let (own, env, proxy) = (store.state.preferences.shell.clone(), store.env(), store.state.preferences.https_proxy.clone());
         let folder = self.link.as_ref().map(|l| store.settings(&l.entry.id).preferences.terminal_cwd).unwrap_or_default();
         let start = if self.link.is_some() {
             let cli = self.cli(cx);
@@ -218,7 +226,8 @@ impl Dock {
             })
         } else {
             cx.spawn(async move |_, _| {
-                let env = Env::clone(&*env.await.map_err(|e| e.to_string())?);
+                let mut env = Env::clone(&*env.await.map_err(|e| e.to_string())?);
+                set_proxy(&mut env, &proxy, None);
                 Ok((Program { path: shell_of(&own, &env), args: vec!["-l".into()], folder: folder_of("", &env), env }, Keep::default()))
             })
         };

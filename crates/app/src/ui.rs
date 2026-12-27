@@ -1,13 +1,17 @@
 //! Small elements that follow the look of Freelens.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui_kit::component::Icon;
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{EditorState, TabSize};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-/// Freelens draws icons at these sizes.
+use crate::store::store;
+
 /// The zoom of all windows in percent. GPUI scales only sizes in rem, so `px` of this module scales the others.
 static ZOOM: AtomicU32 = AtomicU32::new(100);
 
@@ -29,6 +33,7 @@ pub fn unzoomed(size: Pixels) -> f32 {
     f32::from(size) / zoom()
 }
 
+/// Freelens draws icons at these sizes.
 pub const ICON: f32 = 21.;
 pub const ICON_SMALL: f32 = 18.;
 pub const ICON_SMALLEST: f32 = 16.;
@@ -135,6 +140,36 @@ fn initials(name: &str) -> String {
 fn seeded_color(seed: &str) -> Hsla {
     let hash = seed.encode_utf16().fold(0x811c_9dc5_u32, |hash, unit| (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193));
     gpui_kit::hsla((hash % 360) as f32 / 360., 0.6, 0.27, 1.)
+}
+
+/// A button with the chosen item. A click shows all of them.
+pub fn choice(title: &'static str, items: Vec<SharedString>, chosen: usize, choose: impl Fn(usize, &mut Window, &mut App) + 'static) -> impl IntoElement {
+    let (label, choose) = (items.get(chosen).cloned().unwrap_or_default(), Rc::new(choose));
+    Button::new(title).outline().accessibility_label(title).label(label).dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+        items.iter().enumerate().fold(menu.scrollable(true).max_h(px(400.)), |menu, (ix, item)| {
+            let choose = choose.clone();
+            menu.item(PopupMenuItem::new(item.clone()).checked(ix == chosen).on_click(move |_, window, cx| choose(ix, window, cx)))
+        })
+    })
+}
+
+/// An editor for YAML that follows the settings of the app.
+pub fn yaml_editor(window: &mut Window, cx: &mut Context<EditorState>) -> EditorState {
+    let read = |cx: &App| {
+        let settings = &store(cx).read(cx).state.preferences.editor_configuration;
+        (settings.line_numbers != "off", TabSize { tab_size: settings.tab_size, hard_tabs: false })
+    };
+    let (numbers, tab) = read(cx);
+    let mut last = tab.tab_size;
+    cx.observe_in(&store(cx), window, move |editor, _, window, cx| {
+        let (numbers, tab) = read(cx);
+        editor.set_line_number(numbers, window, cx);
+        if std::mem::replace(&mut last, tab.tab_size) != tab.tab_size {
+            editor.set_tab_size(tab, cx);
+        }
+    })
+    .detach();
+    EditorState::new(window, cx).language("yaml").line_number(numbers).tab_size(tab).searchable(true)
 }
 
 #[cfg(test)]

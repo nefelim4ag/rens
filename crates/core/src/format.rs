@@ -1,5 +1,25 @@
 //! Short texts in the form Freelens uses.
 
+use std::sync::{PoisonError, RwLock};
+
+use jiff::tz::TimeZone;
+
+static ZONE: RwLock<Option<TimeZone>> = RwLock::new(None);
+
+/// The time zone of all times on the screen.
+pub fn zone() -> TimeZone {
+    ZONE.read().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(TimeZone::system)
+}
+
+/// An empty or unknown name means the zone of the computer.
+pub fn set_zone(name: &str) {
+    *ZONE.write().unwrap_or_else(PoisonError::into_inner) = TimeZone::get(name).ok().filter(|_| !name.is_empty());
+}
+
+pub fn zones() -> Vec<String> {
+    jiff::tz::db().available().map(|n| n.to_string()).collect()
+}
+
 /// `45s`, `5m12s`, `151m`, `23h`, `3d4h`, `240d`, `2y30d`: two units while the value is small.
 pub fn age(seconds: i64) -> String {
     let s = seconds.max(0);
@@ -70,7 +90,7 @@ pub fn bytes_with(value: f64, digits: usize) -> String {
 /// `2026-10-24T19:09:05+02:00` in the time zone of the system.
 pub fn local_time(seconds: i64) -> String {
     let Ok(time) = jiff::Timestamp::from_second(seconds) else { return String::new() };
-    time.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+    time.to_zoned(zone()).strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
 #[cfg(test)]

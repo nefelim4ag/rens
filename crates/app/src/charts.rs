@@ -315,7 +315,7 @@ impl Focusable for ChartTab {
 
 impl ChartTab {
     fn new(dock: Entity<Dock>, mode: Mode, chart: String, choices: Entity<Choices>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let values = cx.new(|cx| EditorState::new(window, cx).language("yaml").line_number(true).searchable(true));
+        let values = cx.new(|cx| ui::yaml_editor(window, cx));
         Self {
             dock,
             mode,

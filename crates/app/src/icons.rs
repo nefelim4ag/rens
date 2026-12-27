@@ -43,14 +43,14 @@ impl Icons {
         if !(url.starts_with("https://") || url.starts_with("http://")) || url.ends_with(".svg") {
             return None;
         }
-        let (env, places, size, url) = (store(cx).read(cx).env(), self.places.clone(), self.size, url.to_owned());
+        let (net, places, size, url) = (store(cx).read(cx).net(cx), self.places.clone(), self.size, url.to_owned());
         self.work.push(cx.spawn(async move |this, cx| {
-            let Ok(env) = env.await else { return };
+            let Ok(net) = net.await else { return };
             let asked = url.clone();
             let bytes = run(async move {
                 // It fails only for a closed semaphore, and this one stays open.
                 let _place = places.acquire().await;
-                http::get(&asked, &env, LIMIT, Duration::from_secs(20)).await
+                http::get(&asked, &net, LIMIT, Duration::from_secs(20)).await
             });
             // The default icon stays in place of a picture that cannot be loaded or read.
             let Ok(bytes) = bytes.await else { return };

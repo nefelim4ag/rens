@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,9 +10,12 @@ use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::*;
 use k8r_core::cluster::RUNTIME;
+use k8r_core::format::set_zone;
+use k8r_core::http::{self, Net};
 use k8r_core::kubeconfig::{self, Entry};
 use k8r_core::shell_env::{self, Env};
 use k8r_core::state::{self, ClusterSettings, ClusterView, State};
+use k8r_core::theme::{self, Themes};
 use k8r_core::{Error, Result, files};
 
 /// Ready when the login shell has finished. Every connection waits for it.
@@ -25,6 +29,7 @@ pub struct Store {
     /// What went wrong at start or in a kubeconfig file. The catalog shows it.
     pub notes: Vec<String>,
     env: ShellEnv,
+    themes: Rc<Themes>,
     save: Option<Task<()>>,
     _sync: Task<()>,
 }
@@ -41,6 +46,7 @@ pub fn store(cx: &App) -> Entity<Store> {
 pub fn init(cx: &mut App) -> Result<()> {
     let path = std::env::var_os("K8R_STATE").map_or_else(|| state::app_folder("k8r").join("state.json"), PathBuf::from);
     let (state, notes) = State::load(&path, &state::app_folder("Freelens"))?;
+    set_zone(&state.preferences.locale_timezone);
     let store = cx.new(|cx| Store::new(state, path, notes, cx));
     cx.on_app_quit({
         let store = store.clone();
@@ -78,17 +84,27 @@ impl Store {
             .shared();
         // shortcut: the files are checked every 3 s, use FSEvents if this shows up in a power report.
         let _sync = cx.spawn(async move |this, cx| {
-            let mut last = Vec::new();
+            let (mut last, mut last_themes) = (Vec::new(), Vec::new());
             loop {
-                let Ok((sources, old)) = this.read_with(cx, |this, _| (this.sources(), this.entries.clone())) else { return };
-                let (stamps, found) = cx
+                let Ok((sources, old, themes)) = this.read_with(cx, |this, _| (this.sources(), this.entries.clone(), this.theme_folder())) else { return };
+                let (stamps, found, theme_stamps) = cx
                     .background_spawn(async move {
                         let stamps: Vec<_> = sources.iter().flat_map(|s| kubeconfig::stamp(s)).collect();
                         let found = (stamps != last || last.is_empty()).then(|| scan(&sources, &old));
-                        (stamps, found)
+                        (stamps, found, kubeconfig::stamp(&themes))
                     })
                     .await;
                 last = stamps;
+                // The start of the app read them already.
+                if theme_stamps != last_themes && !std::mem::replace(&mut last_themes, theme_stamps).is_empty() {
+                    let read = this.update(cx, |this, cx| {
+                        this.read_themes();
+                        cx.notify();
+                    });
+                    if read.is_err() {
+                        return;
+                    }
+                }
                 if let Some((entries, problems)) = found {
                     let updated = this.update(cx, |this, cx| {
                         if this.entries != entries || this.notes != problems {
@@ -107,7 +123,39 @@ impl Store {
         for note in &notes {
             eprintln!("k8r: import: {note}");
         }
-        Self { state, path, entries: Vec::new(), notes, env, save: None, _sync }
+        let themes = Rc::new(Themes::read(&themes_beside(&path)));
+        Self { state, path, entries: Vec::new(), notes, env, themes, save: None, _sync }
+    }
+
+    pub fn theme_folder(&self) -> PathBuf {
+        themes_beside(&self.path)
+    }
+
+    pub fn themes(&self) -> Rc<Themes> {
+        self.themes.clone()
+    }
+
+    pub fn read_themes(&mut self) {
+        self.themes = Rc::new(Themes::read(&self.theme_folder()));
+    }
+
+    /// Keeps a theme of the user. A file with another name can have the old one.
+    pub fn write_theme(&mut self, name: &str, text: &str, cx: &mut Context<Self>) -> Result<()> {
+        let old = self.themes.all.iter().find(|(t, _)| t.name == name).and_then(|(_, file)| file.clone());
+        files::write_private(&old.unwrap_or_else(|| theme::file_of(&self.theme_folder(), name)), text.as_bytes())?;
+        self.read_themes();
+        cx.notify();
+        Ok(())
+    }
+
+    /// The way to the internet that the settings describe now.
+    pub fn net(&self, cx: &App) -> Task<std::result::Result<Net, String>> {
+        let (env, proxy, any_certificate) = (self.env(), self.state.preferences.https_proxy.clone(), self.state.preferences.allow_untrusted_cas);
+        cx.background_spawn(async move {
+            let mut env = Env::clone(&*env.await.map_err(|e| e.to_string())?);
+            http::set_proxy(&mut env, &proxy, None);
+            Ok(Net { env: Arc::new(env), any_certificate })
+        })
     }
 
     /// The synced files and folders, then the files that were added by hand.
@@ -149,6 +197,10 @@ impl Store {
     pub fn change_view(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterView)) {
         self.change(cx, |state| change(state.views.entry(id.to_owned()).or_default()));
     }
+}
+
+fn themes_beside(state: &Path) -> PathBuf {
+    state.with_file_name("themes")
 }
 
 /// A file in the folder where Freelens or k8r keeps pasted kubeconfigs.

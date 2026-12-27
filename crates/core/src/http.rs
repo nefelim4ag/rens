@@ -2,6 +2,7 @@
 
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::{Request, Uri, header};
@@ -14,12 +15,21 @@ use crate::{Error, Result};
 
 const REDIRECTS: usize = 5;
 
-/// Loads a file of at most `limit` bytes. The proxy comes from the environment of the login shell.
-pub async fn get(url: &str, env: &Env, limit: usize, time: Duration) -> Result<Vec<u8>> {
+/// How the app reaches the internet. The clusters have their own settings.
+#[derive(Clone)]
+pub struct Net {
+    /// Names the proxy.
+    pub env: Arc<Env>,
+    /// For a company proxy that signs all traffic again.
+    pub any_certificate: bool,
+}
+
+/// Loads a file of at most `limit` bytes.
+pub async fn get(url: &str, net: &Net, limit: usize, time: Duration) -> Result<Vec<u8>> {
     let work = async {
         let mut url: Uri = url.parse().map_err(|_| Error::Invalid(format!("{url} is not an address")))?;
         for _ in 0..REDIRECTS {
-            match step(&url, env, limit).await? {
+            match step(&url, net, limit).await? {
                 Step::Done(bytes) => return Ok(bytes),
                 Step::Redirect(to) => url = follow(&url, &to)?,
             }
@@ -47,12 +57,13 @@ fn follow(from: &Uri, to: &str) -> Result<Uri> {
     if kept && to.host().is_some() { Ok(to) } else { Err(wrong()) }
 }
 
-async fn step(url: &Uri, env: &Env, limit: usize) -> Result<Step> {
+async fn step(url: &Uri, net: &Net, limit: usize) -> Result<Step> {
     let (Some(scheme), Some(authority)) = (url.scheme_str(), url.authority()) else { return Err(Error::Invalid(format!("{url} is not a full address"))) };
     let base = format!("{scheme}://{authority}").parse().map_err(|_| Error::Invalid(format!("{url} is not an address")))?;
     let mut config = Config::new(base);
     config.connect_timeout = Some(Duration::from_secs(10));
-    config.proxy_url = proxy(url, env);
+    config.accept_invalid_certs = net.any_certificate;
+    config.proxy_url = proxy(url, &net.env);
     let client = Client::try_from(config)?;
     let path = url.path_and_query().map_or("/", |p| p.as_str());
     // Some servers, such as the one of GitHub, refuse a request without a name of the client.
@@ -76,6 +87,20 @@ async fn step(url: &Uri, env: &Env, limit: usize) -> Result<Step> {
         }
     }
     Ok(Step::Done(bytes))
+}
+
+/// Puts the proxy of the settings in the place of the one of the shell. `direct` is a host that must not use it.
+pub fn set_proxy(env: &mut Env, proxy: &str, direct: Option<&str>) {
+    if proxy.trim().is_empty() {
+        return;
+    }
+    let old = env.get("NO_PROXY").or_else(|| env.get("no_proxy")).cloned();
+    let direct = old.into_iter().chain(["localhost,127.0.0.1,::1".to_owned()]).chain(direct.map(str::to_owned));
+    let direct = direct.filter(|d| !d.is_empty()).collect::<Vec<_>>().join(",");
+    env.retain(|key, _| !["https_proxy", "http_proxy", "no_proxy"].contains(&key.as_str()));
+    env.insert("HTTPS_PROXY".into(), proxy.trim().into());
+    env.insert("HTTP_PROXY".into(), proxy.trim().into());
+    env.insert("NO_PROXY".into(), direct);
 }
 
 fn proxy(url: &Uri, env: &Env) -> Option<Uri> {
@@ -113,17 +138,22 @@ mod tests {
         assert_eq!(of("http://a.example/").as_deref(), Some("socks5://q.example:2/"));
         assert_eq!(of("https://x.in.example/"), None);
         assert!(of("https://xin.example/").is_some());
+        let mut env = env;
+        set_proxy(&mut env, " http://own.example:3 ", Some("api.example"));
+        let of = |url: &str| proxy(&url.parse().unwrap(), &env).map(|p| p.to_string());
+        assert_eq!(of("https://a.example/").as_deref(), Some("http://own.example:3/"));
+        assert!(["https://api.example/", "http://127.0.0.1:1/", "https://x.in.example/"].iter().all(|u| of(u).is_none()));
     }
 
     #[tokio::test]
     #[ignore = "needs the internet"]
     async fn downloads() {
-        let env: Env = std::env::vars().collect();
+        let net = Net { env: Arc::new(std::env::vars().collect()), any_certificate: false };
         let time = Duration::from_secs(20);
         // The first address answers with a redirect.
-        let all = crate::helm::public_repositories(&env).await.unwrap();
+        let all = crate::helm::public_repositories(&net).await.unwrap();
         assert!(all.len() > 1000 && all.iter().any(|r| r.name == "prometheus-community"));
-        assert!(get("https://kubernetes-sigs.github.io/metrics-server/index.yaml", &env, 1000, time).await.unwrap_err().to_string().contains("larger"));
-        assert!(get("https://kubernetes-sigs.github.io/none", &env, 1000, time).await.unwrap_err().to_string().contains("404"));
+        assert!(get("https://kubernetes-sigs.github.io/metrics-server/index.yaml", &net, 1000, time).await.unwrap_err().to_string().contains("larger"));
+        assert!(get("https://kubernetes-sigs.github.io/none", &net, 1000, time).await.unwrap_err().to_string().contains("404"));
     }
 }

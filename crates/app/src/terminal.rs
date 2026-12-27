@@ -25,7 +25,8 @@ use gpui_kit::*;
 use k8r_core::shell_env::Env;
 use k8r_core::theme::TerminalPalette;
 
-use crate::theme::ActiveTheme;
+use crate::store::store;
+use crate::theme::{ActiveTheme, MONO};
 use crate::ui::px;
 
 /// The history of xterm.js in Freelens is as long.
@@ -62,8 +63,6 @@ pub struct Terminal {
     selecting: bool,
     /// The part of a line that the wheel has moved so far.
     wheel: f32,
-    font: (SharedString, Pixels),
-    copy_on_select: bool,
     ended: bool,
     keep: Keep,
     pid: Option<u32>,
@@ -136,10 +135,6 @@ impl EventListener for Proxy {
 
 impl Terminal {
     pub fn open(program: Program, keep: Keep, cx: &mut App) -> std::io::Result<Entity<Self>> {
-        let preferences = &crate::store::store(cx).read(cx).state.preferences;
-        let config = &preferences.terminal_config;
-        let family = if config.font_family.is_empty() { "RobotoMono Nerd Font".into() } else { config.font_family.clone().into() };
-        let (font, copy_on_select) = ((family, px(config.font_size.clamp(6., 60.))), preferences.terminal_copy_on_select);
         let mut env: HashMap<_, _> = program.env.into_iter().collect();
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
@@ -181,8 +176,6 @@ impl Terminal {
                 size: Rc::new(Cell::new(size)),
                 selecting: false,
                 wheel: 0.,
-                font,
-                copy_on_select,
                 ended: false,
                 keep,
                 pid: None,
@@ -327,7 +320,7 @@ impl Terminal {
             term.selection = None;
         }
         drop(term);
-        if self.copy_on_select {
+        if copies_on_select(cx) {
             self.copy(cx);
         }
         cx.notify();
@@ -379,11 +372,17 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+fn copies_on_select(cx: &App) -> bool {
+    store(cx).read(cx).state.preferences.terminal_copy_on_select
+}
+
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.global::<ActiveTheme>().terminal.clone();
         let (term, sender, shared) = (self.term.clone(), self.sender.clone(), self.size.clone());
-        let (family, font_size) = self.font.clone();
+        let config = &store(cx).read(cx).state.preferences.terminal_config;
+        let family = SharedString::from(if config.font_family.is_empty() { MONO.to_owned() } else { config.font_family.clone() });
+        let font_size = px(config.font_size.clamp(6., 60.));
         let focused = self.focus.is_focused(window) && !self.ended;
         let background = palette.background;
         let screen = canvas(
@@ -424,6 +423,12 @@ impl Render for Terminal {
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.type_bytes(b"\x1b".to_vec(), cx)))
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                if copies_on_select(cx) {
+                    this.paste(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, event, window, cx| {

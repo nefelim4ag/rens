@@ -222,38 +222,38 @@
 
 ## Настройки приложения
 
-- [ ] Auto-Hide Hotbar
+- [x] Auto-Hide Hotbar
 - [ ] Menu-bar Settings
-- [ ] Sidebar menu order
-- [ ] Start-up
-- [ ] Locale Timezone
-- [ ] Font family
-- [ ] Font size
-- [ ] Line numbers
-- [ ] Minimap
-- [ ] Tab size
-- [ ] Pods in a combined logs tab
-- [~] Path to helm binary. Значение из импорта действует, поля в настройках нет до M5
-- [ ] Server-side apply
-- [ ] Synced Items
+- [x] Sidebar menu order
+- [~] Start-up. Файл входа пишется и удаляется в тесте. Вход в систему не проверен
+- [x] Locale Timezone
+- [~] Font family. Со своим шрифтом внутри k8r только RobotoMono, остальные берутся из системы
+- [x] Font size
+- [~] Line numbers. Только On и Off: Relative и Interval в редакторе GPUI Kit нет
+- [~] Minimap. Нет: в редакторе GPUI Kit её нет
+- [x] Tab size
+- [x] Pods in a combined logs tab
+- [x] Path to helm binary
+- [x] Server-side apply
+- [x] Synced Items
 - [ ] Kubectl binary download
 - [ ] Directory for binaries
 - [ ] Download mirror
 - [ ] Custom mirror URL
-- [ ] Path to kubectl binary
-- [ ] Accent color
-- [~] Overview style. Оба вида работают, выбор берётся из импорта, поля в настройках нет до M5
-- [ ] Variant
-- [ ] Theme
-- [ ] Files not applied
-- [ ] Zoom
-- [ ] Certificate Trust
-- [ ] HTTP Proxy
-- [ ] Terminal copy & paste
-- [ ] Terminal Shell Path
-- [ ] Terminal theme
-- [ ] Kubeconfig syncs
-- [ ] Themes: выбор, импорт, экспорт
+- [x] Path to kubectl binary
+- [x] Accent color
+- [x] Overview style
+- [x] Variant
+- [x] Theme
+- [x] Files not applied
+- [x] Zoom
+- [~] Certificate Trust. Не проверено с чужим сертификатом
+- [~] HTTP Proxy. Терминал получает переменную. Загрузка через живой прокси не проверена
+- [~] Terminal copy & paste. Мышью не проверено
+- [x] Terminal Shell Path
+- [x] Terminal theme
+- [x] Kubeconfig syncs
+- [~] Themes: выбор, импорт, экспорт. Системные диалоги файлов на экране не проверены
 
 ## Настройки кластера
 
@@ -289,7 +289,7 @@
 - [ ] Weblinks
 - [~] Добавление кластера из текста и файлов. Системный диалог выбора файлов на экране не проверен
 - [x] Синхронизация kubeconfig
-- [~] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие. Нет автоскрытия
+- [x] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие
 - [ ] Welcome
 - [~] Избранное и Favorites Overview. Нет Favorites Overview
 - [~] Поиск по сайдбару и порядок пунктов. Порядок берётся из импорта, поиска нет

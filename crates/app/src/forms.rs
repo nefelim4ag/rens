@@ -4,7 +4,6 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -14,7 +13,7 @@ use k8r_core::state::{ClusterSettings, PrometheusProvider, PrometheusService, ap
 
 use crate::store::store;
 use crate::theme::pal;
-use crate::ui::px;
+use crate::ui::{self, px};
 
 /// The page is finished and can be left.
 pub struct Done;
@@ -30,7 +29,7 @@ impl EventEmitter<Done> for AddCluster {}
 
 impl AddCluster {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| EditorState::new(window, cx).language("yaml").line_number(true));
+        let editor = cx.new(|cx| ui::yaml_editor(window, cx));
         let _change = cx.subscribe(&editor, |this, editor, event, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = editor.read(cx).value();
@@ -247,16 +246,9 @@ impl ClusterForm {
     /// A button with a menu. `set` gets the place of the chosen item.
     fn render_choice(&self, title: &'static str, items: Vec<SharedString>, chosen: usize, set: fn(&mut ClusterSettings, usize), cx: &Context<Self>) -> Div {
         let this = cx.entity().downgrade();
-        let label = items.get(chosen).cloned().unwrap_or_default();
-        let button = Button::new(title).outline().accessibility_label(title).label(label).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
-            for (ix, item) in items.iter().enumerate() {
-                let this = this.clone();
-                menu = menu.item(PopupMenuItem::new(item.clone()).checked(ix == chosen).on_click(move |_, _, cx| {
-                    // The page can be closed while the menu is open.
-                    _ = this.update(cx, |this, cx| this.change(cx, |settings| set(settings, ix)));
-                }));
-            }
-            menu
+        let button = ui::choice(title, items, chosen, move |ix, _, cx| {
+            // The page can be closed while the menu is open.
+            _ = this.update(cx, |this, cx| this.change(cx, |settings| set(settings, ix)));
         });
         div().flex().flex_col().gap(px(6.)).child(title).child(div().flex().child(button))
     }

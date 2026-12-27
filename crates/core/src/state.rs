@@ -216,6 +216,9 @@ pub struct Preferences {
     pub allow_untrusted_cas: bool,
     pub download_kubectl_binaries: bool,
     pub download_binaries_path: String,
+    /// `default` or `custom`.
+    pub download_mirror: String,
+    pub download_custom_mirror: String,
     pub kubectl_binaries_path: String,
     pub helm_binaries_path: String,
     pub helm_server_side: bool,
@@ -294,6 +297,8 @@ impl Default for Preferences {
             allow_untrusted_cas: false,
             download_kubectl_binaries: true,
             download_binaries_path: String::new(),
+            download_mirror: "default".into(),
+            download_custom_mirror: String::new(),
             kubectl_binaries_path: String::new(),
             helm_binaries_path: String::new(),
             helm_server_side: true,

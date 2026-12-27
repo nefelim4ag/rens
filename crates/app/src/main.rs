@@ -20,6 +20,7 @@ mod list;
 mod logs;
 mod metrics;
 mod overview;
+mod preferences;
 mod repositories;
 mod shell;
 mod store;
@@ -81,6 +82,7 @@ fn main() {
         terminal::bind_keys(cx);
         dock::bind_keys(cx);
         logs::bind_keys(cx);
+        shell::bind_keys(cx);
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             eprintln!("k8r: cannot load the fonts: {error}");
         }

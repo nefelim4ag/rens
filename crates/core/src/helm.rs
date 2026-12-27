@@ -350,7 +350,7 @@ impl Helm {
 
     /// `driver` is where the release is. A variable of the user could name another place.
     fn env(&self, driver: Option<&str>) -> Env {
-        let mut env = self.cli.env.clone();
+        let mut env = self.cli.helm_env.clone();
         // These would send a command to another cluster or namespace.
         env.retain(|key, _| !key.starts_with("HELM_KUBE") && key != "HELM_NAMESPACE" && key != "HELM_DEBUG");
         if let Some(driver) = driver {
@@ -571,7 +571,7 @@ pub fn is_repository_name(name: &str) -> bool {
 }
 
 /// The repositories that Artifact Hub knows, by name.
-pub async fn public_repositories(env: &Env) -> Result<Vec<Repository>> {
+pub async fn public_repositories(net: &http::Net) -> Result<Vec<Repository>> {
     #[derive(Deserialize)]
     struct Answer {
         data: Vec<Item>,
@@ -585,7 +585,7 @@ pub async fn public_repositories(env: &Env) -> Result<Vec<Repository>> {
         repo: Repository,
     }
     // The answer has all charts and no way to ask for less. It has 8 MB now.
-    let bytes = http::get("https://hub.helm.sh/api/chartsvc/v1/charts/search?q=", env, 64 << 20, Duration::from_secs(30)).await?;
+    let bytes = http::get("https://hub.helm.sh/api/chartsvc/v1/charts/search?q=", net, 64 << 20, Duration::from_secs(30)).await?;
     let answer: Answer = serde_json::from_slice(&bytes).map_err(|e| Error::Invalid(format!("the list of public repositories cannot be read: {e}")))?;
     let all: BTreeMap<_, _> = answer.data.into_iter().map(|i| i.attributes.repo).filter(|r| !r.name.is_empty()).map(|r| (r.name.clone(), r)).collect();
     Ok(all.into_values().collect())

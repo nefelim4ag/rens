@@ -69,20 +69,7 @@ impl Repositories {
             }
             this.add(NewRepository { name: chosen.name, url: chosen.url, ..NewRepository::default() }, window, cx);
         });
-        let env = store(cx).read(cx).env();
-        let _public = cx.spawn_in(window, async move |this, cx| {
-            let Ok(env) = env.await else { return };
-            let result = run(async move { helm::public_repositories(&env).await }).await;
-            // The dialog can be closed before the answer comes.
-            _ = this.update_in(cx, |this: &mut Self, window, cx| {
-                match result {
-                    Ok(all) => this.public = all,
-                    Err(error) => this.error = Some(format!("The public repositories cannot be loaded: {error}").into()),
-                }
-                this.show_public(window, cx);
-            });
-        });
-        let mut this = Self {
+        Self {
             dock,
             active: None,
             public: Vec::new(),
@@ -91,12 +78,32 @@ impl Repositories {
             busy: false,
             error: None,
             _load: Task::ready(()),
-            _public,
+            _public: Task::ready(()),
             _work: Task::ready(()),
             _choice,
-        };
-        this.load(window, cx);
-        this
+        }
+    }
+
+    /// Starts again from the list. The public repositories stay for the next time.
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.form, self.error) = (None, None);
+        self.load(window, cx);
+        if !self.public.is_empty() {
+            return;
+        }
+        let env = store(cx).read(cx).env();
+        self._public = cx.spawn_in(window, async move |this, cx| {
+            let Ok(env) = env.await else { return };
+            let result = run(async move { helm::public_repositories(&env).await }).await;
+            // The cluster can be closed before the answer comes.
+            _ = this.update_in(cx, |this: &mut Self, window, cx| {
+                match result {
+                    Ok(all) => this.public = all,
+                    Err(error) => this.error = Some(format!("The public repositories cannot be loaded: {error}").into()),
+                }
+                this.show_public(window, cx);
+            });
+        });
     }
 
     fn with_helm<T: Send + 'static, F: Future<Output = k8r_core::Result<T>> + Send + 'static>(&self, work: impl FnOnce(Helm) -> F + Send + 'static, cx: &mut Context<Self>) -> Task<Result<T, String>> {
@@ -107,7 +114,7 @@ impl Repositories {
         let work = self.with_helm(|helm| async move { helm.repositories().await }, cx);
         self._load = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            // The dialog can be closed before the answer comes.
+            // The cluster can be closed before the answer comes.
             _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(all) => this.active = Some(all),
@@ -133,7 +140,7 @@ impl Repositories {
         (self.busy, self.error) = (true, None);
         self._work = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            // Helm finishes its work when the dialog is closed, and the next look at the list shows it.
+            // The cluster can be closed. Helm finishes its work, and the next look at the list shows it.
             _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
@@ -142,7 +149,11 @@ impl Repositories {
                         window.push_notification(Notification::success(done), cx);
                         cx.emit(Changed);
                     }
-                    Err(error) => this.error = Some(error.into()),
+                    Err(error) => {
+                        // The dialog can be closed, and then only the message tells the end.
+                        window.push_notification(Notification::error(error.clone()), cx);
+                        this.error = Some(error.into());
+                    }
                 }
                 this.load(window, cx);
                 cx.notify();
@@ -280,7 +291,7 @@ impl Render for Repositories {
                 .items_center()
                 .gap(px(12.))
                 .child(div().flex_1().min_w_0().child(select))
-                .child(Button::new("custom-repository").primary().label("Add Custom Helm Repo").on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))));
+                .child(Button::new("custom-repository").primary().label("Add Custom Helm Repo").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))));
             let list = match &self.active {
                 None => div().flex().justify_center().p(px(16.)).child(Spinner::new()),
                 Some(all) if all.is_empty() && self.error.is_none() => div().text_color(p.text_color_secondary).child("Helm has no repositories yet."),

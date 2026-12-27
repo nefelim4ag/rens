@@ -103,6 +103,7 @@ pub struct ClusterPane {
     /// `group/Kind` of the open list.
     page: String,
     list: Option<Entity<ListView>>,
+    repositories: Option<(Entity<Repositories>, Subscription)>,
     /// Shown in place of the list.
     overview: Option<Overview>,
     source: Option<Arc<Prometheus>>,
@@ -188,6 +189,7 @@ impl ClusterPane {
             log: Vec::new(),
             page: if view.last_page.is_empty() { CLUSTER.into() } else { view.last_page },
             list: None,
+            repositories: None,
             overview: None,
             source: None,
             seen: Instant::now(),
@@ -224,7 +226,7 @@ impl ClusterPane {
         self.source = None;
         self.drawer = None;
         self.menu = None;
-        self.dock = None;
+        (self.dock, self.repositories) = (None, None);
         let store = store(cx).read(cx);
         let (settings, env, entry) = (store.settings(&self.entry.id), store.env(), self.entry.clone());
         let (progress, mut texts) = mpsc::unbounded::<String>();
@@ -314,8 +316,9 @@ impl ClusterPane {
         // A release can have a megabyte.
         let query = Query { labels: RELEASE_LABELS.into(), page: 25, ..self.query(cluster, cx) };
         let kinds: Vec<_> = ["Secret", "ConfigMap"].into_iter().filter_map(|k| cluster.kind("", k).map(|kind| (k, kind.clone()))).collect();
-        if kinds.is_empty() {
-            return list.update(cx, |list, cx| list.set_error(Some("You may not list Secrets in this cluster. Helm keeps its releases there.".into()), cx));
+        let hidden = (!kinds.iter().any(|(name, _)| *name == "Secret")).then_some("You may not list Secrets in this cluster. Helm keeps its releases there.");
+        if let (true, Some(hidden)) = (kinds.is_empty(), hidden) {
+            return list.update(cx, |list, cx| list.set_error(Some(hidden.into()), cx));
         }
         let lists: Vec<_> = kinds.into_iter().map(|(name, kind)| (name, watch::follow(cluster.client.clone(), kind, query.clone(), move |object| Release::read(name, object)))).collect();
         self._watch = cx.spawn_in(window, async move |this, cx| {
@@ -331,6 +334,8 @@ impl ClusterPane {
                     continue;
                 }
                 let all = latest(lists.iter().flat_map(|(_, items, _)| items.iter()));
+                // An empty list of ConfigMaps does not mean that there are no releases.
+                let error = error.or_else(|| hidden.filter(|_| all.is_empty()).map(str::to_owned));
                 if this.update_in(cx, |this, window, cx| this.show_releases(all, error, window, cx)).is_err() {
                     return;
                 }
@@ -383,12 +388,18 @@ impl ClusterPane {
 
     fn open_repositories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dock) = self.dock.as_ref().map(Entity::downgrade) else { return };
-        let view = cx.new(|cx| Repositories::new(dock, window, cx));
-        self._list_events.push(cx.subscribe_in(&view, window, |this, _, _: &repositories::Changed, window, cx| {
-            if this.page == CHARTS {
-                this.load_charts(window, cx);
-            }
-        }));
+        // The view stays when the dialog is closed, so the end of a change is seen in any case.
+        let (view, _) = self.repositories.get_or_insert_with(|| {
+            let view = cx.new(|cx| Repositories::new(dock, window, cx));
+            let changed = cx.subscribe_in(&view, window, |this, _, _: &repositories::Changed, window, cx| {
+                if this.page == CHARTS {
+                    this.load_charts(window, cx);
+                }
+            });
+            (view, changed)
+        });
+        let view = view.clone();
+        view.update(cx, |view, cx| view.open(window, cx));
         window.open_dialog(cx, move |dialog, _, _| dialog.title("Helm Repositories").width(px(640.)).child(view.clone()));
     }
 

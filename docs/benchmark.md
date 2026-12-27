@@ -71,4 +71,7 @@ Release build with the UI driver, the same machine and the same kind cluster. Th
 | Panel of kube-prometheus-stack with its README | 111 MB |
 
 CPU time is 1.3 s in 38 s.
+With 55 real index files (64,758 versions, 837 charts, all repositories offline) the peak is 153 MB and the footprint after 24 s is 115 MB.
+The peak was 211 MB before the number of files that are read at the same time was limited to 3.
+
 A separate program read 55 real index files with 64,758 versions one after another. It took 1.6 s, and the slowest file took 0.58 s.

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -520,7 +521,9 @@ impl Helm {
             })
         });
         let (mut good, mut bad) = (Vec::new(), Vec::new());
-        for result in futures::future::join_all(work).await {
+        // One large index takes 40 MB while it is read, so only a few are read at the same time.
+        let mut work = futures::stream::iter(work).buffered(3);
+        while let Some(result) = work.next().await {
             match result.unwrap_or_else(|e| Err(e.to_string())) {
                 Ok(value) => good.push(value),
                 Err(text) => bad.push(text),

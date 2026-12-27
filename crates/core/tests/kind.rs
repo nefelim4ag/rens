@@ -7,8 +7,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use k8r_core::cluster::{Cluster, RUNTIME, connect};
 use k8r_core::kinds::KINDS;
+use k8r_core::prometheus::{Prometheus, Provider, Range, Scope};
 use k8r_core::shell_env::Env;
-use k8r_core::state::ClusterSettings;
+use k8r_core::state::{ClusterPreferences, ClusterSettings, PrometheusProvider, PrometheusService};
 use k8r_core::watch::{self, Query, Update};
 
 const CONTEXT: &str = "kind-k8r-test";
@@ -94,5 +95,61 @@ fn lists_by_namespace_and_follows_one_object() {
         assert!(!k8r_core::details::of(&object).is_empty());
         let mut gone = watch::object(cluster.client, pods.api.clone(), Some("default".into()), "no-such-pod".into());
         assert!(soon(gone.updates.next()).await.unwrap().unwrap().is_none());
+    });
+}
+
+/// Needs metrics-server and the chart `prometheus-community/prometheus` in the namespace `monitoring`.
+#[test]
+#[ignore = "needs the kind cluster k8r-test"]
+fn prometheus_accepts_every_query() {
+    RUNTIME.block_on(async {
+        let cluster = cluster(&ClusterSettings::default()).await;
+        let with = |provider: &str, service: &str| {
+            Prometheus::new(cluster.client.clone(), ClusterPreferences {
+                prometheus_provider: (!provider.is_empty()).then(|| PrometheusProvider { kind: provider.into() }),
+                prometheus: (!service.is_empty()).then(|| PrometheusService { namespace: "monitoring".into(), service: service.into(), port: 80, ..Default::default() }),
+                // The node exporter does not see the root disk of a kind node.
+                filesystem_mountpoints: "/var".into(),
+                ..Default::default()
+            })
+        };
+        let window = Range::default().window(jiff::Timestamp::now().as_second());
+        let found = with("", "");
+        assert_eq!(found.provider().await.unwrap(), Provider::Helm);
+        let nodes = found.ask(&Scope::Nodes, &["cpuUsage", "memoryUsage", "fsUsage", "memoryCapacity"], window).await.unwrap();
+        for (name, series) in &nodes {
+            assert_eq!(series[0].labels["node"], "k8r-test-control-plane", "{name}");
+            assert!(series[0].points.last().is_some_and(|(_, v)| *v > 0.), "{name}");
+        }
+        assert!(with("lens", "").provider().await.is_err());
+
+        let (name, namespace) = (|n: &str| n.to_owned(), "demo".to_owned());
+        let pods = |selector| Scope::Pods { pods: "web-.*".into(), namespace: "demo".into(), selector };
+        let cluster_names = "memoryUsage workloadMemoryUsage memoryRequests memoryLimits memoryCapacity memoryAllocatableCapacity cpuUsage cpuRequests cpuLimits cpuCapacity cpuAllocatableCapacity podUsage podCapacity podAllocatableCapacity fsSize fsUsage";
+        let pod_names = "cpuUsage cpuRequests cpuLimits memoryUsage memoryRequests memoryLimits fsUsage fsWrites fsReads networkReceive networkTransmit";
+        let cases = [
+            (Scope::Cluster(Vec::new()), cluster_names),
+            (Scope::Cluster(vec![name("k8r-test-control-plane"), name("x")]), cluster_names),
+            (Scope::Nodes, cluster_names),
+            (pods(""), pod_names),
+            (pods("pod, container, namespace"), pod_names),
+            (Scope::Claim { name: name("data"), namespace: namespace.clone() }, "diskUsage diskCapacity"),
+            (Scope::Ingress { name: name("site"), namespace }, "bytesSentSuccess bytesSentFailure requestDurationSeconds responseDurationSeconds"),
+        ];
+        for provider in Provider::ALL {
+            let prometheus = with(provider.id(), "prometheus-server");
+            let asked = cases.iter().flat_map(|(scope, names)| names.split(' ').map(move |name| (scope, name)));
+            let answers = asked.map(|(scope, name)| {
+                let prometheus = &prometheus;
+                async move { (name, prometheus.ask(scope, &[name], window).await.unwrap_or_else(|e| panic!("{provider:?} {scope:?} {name}: {e}"))) }
+            });
+            let answers = futures::future::join_all(answers).await;
+            let full = answers.iter().filter(|(name, a)| a.get(name).is_some_and(|s| s.iter().any(|s| !s.points.is_empty()))).count();
+            println!("{provider:?}: {full} of {} queries have numbers", answers.len());
+        }
+
+        let usage = k8r_core::usage::pods(&cluster.client, &[], &[]).await.unwrap();
+        assert!(usage.values().any(|u| u.memory > 1e6), "{usage:?}");
+        assert!(k8r_core::usage::nodes(&cluster.client).await.unwrap().values().all(|u| u.cpu > 0.));
     });
 }

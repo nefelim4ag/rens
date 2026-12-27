@@ -37,7 +37,7 @@
 - [x] Ingresses (`network_ingresses`): Name, Namespace, Class, LoadBalancers, Rules, Age
 - [x] Network Policies (`network_policies`): Name, Namespace, Policy Types, Age
 - [x] Services (`network_services`): Name, Namespace, Type, Cluster IP, External IP, Ports, Age, Status
-- [~] Nodes (`nodes`): Name, CPU, Memory, Disk, Pods, Instance Type, Node Group, Capacity, Roles, Taints, Version, Kernel Version, Internal IP, Age, Schedulable, Conditions. CPU, Memory и Disk пусты до M3
+- [x] Nodes (`nodes`): Name, CPU, Memory, Disk, Pods, Instance Type, Node Group, Capacity, Roles, Taints, Version, Kernel Version, Internal IP, Age, Schedulable, Conditions.
 - [~] Pod Security Policies (`access_pod_security_policies`): Name, Privileged, Volumes, Age. В новых версиях Kubernetes этого вида нет
 - [x] Storage Classes (`storage_classes`): Name, Provisioner, Reclaim Policy, Default, Age
 - [x] Volume Attachments (`storage_volume_attachments`): Name, Attacher, Node, Persistent Volume, Attached, Age
@@ -53,7 +53,7 @@
 - [x] Daemon Sets (`workload_daemonsets`): Name, Namespace, Desired, Current, Ready, Updated, Available, Node Selector, Age
 - [x] Deployments (`workload_deployments`): Name, Namespace, Replicas, Ready, Desired, Updated, Available, Age, Conditions
 - [x] Jobs (`workload_jobs`): Name, Namespace, Resumed, Status, Succeeded, Completions, Parallelism, Duration, Age
-- [~] Pods (`workloads_pods`): Name, (warning), Namespace, Containers, CPU, Memory, Restarts, Controlled By, Node, IP, Ports, QoS, Age, Status, (logs). CPU и Memory пусты до M3
+- [x] Pods (`workloads_pods`): Name, (warning), Namespace, Containers, CPU, Memory, Restarts, Controlled By, Node, IP, Ports, QoS, Age, Status, (logs).
 - [x] Replica Sets (`workload_replicasets`): Name, Namespace, Desired, Current, Ready, Age
 - [x] Replication Controllers (`workload_replication_controllers`): Name, Namespace, Desired, Current, Ready, Selector
 - [x] Stateful Sets (`workload_statefulsets`): Name, Namespace, Ready, Desired, Age
@@ -137,7 +137,8 @@
 - Расписание CronJob словами.
 - Токены ServiceAccount.
 - Значения ConfigMap в переменных окружения и ключи `envFrom`. Панель показывает ссылку.
-- Графики метрик (M3) и элементы управления: ползунок реплик, правка привязок.
+- Элементы управления: ползунок реплик, правка привязок.
+- Полосы загрузки в таблице подов панели Node. Там стоят числа.
 
 Отличия:
 
@@ -241,7 +242,7 @@
 - [ ] Custom mirror URL
 - [ ] Path to kubectl binary
 - [ ] Accent color
-- [ ] Overview style
+- [~] Overview style. Оба вида работают, выбор берётся из импорта, поля в настройках нет до M5
 - [ ] Variant
 - [ ] Theme
 - [ ] Files not applied
@@ -265,22 +266,22 @@
 - [x] Kubeconfig
 - [ ] Working Directory
 - [ ] Default Namespace
-- [ ] Hide metrics from the UI
+- [x] Hide metrics from the UI
 - [x] Cluster Name
 - [ ] Performance
 - [ ] Node shell image for Linux
 - [ ] Node shell image for Windows
 - [ ] Image pull secret
 - [ ] Debug container image
-- [ ] Prometheus
-- [ ] Prometheus service address
-- [ ] Prometheus HTTPS requests
-- [ ] Custom path prefix
-- [ ] Prometheus ingress/route
-- [ ] Bearer token
-- [ ] Prometheus request method
-- [ ] Filesystem mountpoints
-- [~] HTTP Proxy. Живым тестом проверен `proxy-url` из kubeconfig, поле формы нет
+- [x] Prometheus
+- [x] Prometheus service address
+- [x] Prometheus HTTPS requests
+- [x] Custom path prefix
+- [~] Prometheus ingress/route. Не проверено на OpenShift
+- [~] Bearer token. Не проверено на OpenShift
+- [x] Prometheus request method
+- [x] Filesystem mountpoints
+- [~] HTTP Proxy. Живым тестом проверен `proxy-url` из kubeconfig, поле формы не проверено
 
 ## Каркас
 
@@ -295,10 +296,28 @@
 - [x] Фильтр namespace
 - [x] История вперёд/назад
 - [~] Уведомления
-- [ ] Обзор кластера
-- [ ] Обзор workloads
+- [x] Обзор кластера
+- [x] Обзор workloads
 - [x] Port Forwarding
 - [ ] Helm: Charts, Releases
 - [x] Автономный терминал. Открывается кнопкой справа в верхней панели
 - [ ] Трей
 - [x] Импорт данных Freelens
+
+## Метрики и обзоры
+
+Проверено на кластере kind с Prometheus (чарт `prometheus-community/prometheus` 31.3.1) и metrics-server.
+
+Не проверено:
+
+- Переключатель Control plane / Worker и фильтр по узлам: в тестовом кластере один узел.
+- Настоящие установки Lens, OpenShift, Stacklight, Prometheus Operator и Google Managed Prometheus. Проверено только то, что Prometheus принимает все их запросы.
+- Числа на графиках PersistentVolumeClaim и Ingress: в тестовом кластере их нет, панель показывает «Metrics not available at the moment».
+- Предупреждение «Specified limits are higher than node capacity!» и предупреждение о разных версиях kubelet: в кластере нет таких данных.
+
+Отличия:
+
+- Линии графиков прямые. Freelens рисует сглаженные кривые.
+- Ширина и сортировка колонок в таблицах обзоров не сохраняются, меню колонок в них нет.
+- Прямой URL и токен Prometheus действуют только для провайдера OpenShift. Freelens применяет их и после выбора другого провайдера, хотя поля уже скрыты.
+- Кластер, которого нет на экране, не запрашивает метрики.

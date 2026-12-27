@@ -24,12 +24,12 @@ pub struct Column {
     pub right: bool,
 }
 
-const fn col(id: &'static str, title: &'static str, grow: f32) -> Column {
+pub(crate) const fn col(id: &'static str, title: &'static str, grow: f32) -> Column {
     Column { id: Cow::Borrowed(id), title: Cow::Borrowed(title), grow, sortable: true, hidden: false, right: false }
 }
 
 impl Column {
-    const fn fixed_order(mut self) -> Self {
+    pub(crate) const fn fixed_order(mut self) -> Self {
         self.sortable = false;
         self
     }
@@ -39,7 +39,7 @@ impl Column {
         self
     }
 
-    const fn right(mut self) -> Self {
+    pub(crate) const fn right(mut self) -> Self {
         self.right = true;
         self
     }

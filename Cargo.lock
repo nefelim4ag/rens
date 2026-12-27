@@ -4223,6 +4223,7 @@ name = "k8r-core"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "http",
  "jiff 0.2.46",
  "json-patch",
  "jsonpath-rust",

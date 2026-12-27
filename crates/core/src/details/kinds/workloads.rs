@@ -4,7 +4,7 @@ use super::{
     all, badge_list, conditions, duration, field, filled, from_cell, if_filled, if_present, linked, lines, named, namespace, pair, placement, pod_columns,
     query, selector_badges, tip,
 };
-use crate::details::{Detail, Part, Port, Related, badges, item, link, plain};
+use crate::details::{metrics, Detail, Part, Port, Related, badges, item, link, plain};
 use crate::format;
 use crate::json::{Json, printer_column, text};
 use crate::kinds::cells;
@@ -344,6 +344,9 @@ fn container(pod: &Value, container: &Value, status: &Value, group: usize, defau
     let tone = brick.tone;
     let name = container.str("/name");
     let mut out = vec![Detail::Subtitle(format!("{name}{}", if default { " (default)" } else { "" }), Some(brick))];
+    if group == 0 {
+        out.push(metrics::of_container(pod, name));
+    }
     out.extend(if_filled("Target Container", container, "/targetContainerName"));
     if !status.is_null() {
         out.push(item("Status", vec![Part::Status(container_state(container, status, group), tone)]));

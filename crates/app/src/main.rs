@@ -5,6 +5,8 @@ macro_rules! secondary {
 
 mod act;
 mod bench;
+mod cards;
+mod chart;
 mod cluster;
 mod dock;
 mod drawer;
@@ -13,6 +15,8 @@ mod forms;
 mod forwards;
 mod list;
 mod logs;
+mod metrics;
+mod overview;
 mod shell;
 mod store;
 mod terminal;

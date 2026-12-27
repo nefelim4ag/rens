@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -18,6 +19,9 @@ use k8r_core::cluster::{ApiResource, Cluster};
 use k8r_core::details::{self, Detail, Part, Port, Related};
 use k8r_core::kinds::Kind;
 use k8r_core::model::{ObjectRef, Row, Tone};
+use k8r_core::overview::fill_pod;
+use k8r_core::prometheus::Prometheus;
+use k8r_core::usage::{self, Usages};
 use k8r_core::watch::{self, Query, Update};
 use k8r_core::{format, json::Json, menu};
 use serde_json::Value;
@@ -26,6 +30,8 @@ use crate::act::container_item;
 use crate::dock::Dock;
 use crate::forwards;
 use crate::list::{ListEvent, brick, now, render_cell};
+use crate::metrics::{self, Charts, Feed};
+use crate::store::store;
 use crate::theme::{pal, tone};
 use crate::ui;
 
@@ -33,6 +39,8 @@ use crate::ui;
 const RELATED_ROWS: usize = 200;
 /// A longer text would make each frame slow.
 const TEXT_LIMIT: usize = 50_000;
+/// How often the pods of the panel get new numbers.
+const USAGE_TIME: Duration = Duration::from_secs(120);
 
 /// A value of a config map or of a secret that the user can change.
 struct Field {
@@ -55,10 +63,19 @@ pub struct Drawer {
     open: HashSet<String>,
     /// Lists of related objects, in the order of the panel. The last one has the events.
     related: Vec<RelatedList>,
+    source: Arc<Prometheus>,
+    /// The id of the cluster in the settings.
+    cluster_id: String,
+    /// In the order of the panel. The containers of a pod have one feed for all.
+    charts: Vec<Entity<Charts>>,
+    usages: Usages,
+    usages_asked: Option<Instant>,
+    _usages: Task<()>,
     note: Option<SharedString>,
     scroll: ScrollHandle,
     _watch: Task<()>,
     _forwards: Subscription,
+    _store: Subscription,
 }
 
 struct RelatedList {
@@ -73,7 +90,15 @@ impl EventEmitter<ListEvent> for Drawer {}
 
 impl Drawer {
     /// `resource` is the API of the target.
-    pub fn new(dock: Entity<Dock>, cluster: Arc<Cluster>, target: ObjectRef, resource: ApiResource, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        dock: Entity<Dock>,
+        (cluster, source): (Arc<Cluster>, Arc<Prometheus>),
+        target: ObjectRef,
+        resource: ApiResource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let cluster_id = dock.read(cx).link.as_ref().map(|l| l.entry.id.clone()).unwrap_or_default();
         let mut object = watch::object(cluster.client.clone(), resource, target.namespace.as_deref().map(Into::into), target.name.to_string());
         let _watch = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = object.updates.next().await {
@@ -84,6 +109,8 @@ impl Drawer {
         });
         // The buttons of the ports show which ones are forwarded.
         let _forwards = cx.observe(&dock, |_, _, cx| cx.notify());
+        // The user can choose another range.
+        let _store = cx.observe(&store(cx), |this, _, cx| this.follow_metrics(cx));
         Self {
             target,
             dock,
@@ -95,10 +122,17 @@ impl Drawer {
             details: Rc::default(),
             open: HashSet::new(),
             related: Vec::new(),
+            source,
+            cluster_id,
+            charts: Vec::new(),
+            usages: Usages::new(),
+            usages_asked: None,
+            _usages: Task::ready(()),
             note: Some("Loading ...".into()),
             scroll: ScrollHandle::new(),
             _watch,
             _forwards,
+            _store,
         }
     }
 
@@ -111,6 +145,7 @@ impl Drawer {
                 self.note = None;
                 self.fill_fields(window, cx);
                 self.follow_related(cx);
+                self.follow_metrics(cx);
             }
             // The last known state stays on the screen.
             Ok(None) => self.note = Some(format!("{} {} does not exist now.", self.target.kind, self.target.name).into()),
@@ -212,6 +247,7 @@ impl Drawer {
                     let shown = this.update(cx, |this: &mut Self, cx| {
                         if let Some(list) = this.related.iter_mut().find(|r| r.query == id) {
                             list.apply(update);
+                            list.fill(&this.usages);
                             cx.notify();
                         }
                     });
@@ -222,6 +258,52 @@ impl Drawer {
             });
             self.related.push(RelatedList { query, kind, rows: HashMap::new(), error: None, _watch });
         }
+    }
+
+    /// Makes the charts of the object. A change of the object keeps the charts that stay the same.
+    fn follow_metrics(&mut self, cx: &mut Context<Self>) {
+        let hidden = store(cx).read(cx).settings(&self.cluster_id).preferences.hidden_metrics;
+        let wanted: Vec<_> = self.details.iter().filter_map(|d| if let Detail::Metrics(m) = d { Some(m.clone()) } else { None }).collect();
+        let mut old = std::mem::take(&mut self.charts);
+        for metrics in wanted.into_iter().filter(|m| !hidden.iter().any(|h| h == m.kind)) {
+            if let Some(ix) = old.iter().position(|c| c.read(cx).metrics == metrics) {
+                self.charts.push(old.swap_remove(ix));
+                continue;
+            }
+            let names = metrics.queries();
+            let feeds = self.charts.iter().chain(&old).map(|c| c.read(cx).feed.clone());
+            let feed = feeds.into_iter().find(|f| f.read(cx).is_for(&metrics.scope, &names));
+            let feed = feed.unwrap_or_else(|| cx.new(|_| Feed::new(self.source.clone(), metrics.scope.clone(), names)));
+            let id = self.cluster_id.clone();
+            self.charts.push(cx.new(|cx| Charts::new(id, metrics, feed, cx)));
+        }
+        self.tick(cx);
+    }
+
+    /// Runs each second while the panel is on the screen.
+    pub fn tick(&mut self, cx: &mut Context<Self>) {
+        let range = metrics::range(&self.cluster_id, cx);
+        for chart in &self.charts {
+            let feed = chart.read(cx).feed.clone();
+            feed.update(cx, |feed, cx| feed.tick(range, cx));
+        }
+        let pods = self.related.iter().find(|r| r.query.kind == "Pod").map(|r| r.query.namespace.clone());
+        if let Some(namespace) = pods.filter(|_| self.usages_asked.is_none_or(|t| t.elapsed() > USAGE_TIME)) {
+            self.usages_asked = Some(Instant::now());
+            let (client, fallback) = (self.cluster.client.clone(), self.cluster.namespaces.clone());
+            let work = run(async move { usage::pods(&client, namespace.as_slice(), &fallback).await });
+            self._usages = cx.spawn(async move |this, cx| {
+                // Without metrics-server the cells say that there is no number.
+                let usages = work.await.unwrap_or_default();
+                // The panel can be closed before the answer comes.
+                _ = this.update(cx, |this, cx| {
+                    this.usages = usages;
+                    this.related.iter_mut().for_each(|list| list.fill(&this.usages));
+                    cx.notify();
+                });
+            });
+        }
+        cx.notify();
     }
 
     fn events(&self) -> Related {
@@ -322,6 +404,7 @@ impl Drawer {
                     .into_any_element()
             }
             Detail::Related(query) => self.render_related(query, now, cx),
+            Detail::Metrics(metrics) => self.charts.iter().find(|c| c.read(cx).metrics == *metrics).cloned().map_or_else(|| Empty.into_any_element(), IntoElement::into_any_element),
             Detail::Fold(title, inner) => {
                 let shown = self.open.contains(&id);
                 let key = id.clone();
@@ -492,7 +575,10 @@ impl Drawer {
             let cell = |r: &Row| seen.and_then(|ix| r.cells.get(ix)).cloned().unwrap_or_default();
             rows.sort_by(|a, b| cell(a).compare(&cell(b)).then_with(|| a.uid.cmp(&b.uid)));
         } else {
+            // The pod that uses the most CPU is the first one.
+            let cpu = |r: &Row| list.kind.column("cpuUsage").and_then(|ix| r.cells.get(ix)).cloned().unwrap_or_default();
             rows.sort_by(|a, b| k8r_core::model::natural(&a.name, &b.name).then_with(|| a.uid.cmp(&b.uid)));
+            rows.sort_by(|a, b| cpu(b).compare(&cpu(a)));
         }
         let hidden = rows.len().saturating_sub(RELATED_ROWS);
         let cell = |ix: usize| {
@@ -550,6 +636,13 @@ impl Drawer {
 }
 
 impl RelatedList {
+    /// Sets the CPU and the memory of pods.
+    fn fill(&mut self, usages: &Usages) {
+        if let (Some(cpu), Some(memory)) = (self.kind.column("cpuUsage"), self.kind.column("memoryUsage")) {
+            self.rows.values_mut().for_each(|row| fill_pod(Arc::make_mut(row), cpu, memory, usages));
+        }
+    }
+
     fn apply(&mut self, update: Update) {
         let wanted = |row: &Arc<Row>| {
             let has = |list: &[Arc<str>], item: &Option<String>| item.as_ref().is_none_or(|i| list.iter().any(|x| **x == **i));

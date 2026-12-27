@@ -1,5 +1,6 @@
 k8r contains files from Freelens (https://github.com/freelensapp/freelens), version 2.2.0:
-the themes in assets/themes, the icons in assets/icons and the resource templates in assets/templates.
+the themes in assets/themes, the icons in assets/icons, the resource templates in assets/templates
+and the Prometheus queries in crates/core/src/prometheus/queries.tsv.
 They are under the MIT License. See assets/LICENSE-freelens.
 
 Fonts in assets/fonts:

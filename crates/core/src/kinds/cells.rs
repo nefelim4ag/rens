@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{Kind, preferred_version};
 use crate::format;
 use crate::json::{Json, seconds, text};
-use crate::model::{Brick, Cell, ObjectRef, Tone};
+use crate::model::{Brick, Cell, Meter, ObjectRef, Tone};
 
 type Cells = Vec<Cell>;
 
@@ -277,11 +277,16 @@ pub fn node(node: &Value) -> Cells {
         active.push(("SchedulingDisabled".into(), condition_tone("SchedulingDisabled")));
     }
     let taints = node.list("/spec/taints").len();
+    // `overview::fill_node` adds the numbers in use.
+    let meter = |name| {
+        let allocatable = node.at("/status/allocatable").get(name).and_then(|v| format::quantity(&text(v)));
+        Cell::Meter(Box::new(Meter { allocatable: allocatable.unwrap_or_default(), ..Default::default() }))
+    };
     vec![
-        Cell::Empty,
-        Cell::Empty,
-        Cell::Empty,
-        Cell::Empty,
+        meter("cpu"),
+        meter("memory"),
+        meter("ephemeral-storage"),
+        meter("pods"),
         Cell::text(label(node, &["node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type"])),
         Cell::text(label(
             node,
@@ -747,16 +752,23 @@ pub(crate) fn event_last_seen(event: &Value) -> Option<i64> {
         .find_map(|path| seconds(event.str(path)))
 }
 
+pub(crate) fn event_count(event: &Value) -> i64 {
+    [event.int("/series/count"), event.int("/count")].into_iter().find(|n| *n != 0).unwrap_or(1)
+}
+
+pub(crate) fn event_object(event: &Value) -> ObjectRef {
+    let object = event.at("/involvedObject");
+    ObjectRef {
+        api_version: object.str("/apiVersion").into(),
+        kind: object.str("/kind").into(),
+        namespace: object.at("/namespace").as_str().map(Into::into),
+        name: object.str("/name").into(),
+    }
+}
+
 pub fn event(e: &Value) -> Cells {
     let warning = e.str("/type") == "Warning";
-    let object = e.at("/involvedObject");
-    let (kind, name) = (object.str("/kind"), object.str("/name"));
-    let target = ObjectRef {
-        api_version: object.str("/apiVersion").into(),
-        kind: kind.into(),
-        namespace: object.at("/namespace").as_str().map(Into::into),
-        name: name.into(),
-    };
+    let target = event_object(e);
     let source = if e.has("/source/component") {
         format!("{} {}", e.str("/source/component"), e.str("/source/host"))
     } else if e.str("/reportingComponent").is_empty() {
@@ -764,14 +776,13 @@ pub fn event(e: &Value) -> Cells {
     } else {
         format!("{} {}", e.str("/reportingComponent"), e.str("/reportingInstance"))
     };
-    let times = [e.int("/series/count"), e.int("/count"), 1].into_iter().find(|n| *n != 0).unwrap_or(1);
     vec![
         Cell::text(e.str("/type")),
         Cell::Status(e.str("/reason").into(), if warning { Tone::Error } else { Tone::Plain }),
         Cell::text(e.str("/message").trim()),
-        Cell::Link(format!("{kind}: {name}").into(), Box::new(target)),
+        Cell::Link(format!("{}: {}", target.kind, target.name).into(), Box::new(target)),
         Cell::text(source.trim_end()),
-        num(times),
+        num(event_count(e)),
         event_last_seen(e).map_or(Cell::Empty, Cell::Age),
     ]
 }

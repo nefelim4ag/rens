@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::json::Json;
+use crate::prometheus::Range;
 use crate::{Error, Result, files};
 
 const LIMIT: u64 = 64 << 20;
@@ -73,6 +74,11 @@ stored! {
         port: u16,
         prefix: String,
         https: bool,
+        /// Used instead of the service, for a Prometheus behind an ingress or a route.
+        #[serde(skip_serializing_if = "String::is_empty")]
+        direct_url: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        bearer_token: String,
     }
 
     struct PrometheusProvider {
@@ -126,6 +132,10 @@ stored! {
         widths: BTreeMap<String, BTreeMap<String, f32>>,
         last_page: String,
         port_forwards: Vec<PortForward>,
+        metrics_range: Range,
+        /// The overview of the cluster shows the control plane, not the workers.
+        overview_control_plane: bool,
+        overview_memory: bool,
     }
 
     struct PortForward {
@@ -407,6 +417,30 @@ pub fn app_folder(app: &str) -> PathBuf {
     }
 }
 
+impl PrometheusService {
+    /// `namespace/service:port`, or nothing.
+    pub fn address(&self) -> String {
+        if self.service.is_empty() { String::new() } else { format!("{}/{}:{}", self.namespace, self.service, self.port) }
+    }
+
+    /// `false` when the text is not an address. An empty text removes the address.
+    pub fn set_address(&mut self, text: &str) -> bool {
+        let read = || {
+            let (namespace, rest) = text.split_once('/')?;
+            let (service, port) = rest.split_once(':')?;
+            let is_name = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+            let port = port.parse().ok().filter(|p| *p > 0)?;
+            (is_name(namespace) && is_name(service)).then(|| (namespace.to_owned(), service.to_owned(), port))
+        };
+        let found = if text.is_empty() { Some(Default::default()) } else { read() };
+        let is_good = found.is_some();
+        if let Some(found) = found {
+            (self.namespace, self.service, self.port) = found;
+        }
+        is_good
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +490,19 @@ mod tests {
 
         std::fs::write(&path, "{").unwrap();
         assert!(State::load(&path, &freelens).is_err());
+    }
+
+    #[test]
+    fn address_of_prometheus() {
+        let mut service = PrometheusService::default();
+        assert_eq!(service.address(), "");
+        assert!(service.set_address("monitoring/prometheus-server:80"));
+        for bad in ["monitoring", "a/b", "a/b:x", "a/b:0", "a/b:70000", "/b:1", "a/:1", "a/b/c:1", "a/../x:1/y", "é/b:1"] {
+            assert!(!service.set_address(bad), "{bad}");
+        }
+        assert_eq!(service.address(), "monitoring/prometheus-server:80");
+        assert!(service.set_address(""));
+        assert_eq!(service, PrometheusService::default());
     }
 
     #[test]

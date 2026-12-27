@@ -1,7 +1,10 @@
 //! The screen of one cluster: the connection, the sidebar and the open list.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -20,14 +23,18 @@ use k8r_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
 use k8r_core::kinds::{Kind, Menu, group_of};
 use k8r_core::kubeconfig::Entry;
 use k8r_core::model::{Cell, ObjectRef, Row};
+use k8r_core::overview::{Pod, Requests, fill_node, fill_pod, requests};
+use k8r_core::prometheus::{Answer, Prometheus, Range, Scope};
 use k8r_core::state::Favorite;
-use k8r_core::watch::{self, Query, Update};
+use k8r_core::usage::{self, Usages};
+use k8r_core::watch::{self, Items, Query, Update};
 
 use crate::act;
 use crate::dock::{Dock, Link};
 use crate::drawer::Drawer;
 use crate::forwards;
-use crate::list::{Layout, ListEvent, ListView};
+use crate::list::{Layout, ListEvent, ListView, now};
+use crate::overview::{ClusterOverview, OpenSettings, WorkloadsOverview};
 use crate::store::store;
 use crate::theme::pal;
 use crate::ui;
@@ -38,6 +45,14 @@ const DRAWER_WIDTH: f32 = 725.;
 /// The page of the port-forwards. The API has no such kind.
 const FORWARDS: &str = "port-forwards";
 const FORWARDS_TITLE: &str = "Port Forwarding";
+const CLUSTER: &str = "cluster-overview";
+const WORKLOADS: &str = "workloads-overview";
+
+/// A page that is not a list.
+enum Overview {
+    Cluster(Entity<ClusterOverview>),
+    Workloads(Entity<WorkloadsOverview>),
+}
 
 enum Status {
     Connecting,
@@ -52,6 +67,11 @@ pub struct ClusterPane {
     /// `group/Kind` of the open list.
     page: String,
     list: Option<Entity<ListView>>,
+    /// Shown in place of the list.
+    overview: Option<Overview>,
+    source: Option<Arc<Prometheus>>,
+    /// When the pane was on the screen the last time.
+    seen: Instant,
     /// The tabs under the list, while the cluster is connected.
     dock: Option<Entity<Dock>>,
     /// The open menu of a row and its place.
@@ -64,9 +84,9 @@ pub struct ClusterPane {
     _connect: Task<()>,
     _watch: Task<()>,
     /// Fills the cells of the list that come from other objects.
-    _extra: Task<()>,
+    _extra: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
-    _list_events: Option<Subscription>,
+    _list_events: Vec<Subscription>,
     _dock: Option<Subscription>,
     _menu: Task<()>,
 }
@@ -97,6 +117,7 @@ fn key(group: &str, kind: &str) -> String {
 pub struct PageLeft(pub String);
 
 impl EventEmitter<PageLeft> for ClusterPane {}
+impl EventEmitter<OpenSettings> for ClusterPane {}
 
 impl ClusterPane {
     pub fn new(entry: Entry, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -111,8 +132,11 @@ impl ClusterPane {
             entry,
             status: Status::Connecting,
             log: Vec::new(),
-            page: if view.last_page.is_empty() { key("", "Pod") } else { view.last_page },
+            page: if view.last_page.is_empty() { CLUSTER.into() } else { view.last_page },
             list: None,
+            overview: None,
+            source: None,
+            seen: Instant::now(),
             dock: None,
             menu: None,
             drawer: None,
@@ -122,9 +146,9 @@ impl ClusterPane {
             sidebar_width: if view.sidebar_width < 100. { SIDEBAR_WIDTH } else { view.sidebar_width.min(600.) },
             _connect: Task::ready(()),
             _watch: Task::ready(()),
-            _extra: Task::ready(()),
+            _extra: Vec::new(),
             _subscriptions: vec![changed],
-            _list_events: None,
+            _list_events: Vec::new(),
             _dock: None,
             _menu: Task::ready(()),
         };
@@ -139,11 +163,11 @@ impl ClusterPane {
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
         self.log.clear();
-        self.list = None;
+        self.close_list();
+        self.source = None;
         self.drawer = None;
         self.menu = None;
         self.dock = None;
-        self._watch = Task::ready(());
         let store = store(cx).read(cx);
         let (settings, env, entry) = (store.settings(&self.entry.id), store.env(), self.entry.clone());
         let (progress, mut texts) = mpsc::unbounded::<String>();
@@ -201,9 +225,8 @@ impl ClusterPane {
     fn open_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.layout(forwards::TABLE, cx);
         let list = cx.new(|cx| ListView::new(FORWARDS_TITLE, forwards::columns(), layout, window, cx));
-        self._watch = Task::ready(());
-        self._extra = Task::ready(());
-        self._list_events = Some(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
+        self.close_list();
+        self._list_events.push(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
             this.on_list_event(forwards::TABLE, None, list, event, window, cx);
         }));
         self.list = Some(list);
@@ -279,12 +302,24 @@ impl ClusterPane {
     }
 
     /// The ages on the screen run also when the cluster sends no change.
-    pub fn tick(&self, cx: &mut Context<Self>) {
+    pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.seen = Instant::now();
+        // The user changed how the cluster finds its metrics.
+        if self.source.as_ref().is_some_and(|s| !s.is_for(&store(cx).read(cx).settings(&self.entry.id).preferences)) {
+            self.source = None;
+            self.close_drawer(cx);
+            self.open_page(self.page.clone(), window, cx);
+        }
+        match &self.overview {
+            Some(Overview::Cluster(page)) => page.update(cx, |page, cx| page.tick(cx)),
+            Some(Overview::Workloads(page)) => page.update(cx, |page, cx| page.tick(cx)),
+            None => {}
+        }
         if let Some(list) = &self.list {
             list.update(cx, |_, cx| cx.notify());
         }
         if let Some((drawer, _)) = &self.drawer {
-            drawer.update(cx, |_, cx| cx.notify());
+            drawer.update(cx, |drawer, cx| drawer.tick(cx));
         }
     }
 
@@ -294,6 +329,13 @@ impl ClusterPane {
         let (group, name) = page.split_once('/').unwrap_or(("", &page));
         if page == FORWARDS {
             self.open_forwards(window, cx);
+        } else if page == WORKLOADS {
+            self.open_workloads(cluster, window, cx);
+        } else if page == CLUSTER && cluster.kind("", "Node").is_some() {
+            self.open_cluster(cluster, window, cx);
+        } else if page == CLUSTER {
+            // A user who may not see the nodes starts with the workloads.
+            return self.open_page(WORKLOADS.into(), window, cx);
         } else if let Some(kind) = cluster.kind(group, name).cloned() {
             self.open_kind(&cluster, kind, window, cx);
         } else if let Some(custom) = cluster.custom.iter().find(|c| c.api.group == group && c.api.kind == name).cloned() {
@@ -306,7 +348,7 @@ impl ClusterPane {
                 _ = this.update_in(cx, |this, window, cx| match kind {
                     Ok(kind) => this.open_kind(&cluster, Arc::new(kind), window, cx),
                     Err(error) => {
-                        this.list = None;
+                        this.close_list();
                         this.log = vec![error.into()];
                         cx.notify();
                     }
@@ -322,6 +364,143 @@ impl ClusterPane {
             self.page = page;
         }
         cx.notify();
+    }
+
+    /// Ends all that the open page asks the cluster for.
+    fn close_list(&mut self) {
+        self.list = None;
+        self.overview = None;
+        self._watch = Task::ready(());
+        self._extra.clear();
+        self._list_events.clear();
+    }
+
+    /// The metrics with the settings of now.
+    fn source(&mut self, cluster: &Cluster, cx: &App) -> Arc<Prometheus> {
+        let settings = store(cx).read(cx).settings(&self.entry.id).preferences;
+        match &self.source {
+            Some(source) if source.is_for(&settings) => source.clone(),
+            _ => self.source.insert(Arc::new(Prometheus::new(cluster.client.clone(), settings))).clone(),
+        }
+    }
+
+    fn open_cluster(&mut self, cluster: Arc<Cluster>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_list();
+        let source = self.source(&cluster, cx);
+        let entry = self.entry.clone();
+        let page = cx.new(|cx| ClusterOverview::new(cluster, entry, source, window, cx));
+        self._list_events = vec![
+            cx.subscribe_in(&page, window, |this, _, event: &ListEvent, window, cx| this.on_link(event, window, cx)),
+            cx.subscribe(&page, |_, _, _: &OpenSettings, cx| cx.emit(OpenSettings)),
+        ];
+        self.overview = Some(Overview::Cluster(page));
+    }
+
+    fn open_workloads(&mut self, cluster: Arc<Cluster>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_list();
+        let (query, chosen) = (self.query(&cluster, cx), self.namespaces.read(cx).selected.len());
+        let filter = self.namespaces.clone();
+        let page = cx.new(|cx| WorkloadsOverview::new(cluster, filter, query, chosen, window, cx));
+        self._list_events = vec![cx.subscribe_in(&page, window, |this, _, event: &ListEvent, window, cx| this.on_link(event, window, cx))];
+        self.overview = Some(Overview::Workloads(page));
+    }
+
+    /// The namespaces that the user chose.
+    fn query(&self, cluster: &Cluster, cx: &App) -> Query {
+        let selected = self.namespaces.read(cx).selected.clone();
+        Query {
+            // Without the right to list namespaces, `all` means the ones that are known.
+            namespaces: if selected.is_empty() && cluster.namespaces_are_fixed { cluster.namespaces.clone() } else { selected },
+            fallback: cluster.namespaces.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Waits before the next question. A cluster that is not on the screen asks nothing. `false` means that the pane is closed.
+    async fn pause(this: &WeakEntity<Self>, seconds: u64, cx: &mut AsyncApp) -> bool {
+        cx.background_executor().timer(Duration::from_secs(seconds)).await;
+        loop {
+            match this.update(cx, |this, _| this.seen.elapsed() < Duration::from_secs(3)) {
+                Ok(true) => return true,
+                Ok(false) => cx.background_executor().timer(Duration::from_secs(1)).await,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// The CPU and the memory of the pods, from metrics-server.
+    fn follow_pods(&self, cluster: &Cluster, query: &Query, kind: &Kind, list: &Entity<ListView>, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let (cpu, memory) = (kind.column("cpuUsage")?, kind.column("memoryUsage")?);
+        let (client, query, list) = (cluster.client.clone(), query.clone(), list.downgrade());
+        Some(cx.spawn(async move |this, cx| {
+            loop {
+                let (client, query) = (client.clone(), query.clone());
+                // Without metrics-server the cells say that there is no number.
+                let usages = run(async move { usage::pods(&client, &query.namespaces, &query.fallback).await }).await.unwrap_or_default();
+                let filled = list.update(cx, |list, cx| list.set_fill(move |row| fill_pod(row, cpu, memory, &usages), cx));
+                if filled.is_err() || !Self::pause(&this, 10, cx).await {
+                    return;
+                }
+            }
+        }))
+    }
+
+    /// What the nodes have in use, and what their pods ask for.
+    fn follow_nodes(&mut self, cluster: &Cluster, list: &Entity<ListView>, cx: &mut Context<Self>) -> Vec<Task<()>> {
+        const NAMES: [&str; 8] = ["memoryUsage", "workloadMemoryUsage", "memoryCapacity", "memoryAllocatableCapacity", "cpuUsage", "cpuCapacity", "fsUsage", "fsSize"];
+        type Numbers = Rc<RefCell<(Rc<(Usages, Answer)>, Option<Rc<HashMap<Box<str>, Requests>>>)>>;
+        fn fill(numbers: &Numbers, list: &WeakEntity<ListView>, cx: &mut AsyncApp) -> bool {
+            let (used, asked) = numbers.borrow().clone();
+            list.update(cx, |list, cx| list.set_fill(move |row| fill_node(row, &used.0, &used.1, asked.as_deref()), cx)).is_ok()
+        }
+        let numbers = Numbers::default();
+        let source = self.source(cluster, cx);
+        let poll = cx.spawn({
+            let (numbers, list, client) = (numbers.clone(), list.downgrade(), cluster.client.clone());
+            async move |this, cx| {
+                loop {
+                    let (client, source) = (client.clone(), source.clone());
+                    let work = run(async move {
+                        let times = Range::Last(300).window(now());
+                        // Each of them can be missing in a cluster.
+                        let (usages, answer) = futures::join!(usage::nodes(&client), source.ask(&Scope::Nodes, &NAMES, times));
+                        Ok((usages.unwrap_or_default(), answer.unwrap_or_default()))
+                    });
+                    numbers.borrow_mut().0 = Rc::new(work.await.unwrap_or_default());
+                    if !fill(&numbers, &list, cx) || !Self::pause(&this, 30, cx).await {
+                        return;
+                    }
+                }
+            }
+        });
+        let Some(pods) = cluster.kind("", "Pod").cloned() else { return vec![poll] };
+        let mut updates = watch::follow(cluster.client.clone(), pods, Query { fallback: cluster.namespaces.clone(), ..Query::default() }, Pod::read);
+        let list = list.downgrade();
+        let watch = cx.spawn(async move |_, cx| {
+            let mut pods = Items::default();
+            while let Some(update) = updates.updates.next().await {
+                // After a failure the numbers stay as they were.
+                if pods.apply(update).is_err() {
+                    continue;
+                }
+                numbers.borrow_mut().1 = Some(Rc::new(requests(&pods)));
+                if !fill(&numbers, &list, cx) {
+                    return;
+                }
+            }
+        });
+        vec![poll, watch]
+    }
+
+    /// A click on something that leads to another place.
+    fn on_link(&mut self, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ListEvent::Follow(target) => self.follow(target, window, cx),
+            ListEvent::Namespace(name) => {
+                self.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
+            }
+            _ => {}
+        }
     }
 
     /// How the user arranged the list with this id.
@@ -341,15 +520,16 @@ impl ClusterPane {
             list.filters = filters;
             list
         });
-        let selected = self.namespaces.read(cx).selected.clone();
-        let query = Query {
-            // Without the right to list namespaces, `all` means the ones that are known.
-            namespaces: if selected.is_empty() && cluster.namespaces_are_fixed { cluster.namespaces.clone() } else { selected },
-            fallback: cluster.namespaces.clone(),
-            ..Default::default()
-        };
+        self.close_list();
+        let query = self.query(cluster, cx);
         let api = kind.api.clone();
-        let mut rows = watch::list(cluster.client.clone(), kind, query.clone());
+        self._extra = match &*table {
+            "storage_volume_claims" => vec![self.follow_claims(cluster, query.clone(), &list, cx)],
+            "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx).into_iter().collect(),
+            "nodes" => self.follow_nodes(cluster, &list, cx),
+            _ => Vec::new(),
+        };
+        let mut rows = watch::list(cluster.client.clone(), kind, query);
         self._watch = cx.spawn({
             let list = list.downgrade();
             async move |_, cx| {
@@ -360,8 +540,7 @@ impl ClusterPane {
                 }
             }
         });
-        self._extra = if table == "storage_volume_claims" { self.follow_claims(cluster, query, &list, cx) } else { Task::ready(()) };
-        self._list_events = Some(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
+        self._list_events.push(cx.subscribe_in(&list, window, move |this, list, event, window, cx| {
             this.on_list_event(&table, Some(&api), list, event, window, cx);
         }));
         self.list = Some(list);
@@ -375,23 +554,14 @@ impl ClusterPane {
         let mut updates = watch::list(cluster.client.clone(), pods, query);
         let list = list.downgrade();
         cx.spawn(async move |_, cx| {
-            let mut pods: HashMap<Arc<str>, Arc<Row>> = HashMap::new();
+            let mut pods = Items::default();
             while let Some(update) = updates.updates.next().await {
-                let (rows, deleted) = match update {
-                    Update::Reset(scope, rows) => {
-                        pods.retain(|_, row| scope.is_some() && row.namespace != scope);
-                        (rows, Vec::new())
-                    }
-                    Update::Change(rows, deleted) => (rows, deleted),
-                    // The column stays as it was. The list of claims shows an error of its own.
-                    Update::Failed(_) => continue,
-                };
-                for uid in deleted {
-                    pods.remove(&uid);
+                // After a failure the column stays as it was. The list of claims shows an error of its own.
+                if pods.apply(update).is_err() {
+                    continue;
                 }
-                pods.extend(rows.into_iter().map(|r| (r.uid.clone(), r)));
                 let mut names = BTreeMap::<_, Vec<_>>::new();
-                for pod in pods.values() {
+                for pod in pods.iter() {
                     for claim in &pod.claims {
                         names.entry((pod.namespace.clone(), claim.clone())).or_default().push(pod.name.clone());
                     }
@@ -489,14 +659,12 @@ impl ClusterPane {
         let (Some(api), Some(dock)) = (cluster.api(&target.api_version, &target.kind).cloned(), self.dock.clone()) else {
             return window.push_notification(Notification::error(format!("You may not list {} in this cluster, or it does not have this kind.", target.kind)), cx);
         };
-        let drawer = cx.new(|cx| Drawer::new(dock, cluster.clone(), target.clone(), api, window, cx));
+        let cluster = cluster.clone();
+        let source = self.source(&cluster, cx);
+        let drawer = cx.new(|cx| Drawer::new(dock, (cluster, source), target.clone(), api, window, cx));
         let events = cx.subscribe_in(&drawer, window, |this, _, event, window, cx| match event {
             ListEvent::Close => this.close_drawer(cx),
-            ListEvent::Follow(target) => this.follow(target, window, cx),
-            ListEvent::Namespace(name) => {
-                this.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
-            }
-            ListEvent::Open(_) | ListEvent::Layout | ListEvent::Menu(..) | ListEvent::Remove(_) => {}
+            _ => this.on_link(event, window, cx),
         });
         self.drawer = Some((drawer, events));
         cx.notify();
@@ -535,6 +703,10 @@ impl ClusterPane {
             let icon = ui::material("star", ui::ICON_SMALL).into_any_element();
             items.push((place("sidebar-item-favorites", 0), self.render_item(FAVORITES.into(), icon, "Favorites".into(), None, favorites, cx)));
         }
+        if cluster.kind("", "Node").is_some() {
+            let icon = ui::svg_icon("kube", ui::ICON_SMALL).text_color(if self.page == CLUSTER { p.sidebar_active_color } else { p.text_color_secondary });
+            items.push((place("sidebar-item-cluster-overview", 10), self.render_item(CLUSTER.into(), icon.into_any_element(), "Cluster".into(), Some(CLUSTER.into()), Vec::new(), cx)));
+        }
         for Child { id: page, title, .. } in of(Menu::Top) {
             let (id, order, icon) = match &*title {
                 "Nodes" => ("sidebar-item-nodes", 20, ui::svg_icon("nodes", ui::ICON_SMALL).text_color(if page == self.page { p.sidebar_active_color } else { p.text_color_secondary }).into_any_element()),
@@ -553,6 +725,9 @@ impl ClusterPane {
         ];
         for (order, menu, id, title, icon) in groups {
             let mut children = of(menu);
+            if menu == Menu::Workloads && !children.is_empty() {
+                children.insert(0, Child::page(WORKLOADS.into(), "Overview"));
+            }
             if menu == Menu::Network {
                 children.push(Child::page(FORWARDS.into(), FORWARDS_TITLE));
             }
@@ -621,17 +796,17 @@ impl ClusterPane {
     /// The kinds of the open group, above the list. A page without a group has no tabs.
     fn render_tabs(&self, cluster: &Cluster, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let page_of = |k: &Arc<Kind>| key(&k.api.group, &k.api.kind);
-        let menu = if self.page == FORWARDS { Menu::Network } else { cluster.kinds.iter().find(|k| page_of(k) == self.page)?.menu };
+        let menu = if self.page == FORWARDS { Menu::Network } else if self.page == WORKLOADS { Menu::Workloads } else { cluster.kinds.iter().find(|k| page_of(k) == self.page)?.menu };
         if matches!(menu, Menu::Top | Menu::Custom) {
             return None;
         }
         let p = pal(cx);
         let (active, line) = (p.layout_tabs_active_color, p.primary);
-        let tabs: Vec<_> = cluster
-            .kinds
-            .iter()
-            .filter(|k| k.menu == menu)
-            .map(|kind| (page_of(kind), SharedString::from(kind.title.to_string())))
+        let kinds = cluster.kinds.iter().filter(|k| k.menu == menu).map(|kind| (page_of(kind), SharedString::from(kind.title.to_string())));
+        let tabs: Vec<_> = (menu == Menu::Workloads)
+            .then(|| (WORKLOADS.into(), "Overview".into()))
+            .into_iter()
+            .chain(kinds)
             .chain((menu == Menu::Network).then(|| (FORWARDS.into(), FORWARDS_TITLE.into())))
             .map(|(page, title)| {
                 let current = page == self.page;
@@ -749,6 +924,9 @@ impl ClusterPane {
             if f.id == FORWARDS || f.title == FORWARDS_TITLE {
                 return Some(Child::page(FORWARDS.into(), f.title));
             }
+            if f.id == WORKLOADS {
+                return Some(Child::page(WORKLOADS.into(), f.title));
+            }
             let built_in = cluster.kinds.iter().find(|k| key(&k.api.group, &k.api.kind) == f.id || k.title == f.title);
             let custom = || cluster.custom.iter().find(|c| key(&c.api.group, &c.api.kind) == f.id);
             let api = built_in.map(|k| &k.api).or_else(|| custom().map(|c| &c.api))?;
@@ -855,9 +1033,11 @@ impl Render for ClusterPane {
                             .flex()
                             .flex_col()
                             .when(!self.dock.as_ref().is_some_and(|d| d.read(cx).is_full()), |el| {
-                                el.children(self.render_tabs(&cluster, cx)).child(match &self.list {
-                                    Some(list) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()),
-                                    None => div().flex_1().p(px(16.)).children(self.log.last().cloned()),
+                                el.children(self.render_tabs(&cluster, cx)).child(match (&self.list, &self.overview) {
+                                    (Some(list), _) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()),
+                                    (None, Some(Overview::Cluster(page))) => div().flex_1().min_h_0().child(page.clone()),
+                                    (None, Some(Overview::Workloads(page))) => div().flex_1().min_h_0().child(page.clone()),
+                                    (None, None) => div().flex_1().p(px(16.)).children(self.log.last().cloned()),
                                 })
                             })
                             .children(self.dock.clone()),

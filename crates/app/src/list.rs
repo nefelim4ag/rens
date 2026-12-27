@@ -13,7 +13,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use k8r_core::kinds::Column;
-use k8r_core::model::{Brick, Cell, ObjectRef, Row};
+use k8r_core::model::{Brick, Cell, Meter, ObjectRef, Row};
 use k8r_core::watch::Update;
 
 use crate::theme::{pal, tone};
@@ -58,6 +58,8 @@ pub struct ListView {
     /// Sits between the count and the search field.
     pub filters: Option<AnyView>,
     pub layout: Layout,
+    /// Only the head and at most this many rows: no title, no search, no marks and no menus.
+    pub compact: Option<usize>,
     selected: HashSet<Arc<str>>,
     open: Option<Arc<str>>,
     loaded: bool,
@@ -91,6 +93,7 @@ impl ListView {
             search,
             filters: None,
             layout,
+            compact: None,
             selected: HashSet::new(),
             open: None,
             loaded: false,
@@ -162,7 +165,13 @@ impl ListView {
             let order = if ascending { order } else { order.reverse() };
             order.then_with(|| a.uid.cmp(&b.uid))
         });
+        self.visible.truncate(self.compact.unwrap_or(usize::MAX));
         cx.notify();
+    }
+
+    /// How many rows are on the screen, and how many there are.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.visible.len(), self.rows.len())
     }
 
     fn sort_by(&mut self, column: usize, cx: &mut Context<Self>) {
@@ -173,9 +182,9 @@ impl ListView {
         self.refresh(cx);
     }
 
-    /// The first column has the name of the object and cannot be hidden.
+    /// The name of the object cannot be hidden.
     fn is_shown(&self, ix: usize) -> bool {
-        self.columns.get(ix).is_some_and(|c| ix == 0 || c.hidden == self.layout.toggled.iter().any(|id| *id == c.id))
+        self.columns.get(ix).is_some_and(|c| c.id == "name" || c.hidden == self.layout.toggled.iter().any(|id| *id == c.id))
     }
 
     fn toggle_column(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -233,7 +242,7 @@ impl ListView {
             move |mut menu, _, cx| {
                 let Some(list) = this.upgrade() else { return menu };
                 let list = list.read(cx);
-                for (ix, column) in list.columns.iter().enumerate().skip(1) {
+                for (ix, column) in list.columns.iter().enumerate().filter(|(_, c)| c.id != "name") {
                     let (this, id) = (this.clone(), column.id.to_string());
                     let title = if column.title.is_empty() { column.id.to_string() } else { column.title.to_string() };
                     menu = menu.item(PopupMenuItem::new(title).checked(list.is_shown(ix)).on_click(move |_, _, cx| {
@@ -260,17 +269,19 @@ impl ListView {
             .border_b_1()
             .border_color(p.border_faint_color)
             .text_color(color)
-            .child(
-                div()
-                    .id("select-all")
-                    .w(px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
-                    .child(ui::checkbox(self.all_selected(), color)),
-            )
+            .when(self.compact.is_none(), |el| {
+                el.child(
+                    div()
+                        .id("select-all")
+                        .w(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
+                        .child(ui::checkbox(self.all_selected(), color)),
+                )
+            })
             .children(self.columns.iter().enumerate().filter(|(ix, _)| self.is_shown(*ix)).map(|(ix, column)| {
                 let edges = self.edges.clone();
                 self.cell_box(column)
@@ -297,7 +308,7 @@ impl ListView {
                             .on_drag(Resize(ix), |_, _, _, cx| cx.new(|_| Empty)),
                     )
             }))
-            .child(div().flex_none().flex().items_center().child(self.render_columns_menu(cx)))
+            .when(self.compact.is_none(), |el| el.child(div().flex_none().flex().items_center().child(self.render_columns_menu(cx))))
     }
 
     fn render_row(&self, ix: usize, now: i64, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -326,9 +337,11 @@ impl ListView {
                     let event = if this.open.as_ref() == Some(&clicked.uid) { ListEvent::Close } else { ListEvent::Open(clicked.clone()) };
                     cx.emit(event);
                 }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |_, event: &MouseDownEvent, _, cx| cx.emit(ListEvent::Menu(pressed.clone(), event.position))))
+                .when(self.compact.is_none(), |el| {
+                    el.on_mouse_down(MouseButton::Right, cx.listener(move |_, event: &MouseDownEvent, _, cx| cx.emit(ListEvent::Menu(pressed.clone(), event.position))))
+                })
                 .when(open, |el| el.child(div().absolute().left_0().top_0().w(px(4.)).h_full().bg(p.primary)))
-                .child(
+                .when(self.compact.is_none(), |el| el.child(
                     div()
                         .id("select")
                         .w(px(32.))
@@ -343,7 +356,7 @@ impl ListView {
                             cx.notify();
                         }))
                         .child(ui::checkbox(checked, p.text_color_primary)),
-                )
+                ))
                 .children(
                     self.columns
                         .iter()
@@ -354,12 +367,13 @@ impl ListView {
                             let content = match (&*column.id, cell) {
                                 ("warning", Cell::Bool(true)) => div().text_color(p.color_warning).child(ui::material("warning_amber", ui::ICON_SMALLEST)).into_any_element(),
                                 ("warning", _) => Empty.into_any_element(),
+                                (id, Cell::Meter(meter)) => render_meter(id, meter, cx),
                                 _ => render_cell(ix, cell, now, cx),
                             };
                             self.cell_box(column).child(content)
                         }),
                 )
-                .child(
+                .when(self.compact.is_none(), |el| el.child(
                     div().flex_none().w(px(28.)).flex().items_center().justify_center().child(
                         // No tooltip here, because it would cover the menu.
                         div()
@@ -373,7 +387,7 @@ impl ListView {
                             }))
                             .test_support(),
                     ),
-                )
+                ))
                 .test_support(),
         )
     }
@@ -427,6 +441,7 @@ pub fn render_cell<V: EventEmitter<ListEvent>>(ix: usize, cell: &Cell, now: i64,
     let p = pal(cx);
     match cell {
         Cell::Empty => Empty.into_any_element(),
+        Cell::Meter(meter) => div().truncate().child(SharedString::from(meter.text.to_string())).into_any_element(),
         Cell::Text(text) | Cell::Number(_, text) => div().truncate().child(SharedString::from(text.clone())).into_any_element(),
         Cell::Namespace(name) => {
             let target = name.clone();
@@ -463,6 +478,41 @@ pub fn render_cell<V: EventEmitter<ListEvent>>(ix: usize, cell: &Cell, now: i64,
     }
 }
 
+/// A bar of what is in use, with what is asked for behind it, over the text.
+fn render_meter(id: &str, meter: &Meter, cx: &App) -> AnyElement {
+    let p = pal(cx);
+    let color = match id {
+        "cpu" => p.blue,
+        "memory" => p.magenta,
+        "disk" => p.golden,
+        _ => p.primary,
+    };
+    let part = |value: f64| relative((value / meter.max).clamp(0., 1.) as f32);
+    let bar = (meter.max > 0. && (meter.used.is_some() || meter.asked.is_some_and(|a| a > 0.))).then(|| {
+        div()
+            .relative()
+            .w_full()
+            .h(px(5.))
+            .rounded(px(2.))
+            .bg(p.line_progress_background)
+            .children(meter.asked.map(|v| div().absolute().h_full().rounded(px(2.)).bg(color.opacity(0.5)).w(part(v))))
+            .child(div().absolute().h_full().rounded(px(2.)).bg(color).w(part(meter.used.unwrap_or_default())))
+    });
+    let text = if meter.text.is_empty() { "N/A".into() } else { SharedString::from(meter.text.to_string()) };
+    let tip = SharedString::from(meter.tip.to_string());
+    div()
+        .id(SharedString::from(format!("meter-{id}")))
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(4.))
+        .children(bar)
+        .child(div().text_size(px(12.)).line_height(px(12.)).whitespace_nowrap().child(text))
+        .when(!tip.is_empty(), |el| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
+        .into_any_element()
+}
+
 pub fn brick(brick: &Brick, cx: &App) -> Div {
     let color = tone(brick.tone, cx);
     div().size(px(8.)).rounded(px(2.)).map(|el| if brick.filled { el.bg(color) } else { el.border_1().border_color(color) })
@@ -494,7 +544,7 @@ impl Render for ListView {
                 this.resize(column, event.event.position.x, cx);
             }))
             .on_drop(cx.listener(|_, _: &Resize, _, cx| cx.emit(ListEvent::Layout)))
-            .child(
+            .when(self.compact.is_none(), |el| el.child(
                 div()
                     .flex()
                     .flex_none()
@@ -505,7 +555,7 @@ impl Render for ListView {
                     .child(div().flex_1().text_center().child(self.render_info()))
                     .children(self.filters.clone())
                     .child(div().w(px(220.)).child(Input::new(&self.search).cleanable(true).suffix(ui::material("search", ui::ICON_SMALLEST)))),
-            )
+            ))
             .child(self.render_head(cx))
             // An error does not hide the rows that are already here.
             .children(note.map(|(text, color)| div().flex_none().p(px(16.)).text_center().text_color(color).child(text)))

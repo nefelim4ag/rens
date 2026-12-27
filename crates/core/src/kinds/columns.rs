@@ -127,7 +127,7 @@ pub const EVENTS: &[Column] = &[
     col("object", "Involved Object", 3.),
     col("source", "Source", 1.5).fixed_order(),
     col("count", "Count", 0.4).right(),
-    col("last-seen", "Last Seen", 0.4),
+    col("last-seen", "Last Seen", 0.7),
 ];
 pub const NAMESPACES: &[Column] = &[
     col("name", "Name", 2.),
@@ -183,9 +183,9 @@ pub const SERVICES: &[Column] = &[
 ];
 pub const NODES: &[Column] = &[
     col("name", "Name", 2.),
-    col("cpu", "CPU", 0.6).right(),
-    col("memory", "Memory", 0.6).right(),
-    col("disk", "Disk", 0.6).right(),
+    col("cpu", "CPU", 1.).right(),
+    col("memory", "Memory", 1.2).right(),
+    col("disk", "Disk", 1.).right(),
     col("pods", "Pods", 0.6).right().hidden(),
     col("instanceType", "Instance Type", 0.8).hidden(),
     col("nodeGroup", "Node Group", 1.2).hidden(),

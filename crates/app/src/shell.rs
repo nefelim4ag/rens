@@ -18,6 +18,7 @@ use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem};
 use crate::cluster::{ClusterPane, PageLeft, display_name};
 use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
+use crate::overview::OpenSettings;
 use crate::store::store;
 use crate::theme::pal;
 use crate::ui;
@@ -117,7 +118,7 @@ impl Shell {
                     if let Page::Cluster(id) = &this.page
                         && let Some(pane) = this.clusters.get(id)
                     {
-                        pane.update(cx, |pane, cx| pane.tick(cx));
+                        pane.update(cx, |pane, cx| pane.tick(window, cx));
                     }
                 });
                 if ticked.is_err() {
@@ -172,6 +173,8 @@ impl Shell {
                 this.forward.clear();
                 cx.notify();
             }));
+            let own = id.clone();
+            self._subscriptions.push(cx.subscribe_in(&pane, window, move |this, _, _: &OpenSettings, window, cx| this.go(Page::Settings(own.clone()), window, cx)));
             self.clusters.insert(id, pane);
         }
         true

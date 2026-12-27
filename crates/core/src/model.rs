@@ -54,6 +54,19 @@ pub enum Cell {
     Tags(Box<[(Arc<str>, Tone)]>),
     Bricks(Box<[Brick]>),
     Link(Arc<str>, Box<ObjectRef>),
+    Meter(Box<Meter>),
+}
+
+/// A used part of a whole, drawn as a bar over a text.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Meter {
+    /// Read from the object. The other fields come later, from metrics.
+    pub allocatable: f64,
+    pub used: Option<f64>,
+    pub asked: Option<f64>,
+    pub max: f64,
+    pub text: Box<str>,
+    pub tip: Box<str>,
 }
 
 impl Cell {
@@ -72,6 +85,7 @@ impl Cell {
             Self::Empty | Self::Age(_) | Self::Bricks(_) => String::new(),
             Self::Bool(value) => if *value { "True" } else { "False" }.into(),
             Self::Text(t) | Self::Namespace(t) | Self::Number(_, t) | Self::Status(t, _) | Self::Link(t, _) => t.to_string(),
+            Self::Meter(meter) => meter.text.to_string(),
             Self::Tags(tags) => tags.iter().map(|(t, _)| &**t).collect::<Vec<_>>().join(", "),
         }
     }
@@ -79,6 +93,7 @@ impl Cell {
     pub fn compare(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Number(a, _), Self::Number(b, _)) => a.total_cmp(b),
+            (Self::Meter(a), Self::Meter(b)) => a.used.unwrap_or(-1.).total_cmp(&b.used.unwrap_or(-1.)),
             // An older object has the greater age.
             (Self::Age(a), Self::Age(b)) => b.cmp(a),
             (Self::Bricks(a), Self::Bricks(b)) => a.len().cmp(&b.len()),

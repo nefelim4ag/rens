@@ -72,6 +72,8 @@ pub enum Detail {
     /// A field of a Secret. It stays base64 until the user opens it.
     SecretValue { key: String, base64: String },
     Related(Related),
+    /// Charts over time.
+    Metrics(Metrics),
     /// Collapsed until the user opens it. The first field is the text beside the switch.
     Fold(String, Vec<Detail>),
 }
@@ -173,12 +175,15 @@ fn common(object: &Value) -> Vec<Detail> {
 
 /// Everything the panel shows for an object, from top to bottom.
 pub fn of(object: &Value) -> Vec<Detail> {
-    let mut out = common(object);
+    let mut out: Vec<_> = metrics::of(object).into_iter().collect();
+    out.extend(common(object));
     out.extend(kinds::of(object));
     out
 }
 
 mod kinds;
+pub mod metrics;
 pub use kinds::query;
+pub use metrics::Metrics;
 #[cfg(test)]
 mod tests;

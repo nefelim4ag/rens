@@ -1,6 +1,7 @@
 //! Follows lists and single objects of a cluster. A list keeps rows and drops the objects.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,13 +102,73 @@ pub struct Query {
     pub fields: String,
 }
 
-pub enum Update {
+/// What is kept of an object of a list.
+pub trait Item: Send + Sync + 'static {
+    fn uid(&self) -> &Arc<str>;
+    fn namespace(&self) -> Option<&Arc<str>>;
+}
+
+impl Item for Row {
+    fn uid(&self) -> &Arc<str> {
+        &self.uid
+    }
+
+    fn namespace(&self) -> Option<&Arc<str>> {
+        self.namespace.as_ref()
+    }
+}
+
+pub enum Update<T = Row> {
     /// All rows of one namespace, or of the whole cluster.
-    Reset(Option<Arc<str>>, Vec<Arc<Row>>),
+    Reset(Option<Arc<str>>, Vec<Arc<T>>),
     /// Changed rows, then the uids of the deleted ones.
-    Change(Vec<Arc<Row>>, Vec<Arc<str>>),
+    Change(Vec<Arc<T>>, Vec<Arc<str>>),
     /// The watcher tries again by itself.
     Failed(String),
+}
+
+/// The state of a list after its updates.
+pub struct Items<T>(HashMap<Arc<str>, Arc<T>>);
+
+impl<T> Default for Items<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T: Item> Items<T> {
+    /// A failed update changes nothing and gives its text back.
+    pub fn apply(&mut self, update: Update<T>) -> Result<(), String> {
+        let (rows, deleted) = match update {
+            Update::Reset(scope, rows) => {
+                self.0.retain(|_, row| scope.is_some() && row.namespace() != scope.as_ref());
+                (rows, Vec::new())
+            }
+            Update::Change(rows, deleted) => (rows, deleted),
+            Update::Failed(text) => return Err(text),
+        };
+        for uid in deleted {
+            self.0.remove(&uid);
+        }
+        self.0.extend(rows.into_iter().map(|row| (row.uid().clone(), row)));
+        Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<T>> {
+        self.0.values()
+    }
+
+    pub fn get(&self, uid: &str) -> Option<&Arc<T>> {
+        self.0.get(uid)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Stops its watcher when it is dropped.
@@ -147,6 +208,12 @@ fn events(client: &Client, kind: &Kind, query: &Query, namespace: Option<&str>) 
 }
 
 pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Update> {
+    let row = kind.clone();
+    follow(client, kind, query, move |object| row.row(object))
+}
+
+/// A list that keeps what `project` makes of each object.
+pub fn follow<T: Item>(client: Client, kind: Arc<Kind>, query: Query, project: impl Fn(&Value) -> T + Send + 'static) -> Subscription<Update<T>> {
     subscribe(|mut out| async move {
         let whole = !kind.namespaced || query.namespaces.is_empty();
         let per_namespace = |names: &[String]| {
@@ -159,8 +226,8 @@ pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Updat
         };
         let mut first = true;
         // Rows of a namespace whose list is not complete yet.
-        let mut lists: Vec<(Scope, Vec<Arc<Row>>)> = Vec::new();
-        let (mut changed, mut deleted) = (Vec::<Arc<Row>>::new(), Vec::<Arc<str>>::new());
+        let mut lists: Vec<(Scope, Vec<Arc<T>>)> = Vec::new();
+        let (mut changed, mut deleted) = (Vec::<Arc<T>>::new(), Vec::<Arc<str>>::new());
         loop {
             let next = if changed.is_empty() && deleted.is_empty() {
                 stream.next().await
@@ -189,7 +256,7 @@ pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Updat
                 }
                 Ok(Event::InitApply(object)) => {
                     if let Some((_, rows)) = lists.iter_mut().find(|(s, _)| *s == scope) {
-                        rows.push(Arc::new(kind.row(&object.value)));
+                        rows.push(Arc::new(project(&object.value)));
                     }
                     continue;
                 }
@@ -198,15 +265,15 @@ pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Updat
                     Update::Reset(scope, rows)
                 }
                 Ok(Event::Apply(object)) => {
-                    let row = Arc::new(kind.row(&object.value));
-                    changed.retain(|r| r.uid != row.uid);
-                    deleted.retain(|uid| *uid != row.uid);
+                    let row = Arc::new(project(&object.value));
+                    changed.retain(|r| r.uid() != row.uid());
+                    deleted.retain(|uid| uid != row.uid());
                     changed.push(row);
                     continue;
                 }
                 Ok(Event::Delete(object)) => {
                     let uid: Arc<str> = object.value.str("/metadata/uid").into();
-                    changed.retain(|r| r.uid != uid);
+                    changed.retain(|r| *r.uid() != uid);
                     deleted.push(uid);
                     continue;
                 }

@@ -48,6 +48,10 @@ pub fn quantity(text: &str) -> Option<f64> {
 
 /// `1.5GiB`
 pub fn bytes(value: f64) -> String {
+    bytes_with(value, 1)
+}
+
+pub fn bytes_with(value: f64, digits: usize) -> String {
     if value < 1024. {
         return format!("{value:.0}B");
     }
@@ -60,7 +64,7 @@ pub fn bytes(value: f64) -> String {
         value /= 1024.;
         unit = next;
     }
-    format!("{value:.1}{unit}")
+    format!("{value:.digits$}{unit}")
 }
 
 /// `2026-10-24T19:09:05+02:00` in the time zone of the system.

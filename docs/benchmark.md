@@ -75,3 +75,17 @@ With 55 real index files (64,758 versions, 837 charts, all repositories offline)
 The peak was 211 MB before the number of files that are read at the same time was limited to 3.
 
 A separate program read 55 real index files with 64,758 versions one after another. It took 1.6 s, and the slowest file took 0.58 s.
+
+# M5 measurements
+
+Release build with the UI driver, the same machine and the same kind cluster with 30 pods. Date: 2026-12-27.
+One run visits the pages one after another.
+
+| State | Footprint | CPU time from the start |
+|---|---|---|
+| Pod list, 20 s | 89 MB | 0.59 s |
+| Panel of a node with charts and its pods | 92 MB | 1.04 s |
+| Cluster overview with charts | 92 MB | 1.39 s |
+
+`k8r.app` has 33 MB and `k8r.dmg` has 15 MB. Freelens 2.2.0 has 587 MB on the disk.
+The memory of Freelens on the same cluster is still not measured.

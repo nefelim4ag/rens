@@ -224,7 +224,7 @@
 - [x] Sidebar menu order
 - [~] Start-up. Файл входа пишется и удаляется в тесте. Вход в систему не проверен
 - [x] Locale Timezone
-- [~] Font family. Со своим шрифтом внутри k8r только RobotoMono, остальные берутся из системы
+- [~] Font family. Внутри k8r только RobotoMono, остальные берутся из системы. Короткое имя тоже подходит: `Liberation` находит Liberation Mono, `FiraCode` находит FiraCode Nerd Font. Неизвестное имя даёт RobotoMono
 - [x] Font size
 - [~] Line numbers. Только On и Off: Relative и Interval в редакторе GPUI Kit нет
 - [~] Minimap. Нет: в редакторе GPUI Kit её нет

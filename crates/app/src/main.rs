@@ -97,6 +97,9 @@ fn open_main(cx: &mut App) {
 }
 
 fn main() {
+    // macOS makes the strokes of light text thicker. Freelens turns that off, and so does this setting of the app.
+    #[cfg(target_os = "macos")]
+    objc2_foundation::NSUserDefaults::standardUserDefaults().setInteger_forKey(0, objc2_foundation::ns_string!("AppleFontSmoothing"));
     let app = gpui_kit::application().with_assets(Assets);
     // On macOS the app goes on without a window. A click on its icon opens one again.
     app.on_reopen(|cx| {

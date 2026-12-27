@@ -668,7 +668,8 @@ impl Render for LogView {
                 if wrap {
                     el.child(rows)
                 } else {
-                    el.overflow_x_scroll().track_scroll(&self.across).child(div().h_full().min_w_full().w(advance * columns as f32 + px(32.)).child(rows))
+                    // Without the restriction the wheel moves the lines to the right first, because this area has no vertical scroll.
+                    el.overflow_x_scroll().restrict_scroll_to_axis().track_scroll(&self.across).child(div().h_full().min_w_full().w(advance * columns as f32 + px(32.)).child(rows))
                 }
             });
         div()

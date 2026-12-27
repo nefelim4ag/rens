@@ -15,6 +15,16 @@ use crate::ui::{self, px};
 /// The font of the editors and of the terminal, if the settings name no other one.
 pub const MONO: &str = "RobotoMono Nerd Font";
 
+/// The installed font for a name from the settings. Freelens has short names, such as `RobotoMono`.
+/// GPUI takes a font with characters of different widths when it does not know the name.
+pub fn mono(name: &str, cx: &App) -> SharedString {
+    let system = cx.text_system();
+    let missing = system.resolve_font(&font("k8r: no such font"));
+    let names = [name.to_owned(), format!("{name} Nerd Font"), format!("{name} Mono")];
+    let found = names.into_iter().find(|n| !name.is_empty() && system.resolve_font(&font(n.clone())) != missing);
+    found.map_or_else(|| MONO.into(), Into::into)
+}
+
 pub struct ActiveTheme {
     colors: Rc<Palette<Hsla>>,
     pub terminal: TerminalPalette<Hsla>,
@@ -79,9 +89,10 @@ fn apply(theme: Theme, preferences: &Preferences, cx: &mut App) {
     KitTheme::change(mode, None, cx);
     let (editor_bg, editor_fg) = (hsla(theme.editor_background), hsla(theme.editor_foreground));
     let p = theme.colors.map(hsla);
+    let family = mono(&editor.font_family, cx);
     KitTheme::update(cx, |kit| {
         kit.font_family = "Roboto".into();
-        kit.mono_font_family = if editor.font_family.is_empty() { MONO.into() } else { editor.font_family.into() };
+        kit.mono_font_family = family;
         kit.font_size = px(14.);
         kit.mono_font_size = px(editor.font_size.clamp(6., 60.));
         kit.radius = px(3.);

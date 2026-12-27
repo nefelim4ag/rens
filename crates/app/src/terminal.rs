@@ -27,7 +27,7 @@ use k8r_core::shell_env::Env;
 use k8r_core::theme::TerminalPalette;
 
 use crate::store::store;
-use crate::theme::{ActiveTheme, MONO};
+use crate::theme::{self, ActiveTheme};
 use crate::ui::px;
 
 /// The history of xterm.js in Freelens is as long.
@@ -382,7 +382,7 @@ impl Render for Terminal {
         let palette = cx.global::<ActiveTheme>().terminal.clone();
         let (term, sender, shared) = (self.term.clone(), self.sender.clone(), self.size.clone());
         let config = &store(cx).read(cx).state.preferences.terminal_config;
-        let family = SharedString::from(if config.font_family.is_empty() { MONO.to_owned() } else { config.font_family.clone() });
+        let family = theme::mono(&config.font_family, cx);
         let font_size = px(config.font_size.clamp(6., 60.));
         let focused = self.focus.is_focused(window) && !self.ended;
         let background = palette.background;

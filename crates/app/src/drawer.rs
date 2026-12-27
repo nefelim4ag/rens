@@ -50,12 +50,12 @@ struct Field {
 
 /// The value that the text of the user started from. It stays while the text is different, because saving compares it with the cluster.
 struct Seen {
-    /// The object that has the value. It is empty after the object was deleted.
+    /// The object that has the value.
     uid: String,
     /// `None` when the cluster does not have the key.
     saved: Option<String>,
-    /// The text on its way to the cluster.
-    sent: Option<String>,
+    /// The text on its way to the cluster, and whether the watcher has brought it. Nothing replaces the text of the user before the answer.
+    sent: Option<(String, bool)>,
     question: Option<Question>,
 }
 
@@ -73,36 +73,35 @@ impl Seen {
     fn update(&mut self, uid: &str, now: Option<String>, text: &str) -> bool {
         let is_other = self.uid != uid;
         if is_other {
-            self.leave();
+            self.uid = uid.to_owned();
+            self.sent = None;
         }
-        let is_edited = self.saved.as_deref() != Some(text) && now.as_deref() != Some(text);
         let old = self.question.take();
+        let is_edited = now.as_deref() != Some(text) && (self.sent.is_some() || self.saved.as_deref() != Some(text));
+        let is_sent = self.sent.as_ref().is_some_and(|(sent, _)| now.as_ref() == Some(sent));
         if is_edited {
             let is_new_object = is_other || old.as_ref().is_some_and(|q| q.is_new_object);
             let is_shown = !is_other && old.is_some_and(|q| q.is_shown);
-            self.question = (is_new_object || now != self.saved).then_some(Question { now, is_new_object, is_shown });
-        } else {
+            // The old value can also come back after the sent one.
+            let is_newer = !is_sent && (now != self.saved || self.sent.as_ref().is_some_and(|(_, is_brought)| *is_brought));
+            self.question = (is_new_object || is_newer).then_some(Question { now, is_new_object, is_shown });
+        } else if !is_sent {
             self.saved = now;
         }
-        self.uid = uid.to_owned();
+        if let Some((_, is_brought)) = &mut self.sent {
+            *is_brought |= is_sent;
+        }
         is_edited
     }
 
-    /// The object is deleted. A text on its way can be saved there, but it is lost with the object. So it is a text of the user again.
-    fn leave(&mut self) {
-        self.uid.clear();
-        if self.sent.take().is_some() {
-            self.saved = None;
-        }
-    }
-
-    /// The answer to a save that started from `seen`. The watcher can have brought the sent text, and even a later value, before this.
+    /// The answer to a save that started from `seen`.
     fn done(&mut self, seen: &Option<String>, is_saved: bool) {
-        if let Some(sent) = self.sent.take()
+        // With a question the cluster has a later value already.
+        if let Some((sent, _)) = self.sent.take()
             && is_saved
             && self.saved == *seen
+            && self.question.is_none()
         {
-            self.question.take_if(|q| q.now.as_ref() == Some(&sent));
             self.saved = Some(sent);
         }
     }
@@ -236,7 +235,8 @@ impl Drawer {
             // The last known state stays on the screen.
             Ok(None) => {
                 self.uid.clear();
-                self.fields.values_mut().for_each(|field| field.value.leave());
+                // A text on its way is lost with the object. So it stays a change of the user.
+                self.fields.values_mut().for_each(|field| field.value.sent = None);
                 self.note = Some(format!("{} {} does not exist now.", self.target.kind, self.target.name).into());
             }
             Err(error) => self.note = Some(error.into()),
@@ -389,7 +389,7 @@ impl Drawer {
         cx.notify();
         for (key, _, text) in &values {
             if let Some(field) = self.fields.get_mut(key) {
-                field.value.sent = Some(text.clone());
+                field.value.sent = Some((text.clone(), false));
             }
         }
         let (sent, uid) = (values.clone(), self.uid.clone());
@@ -590,7 +590,7 @@ impl Drawer {
         for (ix, detail) in list.iter().enumerate() {
             out.push(self.render_detail(detail, format!("{path}/{ix}"), now, cx));
             if last_value == Some(ix) {
-                let changed = !self.saving && !self.changed_fields(cx).is_empty();
+                let changed = !self.saving && !self.uid.is_empty() && !self.changed_fields(cx).is_empty();
                 let save = Button::new("save-values").primary().label("Save").disabled(!changed).on_click(cx.listener(|this, _, window, cx| this.save_fields(window, cx)));
                 out.push(div().flex().py(px(8.)).child(save).into_any_element());
             }
@@ -1153,6 +1153,10 @@ mod tests {
         Some(text.to_owned())
     }
 
+    fn sent(text: &str) -> Option<(String, bool)> {
+        Some((text.to_owned(), false))
+    }
+
     #[test]
     fn a_newer_value_does_not_hide_a_conflict() {
         let mut value = new();
@@ -1169,23 +1173,17 @@ mod tests {
         value.update("1", some("b"), "mine");
 
         // The watcher brings the saved value before the answer, while the user types more.
-        value.sent = some("mine");
+        value.sent = sent("mine");
         assert!(value.update("1", some("mine"), "mine more"));
         value.done(&some("b"), true);
         assert_eq!(seen(&value), (Some("mine"), None));
-        // It also brings a later change of somebody else before the answer.
-        value.sent = some("sent");
-        assert!(!value.update("1", some("sent"), "sent"));
-        assert!(!value.update("1", some("other"), "sent"));
-        value.done(&some("mine"), true);
-        assert_eq!(seen(&value), (Some("other"), None));
-        // The answer comes before the watcher. After an error the text is still a change.
-        value.sent = some("mine");
-        value.done(&some("other"), false);
-        assert_eq!(seen(&value), (Some("other"), None));
-        value.sent = some("mine");
-        value.done(&some("other"), true);
+        // After an error the text is still a change.
+        value.sent = sent("more");
+        value.done(&some("mine"), false);
         assert_eq!(seen(&value), (Some("mine"), None));
+        value.sent = sent("more");
+        value.done(&some("mine"), true);
+        assert_eq!(seen(&value), (Some("more"), None));
     }
 
     #[test]
@@ -1201,31 +1199,55 @@ mod tests {
         let mut value = new();
         assert!(!value.update("2", some("b"), "a"));
         assert_eq!(seen(&value), (Some("b"), None));
-        value.leave();
-        assert!(!value.update("3", some("c"), "b"));
-        assert_eq!(seen(&value), (Some("c"), None));
     }
 
     #[test]
-    fn a_text_stays_when_its_object_is_deleted_during_a_save() {
-        // The watcher can bring the saved text before the end of the object. It can also miss the time without an object.
-        for (is_brought, is_noticed) in [(false, false), (false, true), (true, false), (true, true)] {
+    fn a_text_stays_until_the_answer_to_its_save() {
+        // Each order of five events: the watcher brings a value or no key, the object is deleted, another one has the name, the answer comes.
+        const EVENTS: [&str; 7] = ["mine", "a", "other", "no key", "deleted", "new object", "answer"];
+        for mut number in 0..7_usize.pow(5) {
             let mut value = new();
-            value.sent = some("mine");
-            if is_brought {
-                assert!(!value.update("1", some("mine"), "mine"));
+            value.sent = sent("mine");
+            let (mut text, mut now, mut uid) = (some("mine"), some("a"), 1);
+            let (mut is_waiting, mut is_brought, mut is_deleted, mut order) = (true, false, false, Vec::new());
+            for _ in 0..5 {
+                let event = EVENTS[number % 7];
+                number /= 7;
+                // A deleted object has no more values, and the text was sent only to the first object.
+                if is_deleted && !matches!(event, "new object" | "answer") || uid > 1 && event == "mine" {
+                    continue;
+                }
+                order.push(event);
+                match event {
+                    "deleted" => {
+                        value.sent = None;
+                        is_deleted = true;
+                    }
+                    "answer" => {
+                        value.done(&some("a"), true);
+                        is_waiting = false;
+                    }
+                    _ => {
+                        now = match event {
+                            "no key" => None,
+                            "new object" => some("a"),
+                            value => some(value),
+                        };
+                        uid += usize::from(event == "new object");
+                        is_brought |= event == "mine";
+                        is_deleted = false;
+                        // The panel removes the field of a key that is gone.
+                        let Some(mine) = &text else { break };
+                        if !value.update(&uid.to_string(), now.clone(), mine) {
+                            text = now.clone();
+                        }
+                    }
+                }
+                assert!(!is_waiting || text == some("mine"), "{order:?}");
+                // A text that looks saved is in the cluster.
+                let is_clean = value.saved == text && value.question.is_none();
+                assert!(is_waiting || !is_brought || !is_clean || text == now, "{order:?}");
             }
-            if is_noticed {
-                value.leave();
-                value.done(&some("a"), true);
-                assert_ne!(value.saved, some("mine"));
-            }
-            assert!(value.update("2", some("a"), "mine"));
-            assert_eq!(value.question.as_ref().map(|q| (q.now.clone(), q.is_new_object)), Some((some("a"), true)));
-            // The user keeps the text, and then the old answer comes.
-            value.saved = value.question.take().unwrap().now;
-            value.done(&some("a"), true);
-            assert_eq!(seen(&value), (Some("a"), None));
         }
     }
 

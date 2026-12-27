@@ -64,9 +64,12 @@ pub fn changes(first: &Value, current: &Value) -> Result<Option<Save>> {
         }
     }
     if current.str("/kind") == "Pod" {
+        if patch.0.iter().any(|op| is_resource_path(op) && op.path().to_string().contains("/resources/claims")) {
+            return Err(Error::Invalid("Kubernetes cannot change the resource claims of a pod. Create a new pod for that.".into()));
+        }
         let resources = patch.0.iter().filter(|op| is_resource_path(op)).count();
         if resources == patch.0.len() {
-            return Ok(Some(Save::Resize(resize(current))));
+            return Ok(Some(Save::Resize(resize(first, current))));
         }
         if resources > 0 {
             return Err(Error::Invalid(
@@ -132,8 +135,8 @@ pub fn excerpt(object: &Value, places: &[Vec<String>]) -> Value {
     places.iter().map(|keys| (keys.join("."), keys.iter().try_fold(object, |v, key| v.get(key)).cloned().unwrap_or_default())).collect::<serde_json::Map<_, _>>().into()
 }
 
-/// Puts what the user changed in `first` into `now`. Items of a list are the same when they have the same name.
-/// The second value names the places where the cluster has another change, and the one of the user replaces it.
+/// Puts what the user changed in `first` into `now`. The second value names the places where the cluster has another change,
+/// and the one of the user replaces it.
 pub fn merge(first: &Value, now: &Value, current: &Value) -> (Value, Vec<String>) {
     let mut lost = Vec::new();
     let out = join([Some(first), Some(now), Some(current)], &mut Vec::new(), &mut lost);
@@ -148,25 +151,35 @@ fn join([first, now, current]: [Option<&Value>; 3], place: &mut Vec<String>, los
     if now == first {
         return current.cloned();
     }
-    let mut inner = |key: &str, values| {
-        place.push(key.to_owned());
-        let value = join(values, place, lost);
-        place.pop();
-        value
-    };
     match (first, now, current) {
+        (_, Some(now), Some(current)) if is_one_choice(place, first, now, current) => {}
         (None | Some(Value::Object(_)), Some(Value::Object(now)), Some(Value::Object(current))) => {
-            let added = current.keys().filter(|key| !now.contains_key(*key));
-            let fields = now.keys().chain(added).filter_map(|key| Some((key.clone(), inner(key, [first.and_then(|v| v.get(key)), now.get(key), current.get(key)])?)));
-            return Some(Value::Object(fields.collect()));
+            let mut out = serde_json::Map::new();
+            for key in now.keys().chain(current.keys().filter(|key| !now.contains_key(*key))) {
+                place.push(key.clone());
+                if let Some(value) = join([first.and_then(|v| v.get(key)), now.get(key), current.get(key)], place, lost) {
+                    out.insert(key.clone(), value);
+                }
+                place.pop();
+            }
+            return Some(out.into());
         }
         (None | Some(Value::Array(_)), Some(Value::Array(now)), Some(Value::Array(current))) => {
             let first = first.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-            if let (Some(old), Some(theirs), Some(own)) = (names(first), names(now), names(current)) {
-                let find = |list: &[&str], name: &str| list.iter().position(|n| *n == name);
-                let items = order(&old, &theirs, &own).into_iter();
-                let items = items.filter_map(|name| inner(name, [find(&old, name).and_then(|ix| first.get(ix)), find(&theirs, name).and_then(|ix| now.get(ix)), find(&own, name).and_then(|ix| current.get(ix))]));
-                return Some(Value::Array(items.collect()));
+            if let [Some(old), Some(theirs), Some(own)] = [first, now, current].map(|list| ids(place, list)) {
+                let find = |ids: &[String], id: &String| ids.iter().position(|i| i == id);
+                let (all, is_clash) = order(&old, &theirs, &own);
+                let mut out = Vec::new();
+                for id in all {
+                    place.push(id.clone());
+                    let item = [find(&old, &id).and_then(|ix| first.get(ix)), find(&theirs, &id).and_then(|ix| now.get(ix)), find(&own, &id).and_then(|ix| current.get(ix))];
+                    out.extend(join(item, place, lost));
+                    place.pop();
+                }
+                if is_clash {
+                    lost.push(format!("{} (the order)", place.join(".")));
+                }
+                return Some(out.into());
             }
         }
         _ => {}
@@ -175,29 +188,56 @@ fn join([first, now, current]: [Option<&Value>; 3], place: &mut Vec<String>, los
     current.cloned()
 }
 
-/// The names of all items, when each item has one of its own.
-fn names(list: &[Value]) -> Option<Vec<&str>> {
-    let names: Vec<_> = list.iter().map(|item| item.get("name").and_then(Value::as_str)).collect::<Option<_>>()?;
-    let unique: std::collections::HashSet<_> = names.iter().collect();
-    (unique.len() == names.len()).then_some(names)
+/// The API accepts only one of several fields here, or two people made the same new thing. A mix of both would be wrong.
+fn is_one_choice(place: &[String], first: Option<&Value>, now: &Value, current: &Value) -> bool {
+    const CHOICES: [&str; 8] = ["livenessProbe", "readinessProbe", "startupProbe", "postStart", "preStop", "valueFrom", "strategy", "updateStrategy"];
+    let is_item_of = |lists: &[&str]| place.iter().rev().nth(1).is_some_and(|list| lists.contains(&list.as_str()));
+    // Labels, annotations and data have independent keys, also when both people add the first one.
+    let is_texts = |v: &Value| v.as_object().is_some_and(|v| v.values().all(Value::is_string));
+    let is_new = first.is_none() && !now.is_array() && !(is_texts(now) && is_texts(current));
+    place.last().is_some_and(|last| CHOICES.contains(&last.as_str())) || is_item_of(&["env", "volumes"]) || is_new || first.is_none() && is_item_of(LISTS)
 }
 
-/// All names of the two new lists. The order of init containers and of variables has a meaning, so a new item stays behind the one before it.
-fn order<'a>(old: &[&'a str], theirs: &[&'a str], own: &[&'a str]) -> Vec<&'a str> {
-    let is_moved = !own.iter().filter(|n| old.contains(n)).eq(old.iter().filter(|n| own.contains(n)));
+/// The lists whose items have an identity. Another list is one value.
+const LISTS: &[&str] = &["containers", "initContainers", "ephemeralContainers", "volumes", "env", "imagePullSecrets", "volumeMounts", "volumeDevices", "ports"];
+
+/// What makes each item of a list different from the others, as in the API of Kubernetes. `None` when an item has nothing or two have the same.
+fn ids(place: &[String], list: &[Value]) -> Option<Vec<String>> {
+    let field = place.last().map(String::as_str).filter(|field| LISTS.contains(field))?;
+    let text = |item: &Value, key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
+    let id = |item: &Value| match field {
+        "volumeMounts" => text(item, "mountPath"),
+        "volumeDevices" => text(item, "devicePath"),
+        "ports" => {
+            // The one of a container, or of a service.
+            let port = item.get("containerPort").or_else(|| item.get("port"))?;
+            Some(format!("{port}/{}", text(item, "protocol").unwrap_or_else(|| "TCP".into())))
+        }
+        _ => text(item, "name"),
+    };
+    let ids: Vec<_> = list.iter().map(id).collect::<Option<_>>()?;
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    (unique.len() == ids.len()).then_some(ids)
+}
+
+/// All items of the two new lists, and whether both people changed the order in different ways. Then the order of the user stays.
+/// The order of init containers and of variables has a meaning, so a new item stays behind the one before it.
+fn order(old: &[String], theirs: &[String], own: &[String]) -> (Vec<String>, bool) {
+    let same_order = |a: &[String], b: &[String]| a.iter().filter(|id| b.contains(id)).eq(b.iter().filter(|id| a.contains(id)));
+    let is_moved = !same_order(own, old);
     let (base, extra) = if is_moved { (own, theirs) } else { (theirs, own) };
     let mut out = base.to_vec();
     let mut place = 0;
-    for name in extra {
-        match out.iter().position(|n| n == name) {
+    for id in extra {
+        match out.iter().position(|i| i == id) {
             Some(ix) => place = ix + 1,
             None => {
-                out.insert(place, name);
+                out.insert(place, id.clone());
                 place += 1;
             }
         }
     }
-    out
+    (out, is_moved && !same_order(theirs, old) && !same_order(theirs, own))
 }
 
 /// `now` has everything that `save` changes in `first`. A normal form that only the server knows can look like a difference.
@@ -210,10 +250,22 @@ pub fn is_saved(first: &Value, now: &Value, save: &Save) -> bool {
                 && places(patch, first).iter().all(|keys| has(&get(first, keys).iter().collect::<Vec<_>>(), get(now, keys).as_ref(), get(&current, keys).as_ref()))
         }
         Save::Resize(value) => {
-            let resources = |item: &Value| item.get("resources").filter(|r| r.as_object().is_none_or(|r| !r.is_empty())).cloned();
-            let same = |path| value.list(path).iter().all(|own| now.list(path).iter().any(|n| n.at("/name") == own.at("/name") && resources(n) == resources(own)));
-            same("/spec/containers") && same("/spec/initContainers") && (!value.has("/spec/resources") || value.at("/spec/resources") == now.at("/spec/resources"))
+            let same = |path| value.list(path).iter().all(|own| now.list(path).iter().any(|n| n.at("/name") == own.at("/name") && has_merged(n, own)));
+            let pod = value.get("spec").and_then(|spec| spec.get("resources"));
+            same("/spec/containers") && same("/spec/initContainers") && pod.is_none_or(|pod| has_merged(now.at("/spec"), &json!({ "resources": pod })))
         }
+    }
+}
+
+/// `now` has all fields of a merge patch, and none of those that it removes.
+fn has_merged(now: &Value, patch: &Value) -> bool {
+    match patch {
+        Value::Object(patch) => patch.iter().all(|(key, value)| match (now.get(key), value) {
+            (None, Value::Object(value)) => value.values().all(Value::is_null),
+            (None, value) => value.is_null(),
+            (Some(now), value) => has_merged(now, value),
+        }),
+        value => now == value,
     }
 }
 
@@ -243,19 +295,54 @@ fn is_resource_path(operation: &PatchOperation) -> bool {
     }
 }
 
-fn resize(pod: &Value) -> Value {
+/// The resources of all containers. A field that the user removed is `null`. Without it the server changes nothing and says that all is well.
+fn resize(first: &Value, pod: &Value) -> Value {
+    let empty = json!({});
     let containers = |path| -> Vec<Value> {
-        pod.list(path).iter().map(|c| json!({"name": c.at("/name"), "resources": c.get("resources").cloned().unwrap_or_else(|| json!({}))})).collect()
+        let old = |name| first.list(path).iter().find(|c| c.at("/name") == name).map_or(&Value::Null, |c| c.at("/resources"));
+        pod.list(path).iter().map(|c| json!({"name": c.at("/name"), "resources": with_removed(old(c.at("/name")), c.get("resources").unwrap_or(&empty))})).collect()
     };
     let mut spec = json!({"containers": containers("/spec/containers")});
     let init = containers("/spec/initContainers");
     if !init.is_empty() {
         spec["initContainers"] = init.into();
     }
-    if pod.has("/spec/resources") {
-        spec["resources"] = pod.at("/spec/resources").clone();
+    if pod.has("/spec/resources") || first.has("/spec/resources") {
+        // For a `null` in this place the server answers that all is well and keeps the resources.
+        let new = pod.at("/spec/resources");
+        spec["resources"] = with_removed(first.at("/spec/resources"), if new.is_null() { &empty } else { new });
     }
     json!({"spec": spec})
+}
+
+/// The resources that the user removed and that are still in the `answer` with the old value.
+pub fn not_removed(first: &Value, answer: &Value, save: &Save) -> Vec<String> {
+    let Save::Resize(patch) = save else { return Vec::new() };
+    let mut out = Vec::new();
+    for path in ["/spec/containers", "/spec/initContainers"] {
+        for container in patch.list(path) {
+            let find = |pod: &Value| pod.list(path).iter().find(|c| c.at("/name") == container.at("/name")).cloned().unwrap_or_default();
+            kept(&find(first), &find(answer), container, container.str("/name"), &mut out);
+        }
+    }
+    kept(first.at("/spec"), answer.at("/spec"), &json!({ "resources": patch.at("/spec/resources") }), "spec", &mut out);
+    out
+}
+
+fn kept(first: &Value, answer: &Value, patch: &Value, place: &str, out: &mut Vec<String>) {
+    for (key, value) in patch.as_object().into_iter().flatten() {
+        let (Some(old), Some(new)) = (first.get(key), answer.get(key)) else { continue };
+        let place = format!("{place}.{key}");
+        if value.is_null() && old == new && !old.is_null() { out.push(place) } else { kept(old, new, value, &place, out) }
+    }
+}
+
+/// `new` with a `null` for each field that only `old` has.
+fn with_removed(old: &Value, new: &Value) -> Value {
+    let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else { return new.clone() };
+    let mut out: serde_json::Map<_, _> = new.iter().map(|(key, value)| (key.clone(), old.get(key).map_or_else(|| value.clone(), |old| with_removed(old, value)))).collect();
+    out.extend(old.keys().filter(|key| !new.contains_key(*key)).map(|key| (key.clone(), Value::Null)));
+    out.into()
 }
 
 /// Removes what only the API server may write, so that `kubectl apply` accepts a copied object.
@@ -377,29 +464,81 @@ mod tests {
 
     #[test]
     fn lists_of_two_people() {
-        let list = |names: &str| Value::from(names.chars().map(|c| json!({"name": c.to_string(), "v": 1})).collect::<Vec<_>>());
+        let list = |names: &str| json!({"initContainers": names.chars().map(|c| json!({"name": c.to_string(), "v": 1})).collect::<Vec<_>>()});
         let merged = |first, now, mine| {
             let (out, lost) = merge(&list(first), &list(now), &list(mine));
-            assert!(lost.is_empty(), "{lost:?}");
-            out.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect::<String>()
+            (out["initContainers"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect::<String>(), lost.join(","))
         };
+        let good = |text: &str| (text.to_owned(), String::new());
         // Both add, one removes, one gives another order.
-        assert_eq!(merged("ab", "xaby", "aqb"), "xaqby");
-        assert_eq!(merged("ab", "ab", "b"), "b");
-        assert_eq!(merged("abc", "bcx", "ab"), "bx");
-        assert_eq!(merged("abc", "abxc", "cba"), "cbxa");
-        assert_eq!(merged("", "x", "a"), "ax");
+        assert_eq!(merged("ab", "xaby", "aqb"), good("xaqby"));
+        assert_eq!(merged("ab", "ab", "b"), good("b"));
+        assert_eq!(merged("abc", "bcx", "ab"), good("bx"));
+        assert_eq!(merged("abc", "abxc", "cba"), good("cbxa"));
+        assert_eq!(merged("abc", "cba", "abxc"), good("cbxa"));
+        assert_eq!(merged("", "x", "a"), good("ax"));
+        // Both give another order.
+        assert_eq!(merged("abcd", "bacd", "abdc"), ("abdc".into(), "initContainers (the order)".into()));
+        assert_eq!(merged("abc", "cba", "cbxa"), good("cbxa"));
 
         // The same value, an item that the other one removed, and lists without names: the text of the user wins, and `lost` names the place.
-        let first = json!({"c": [{"name": "a", "v": 1, "args": ["1"]}, {"name": "b", "v": 1}]});
-        let now = json!({"c": [{"name": "a", "v": 2, "args": ["1", "2"], "new": true}]});
-        let mine = json!({"c": [{"name": "a", "v": 3, "args": ["0"]}, {"name": "b", "v": 2}]});
+        let first = json!({"containers": [{"name": "a", "v": 1, "args": ["1"]}, {"name": "b", "v": 1}]});
+        let now = json!({"containers": [{"name": "a", "v": 2, "args": ["1", "2"], "new": true}]});
+        let mine = json!({"containers": [{"name": "a", "v": 3, "args": ["0"]}, {"name": "b", "v": 2}]});
         let (out, lost) = merge(&first, &now, &mine);
-        assert_eq!(out, json!({"c": [{"name": "a", "v": 3, "args": ["0"], "new": true}, {"name": "b", "v": 2}]}));
-        assert_eq!(lost, ["c.a.v", "c.a.args", "c.b"]);
-        // Two items with one name.
-        let twice = json!([{"name": "a", "v": 1}, {"name": "a", "v": 2}]);
-        assert_eq!(merge(&list("a"), &twice, &list("ab")), (list("ab"), vec![String::new()]));
+        assert_eq!(out, json!({"containers": [{"name": "a", "v": 3, "args": ["0"], "new": true}, {"name": "b", "v": 2}]}));
+        assert_eq!(lost, ["containers.a.v", "containers.a.args", "containers.b"]);
+        // Two items with one name, and a list that Kubernetes does not merge.
+        let twice = json!({"env": [{"name": "a", "v": 1}, {"name": "a", "v": 2}]});
+        let one = |list: &str, name: &str| json!({list: [{"name": name}]});
+        assert_eq!(merge(&one("env", "a"), &twice, &one("env", "b")), (one("env", "b"), vec!["env".to_owned()]));
+        assert_eq!(merge(&one("subjects", "a"), &one("subjects", "b"), &one("subjects", "c")), (one("subjects", "c"), vec!["subjects".to_owned()]));
+    }
+
+    #[test]
+    fn two_people_choose_different_things() {
+        // The first object, the one of the other person, the one of the user, and the place that the user replaces.
+        let clash = |first: Value, now: Value, mine: Value, place: &str| assert_eq!(merge(&first, &now, &mine), (mine, vec![place.to_owned()]));
+        let field = json!({"name": "X", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}});
+        clash(json!({"env": []}), json!({"env": [field]}), json!({"env": [{"name": "X", "value": "text"}]}), "env.X");
+        clash(json!({"env": [{"name": "X", "value": "old"}]}), json!({"env": [field]}), json!({"env": [{"name": "X", "value": "new"}]}), "env.X");
+        clash(json!({"volumes": [{"name": "v", "emptyDir": {}}]}), json!({"volumes": [{"name": "v", "configMap": {"name": "c"}}]}), json!({"volumes": [{"name": "v", "secret": {"secretName": "s"}}]}), "volumes.v");
+        clash(json!({}), json!({"livenessProbe": {"exec": {}}}), json!({"livenessProbe": {"tcpSocket": {"port": 1}}}), "livenessProbe");
+        clash(json!({}), json!({"securityContext": {"runAsUser": 1}}), json!({"securityContext": {"fsGroup": 1}}), "securityContext");
+        clash(json!({}), json!({"volumeMounts": [{"name": "v", "mountPath": "/a", "subPath": "s"}]}), json!({"volumeMounts": [{"name": "w", "mountPath": "/a"}]}), "volumeMounts./a");
+
+        // Things that do not touch each other.
+        let both = |first: Value, now: Value, mine: Value, wanted: Value| assert_eq!(merge(&first, &now, &mine), (wanted, vec![]));
+        both(json!({"volumeMounts": []}), json!({"volumeMounts": [{"name": "v", "mountPath": "/a"}]}), json!({"volumeMounts": [{"name": "v", "mountPath": "/b"}]}),
+            json!({"volumeMounts": [{"name": "v", "mountPath": "/b"}, {"name": "v", "mountPath": "/a"}]}));
+        both(json!({"ports": [{"port": 53}]}), json!({"ports": [{"port": 53}, {"port": 53, "protocol": "UDP"}]}), json!({"ports": [{"port": 53, "name": "dns"}]}),
+            json!({"ports": [{"port": 53, "name": "dns"}, {"port": 53, "protocol": "UDP"}]}));
+        both(json!({}), json!({"labels": {"a": "1"}}), json!({"labels": {"b": "2"}}), json!({"labels": {"a": "1", "b": "2"}}));
+    }
+
+    #[test]
+    fn removed_resources_are_sent() {
+        let mut first = pod();
+        first["spec"]["resources"] = json!({"limits": {"cpu": "1"}});
+        let save = |mine: &Value| {
+            let save = changes(&first, mine).unwrap().unwrap();
+            assert!(!is_saved(&first, &first, &save) && is_saved(&first, mine, &save), "{save:?}");
+            let Save::Resize(value) = save else { panic!() };
+            value["spec"].clone()
+        };
+        let mut mine = first.clone();
+        mine["spec"].as_object_mut().unwrap().remove("resources");
+        assert_eq!(save(&mine)["resources"], json!({"limits": null}));
+        let removal = changes(&first, &mine).unwrap().unwrap();
+        assert_eq!((not_removed(&first, &first, &removal), not_removed(&first, &mine, &removal)), (vec!["spec.resources.limits".to_owned()], vec![]));
+        let mut mine = first.clone();
+        mine["spec"]["containers"][0].as_object_mut().unwrap().remove("resources");
+        assert_eq!(save(&mine)["containers"][0]["resources"], json!({"limits": null}));
+        assert_eq!(not_removed(&first, &first, &changes(&first, &mine).unwrap().unwrap()), ["a.resources.limits"]);
+        mine["spec"]["containers"][0]["resources"] = json!({"limits": {"memory": "1Gi"}});
+        assert_eq!(save(&mine)["containers"][0]["resources"], json!({"limits": {"memory": "1Gi", "cpu": null}}));
+        mine["spec"]["containers"][0]["resources"] = json!({"limits": {"cpu": "1"}, "claims": [{"name": "c"}]});
+        assert!(changes(&first, &mine).is_err());
     }
 
     #[test]

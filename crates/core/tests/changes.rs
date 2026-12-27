@@ -138,6 +138,22 @@ fn a_pod_with_logs_resize_and_forward() {
         now["spec"]["containers"][0]["resources"]["requests"]["cpu"] = "20m".into();
         pod.save(&first, &edit::changes(&first, &now).unwrap().unwrap()).await.unwrap();
         assert_eq!(pod.get().await.unwrap()["spec"]["containers"][0]["resources"]["requests"]["cpu"], "20m");
+        // The server refuses to remove this one. It must not look like a success.
+        let first = pod.get().await.unwrap();
+        let mut now = first.clone();
+        now["spec"]["containers"][0].as_object_mut().unwrap().remove("resources");
+        let error = pod.save(&first, &edit::changes(&first, &now).unwrap().unwrap()).await.unwrap_err().to_string();
+        assert!(error.contains("cannot be removed"), "{error}");
+        // The same for the resources of the whole pod.
+        let mut now = first.clone();
+        now["spec"]["resources"] = json!({"requests": {"cpu": "50m"}});
+        pod.save(&first, &edit::changes(&first, &now).unwrap().unwrap()).await.unwrap();
+        let second = pod.get().await.unwrap();
+        assert_eq!(second["spec"]["resources"]["requests"]["cpu"], "50m");
+        let mut now = second.clone();
+        now["spec"].as_object_mut().unwrap().remove("resources");
+        let error = pod.save(&second, &edit::changes(&second, &now).unwrap().unwrap()).await.unwrap_err().to_string();
+        assert!(error.contains("cannot be removed"), "{error}");
 
         let mut forward = Forward::start(&cli, "demo", &format!("pod/{name}"), "8080", 0, "127.0.0.1").await.unwrap();
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", forward.port)).await.unwrap();
@@ -391,7 +407,7 @@ fn nobody_changes_the_object_of_somebody_else() {
         let seen = Target { uid: Some(old["metadata"]["uid"].as_str().unwrap().into()), ..map.clone() };
 
         // Values: another key can change at the same time, and the same key cannot.
-        let value = |key: &str, seen: &str, new: &str| (key.to_owned(), seen.to_owned(), new.to_owned());
+        let value = |key: &str, seen: &str, new: &str| (key.to_owned(), Some(seen.to_owned()), new.to_owned());
         map.set_data(&[value("b", "1", "2")]).await.unwrap();
         seen.set_data(&[value("a", "1", "2")]).await.unwrap();
         assert!(matches!(seen.set_data(&[value("b", "1", "3")]).await, Err(k8r_core::Error::Conflict(_))));
@@ -408,12 +424,20 @@ fn nobody_changes_the_object_of_somebody_else() {
         };
         let field = async {
             for n in 0..20 {
-                let old = if n == 0 { String::new() } else { (n - 1).to_string() };
-                seen.set_data(&[value("field", &old, &n.to_string())]).await.unwrap();
+                let old = (n > 0).then(|| (n - 1).to_string());
+                seen.set_data(&[("field".into(), old, n.to_string())]).await.unwrap();
             }
         };
         futures::join!(editor, field);
         assert_eq!(map.get().await.unwrap()["data"], json!({"a": "2", "b": "2", "editor": "19", "field": "19"}));
+
+        // Somebody removes a key that was empty. It must not come back.
+        map.set_data(&[("empty".into(), None, String::new())]).await.unwrap();
+        let first = map.get().await.unwrap();
+        let mut without = first.clone();
+        without["data"].as_object_mut().unwrap().remove("empty");
+        map.save(&first, &edit::changes(&first, &without).unwrap().unwrap()).await.unwrap();
+        assert!(matches!(seen.set_data(&[value("empty", "", "new")]).await, Err(k8r_core::Error::Conflict(_))));
 
         // An object with the same name and another uid.
         map.delete(Delete::Normal).await.unwrap();

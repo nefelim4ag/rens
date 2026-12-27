@@ -50,28 +50,36 @@ struct Field {
 
 /// The value that the text of the user started from. It stays while the text is different, because saving compares it with the cluster.
 struct Seen {
-    saved: String,
-    /// What the cluster has now, when that is another value. The user chooses between it and the text.
-    newer: Option<String>,
+    /// `None` when the cluster does not have the key.
+    saved: Option<String>,
+    question: Option<Question>,
+}
+
+/// The cluster has something else than the user started from. The user chooses between it and the text.
+struct Question {
+    now: Option<String>,
+    /// The object was deleted, and another one has its name now.
+    is_new_object: bool,
 }
 
 impl Seen {
-    /// Notes the `value` of the cluster. `true` when the field must show it, because the user has not changed the `text`.
-    fn update(&mut self, value: String, text: &str) -> bool {
-        let is_old = text == self.saved && text != value;
-        if is_old || text == value {
-            *self = Self { saved: value, newer: None };
+    /// Notes what the cluster has `now`. `false` when `text` is not a change of the user, so that the field can show the cluster.
+    fn update(&mut self, now: Option<String>, text: &str, is_new_object: bool) -> bool {
+        let is_edited = self.saved.as_deref() != Some(text) && now.as_deref() != Some(text);
+        if is_edited {
+            let is_new_object = is_new_object || self.question.as_ref().is_some_and(|q| q.is_new_object);
+            self.question = (is_new_object || now != self.saved).then_some(Question { now, is_new_object });
         } else {
-            self.newer = Some(value).filter(|v| *v != self.saved);
+            *self = Self { saved: now, question: None };
         }
-        is_old
+        is_edited
     }
 
-    /// `sent` is saved. The watcher can have brought it, and even a later value, before this.
-    fn done(&mut self, seen: &str, sent: String) {
-        if self.saved == seen {
-            self.newer.take_if(|v| *v == sent);
-            self.saved = sent;
+    /// `sent` is saved. The watcher can have brought it, and even a later value or another object, before this.
+    fn done(&mut self, seen: &Option<String>, sent: String) {
+        if self.saved == *seen && !self.question.as_ref().is_some_and(|q| q.is_new_object) {
+            self.question.take_if(|q| q.now.as_ref() == Some(&sent));
+            self.saved = Some(sent);
         }
     }
 }
@@ -181,15 +189,16 @@ impl Drawer {
     fn show(&mut self, update: Result<Option<Value>, String>, window: &mut Window, cx: &mut Context<Self>) {
         match update {
             Ok(Some(object)) => {
-                self.uid = object.str("/metadata/uid").to_owned();
+                let uid = object.str("/metadata/uid").to_owned();
+                let is_new_object = !self.uid.is_empty() && self.uid != uid;
+                self.uid = uid;
                 // The places belong to the old list.
                 if self.object.at("/subjects") != object.at("/subjects") {
                     self.marked.clear();
                 }
-                self.details = Rc::new(details::of(&object));
                 self.object = Rc::new(object);
                 self.note = None;
-                self.fill_fields(window, cx);
+                self.fill_fields(is_new_object, window, cx);
                 self.follow_related(cx);
                 self.follow_metrics(cx);
                 self.find_sources(cx);
@@ -202,27 +211,45 @@ impl Drawer {
     }
 
     /// Makes a field for each value, and shows a value that changed in the cluster when the user has not touched it.
-    fn fill_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let details = self.details.clone();
+    /// A text of the user stays, also when its key is gone or when another object has the name now.
+    fn fill_fields(&mut self, is_new_object: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut details = details::of(&self.object);
         let mut old = std::mem::take(&mut self.fields);
-        for (key, value) in details.iter().filter_map(value_of) {
-            let field = match old.remove(&key) {
+        for (key, value, can_edit) in details.iter().filter_map(value_of) {
+            let field = match old.remove(key) {
                 Some(mut field) => {
                     let text = field.state.read(cx).value();
-                    if field.value.update(value.clone(), &text) {
-                        field.state.update(cx, |state, cx| state.set_value(value, window, cx));
+                    if !field.value.update(Some(value.clone()), &text, is_new_object) {
+                        if !can_edit {
+                            continue;
+                        }
+                        if *text != *value {
+                            field.state.update(cx, |state, cx| state.set_value(value, window, cx));
+                        }
                     }
                     field
                 }
-                None => {
+                None if can_edit => {
                     let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 20).default_value(value.clone()));
                     // The button for saving is active only after a change.
                     cx.observe(&state, |_, _, cx| cx.notify()).detach();
-                    Field { state, value: Seen { saved: value, newer: None } }
+                    Field { state, value: Seen { saved: Some(value), question: None } }
                 }
+                None => continue,
             };
+            self.fields.insert(key.to_owned(), field);
+        }
+        let mut gone: Vec<_> = old.into_iter().filter_map(|(key, mut field)| field.value.update(None, &field.state.read(cx).value(), is_new_object).then_some((key, field))).collect();
+        gone.sort_by(|a, b| a.0.cmp(&b.0));
+        if !gone.is_empty() && !details.iter().any(|d| value_of(d).is_some()) {
+            details.push(Detail::Title("Data".into()));
+        }
+        for (key, field) in gone {
+            let (name, nothing) = (key.clone(), String::new());
+            details.push(if &*self.target.kind == "Secret" { Detail::SecretValue { key: name, base64: nothing } } else { Detail::ConfigValue { key: name, value: nothing } });
             self.fields.insert(key, field);
         }
+        self.details = Rc::new(details);
     }
 
     /// Gets the objects that the panel shows values of.
@@ -305,10 +332,10 @@ impl Drawer {
     }
 
     /// The key, the value that the user started from and the new one.
-    fn changed_fields(&self, cx: &App) -> Vec<(String, String, String)> {
+    fn changed_fields(&self, cx: &App) -> Vec<(String, Option<String>, String)> {
         let changed = |(key, field): (&String, &Field)| {
             let text = field.state.read(cx).value().to_string();
-            (text != field.value.saved).then(|| (key.clone(), field.value.saved.clone(), text))
+            (Some(&text) != field.value.saved.as_ref()).then(|| (key.clone(), field.value.saved.clone(), text))
         };
         self.fields.iter().filter_map(changed).collect()
     }
@@ -317,6 +344,12 @@ impl Drawer {
         let (values, Some(target)) = (self.changed_fields(cx), self.dock.read(cx).target(&self.object)) else { return };
         if values.is_empty() || self.saving {
             return;
+        }
+        // The field of a secret can be hidden, and its question too.
+        let open: Vec<_> = values.iter().map(|(key, ..)| key.as_str()).filter(|key| self.fields.get(*key).is_some_and(|f| f.value.question.is_some())).collect();
+        if !open.is_empty() {
+            let text = format!("Nothing was saved. First choose between your text and the cluster for: {}", open.join(", "));
+            return window.push_notification(Notification::warning(text), cx);
         }
         self.saving = true;
         cx.notify();
@@ -345,31 +378,41 @@ impl Drawer {
         .detach();
     }
 
-    /// Ends the choice between the text of the user and the newer value of the cluster.
+    /// Ends the choice between the text of the user and what the cluster has.
     fn choose(&mut self, key: &str, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.fields.get_mut(key) else { return };
-        let Some(newer) = field.value.newer.take() else { return };
-        if !keep {
-            field.state.update(cx, |state, cx| state.set_value(newer.clone(), window, cx));
-        }
-        field.value.saved = newer;
         cx.notify();
+        if !keep {
+            // The new field has the value of the cluster.
+            self.fields.remove(key);
+            return self.fill_fields(false, window, cx);
+        }
+        if let Some(field) = self.fields.get_mut(key)
+            && let Some(question) = field.value.question.take()
+        {
+            field.value.saved = question.now;
+        }
     }
 
     fn render_field(&self, key: &str, field: &Field, cx: &mut Context<Self>) -> AnyElement {
-        let choice = field.value.newer.as_ref().map(|newer| {
+        let choice = field.value.question.as_ref().map(|question| {
             let button = |keep: bool, label: &'static str| {
                 let name = key.to_owned();
                 Button::new(SharedString::from(format!("value-{keep}/{key}"))).outline().compact().label(label).on_click(cx.listener(move |this, _, window, cx| this.choose(&name, keep, window, cx)))
+            };
+            let text = match (question.is_new_object, &question.now) {
+                (true, Some(_)) => "This object was deleted while you edited it, and a new one has its name. The new one has:",
+                (true, None) => "This object was deleted while you edited it, and a new one has its name. The new one does not have this key.",
+                (false, Some(_)) => "This value changed in the cluster while you edited it. The cluster has now:",
+                (false, None) => "This key was removed from the cluster while you edited its value.",
             };
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .pt(px(8.))
-                .child(div().text_color(pal(cx).color_warning).child("This value changed in the cluster while you edited it. The cluster has now:"))
-                .child(text_block(newer, cx))
-                .child(div().flex().gap(px(8.)).child(button(true, "Keep my text")).child(button(false, "Use the value of the cluster")))
+                .child(div().text_color(pal(cx).color_warning).child(text))
+                .children(question.now.as_ref().map(|now| text_block(now, cx)))
+                .child(div().flex().gap(px(8.)).child(button(true, "Keep my text")).child(button(false, if question.now.is_some() { "Use the value of the cluster" } else { "Discard my text" })))
         });
         div().child(field_input(&field.state)).children(choice).into_any_element()
     }
@@ -486,7 +529,7 @@ impl Drawer {
     }
 
     fn render_details(&self, list: &[Detail], path: &str, now: i64, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let last_value = list.iter().rposition(|d| value_of(d).is_some());
+        let last_value = list.iter().rposition(|d| value_of(d).is_some_and(|(key, ..)| self.fields.contains_key(key)));
         let mut out = Vec::new();
         for (ix, detail) in list.iter().enumerate() {
             out.push(self.render_detail(detail, format!("{path}/{ix}"), now, cx));
@@ -993,14 +1036,16 @@ pub fn link(id: SharedString, text: String, color: Hsla) -> Stateful<Div> {
     div().id(id).cursor_pointer().role(Role::Link).aria_label(text.clone()).text_color(color).hover(|s| s.underline()).child(text)
 }
 
-/// The key and the text of a value that can be edited here. A binary or a very long one cannot.
-fn value_of(detail: &Detail) -> Option<(String, String)> {
-    let (key, value) = match detail {
-        Detail::ConfigValue { key, value } => (key, value.clone()),
-        Detail::SecretValue { key, base64 } => (key, details::decode(base64)?),
+/// The key and the text of a value, and whether it can be edited here. A binary or a very long one cannot.
+fn value_of(detail: &Detail) -> Option<(&str, String, bool)> {
+    let (key, value, is_text) = match detail {
+        Detail::ConfigValue { key, value } => (key, value.clone(), true),
+        // The base64 of a binary is also what a save compares.
+        Detail::SecretValue { key, base64 } => details::decode(base64).map_or_else(|| (key, base64.clone(), false), |text| (key, text, true)),
         _ => return None,
     };
-    (value.len() <= TEXT_LIMIT).then(|| (key.clone(), value))
+    let can_edit = is_text && value.len() <= TEXT_LIMIT;
+    Some((key, value, can_edit))
 }
 
 fn field_input(state: &Entity<TextareaState>) -> Div {
@@ -1040,25 +1085,54 @@ impl Render for Drawer {
 mod tests {
     use super::Seen;
 
+    fn seen(value: &Seen) -> (Option<&str>, Option<(Option<&str>, bool)>) {
+        (value.saved.as_deref(), value.question.as_ref().map(|q| (q.now.as_deref(), q.is_new_object)))
+    }
+
+    fn some(text: &str) -> Option<String> {
+        Some(text.to_owned())
+    }
+
     #[test]
     fn a_newer_value_does_not_hide_a_conflict() {
-        let mut value = Seen { saved: "a".into(), newer: None };
+        let mut value = Seen { saved: some("a"), question: None };
         // Not touched: the field shows the new value.
-        assert!(value.update("b".into(), "a"));
-        assert!(!value.update("c".into(), "mine"));
-        assert_eq!((&*value.saved, value.newer.as_deref()), ("b", Some("c")));
+        assert!(!value.update(some("b"), "a", false));
+        assert!(value.update(some("c"), "mine", false));
+        assert_eq!(seen(&value), (Some("b"), Some((Some("c"), false))));
         // The old value is back.
-        assert!(!value.update("b".into(), "mine"));
-        assert_eq!((&*value.saved, value.newer.as_deref()), ("b", None));
+        assert!(value.update(some("b"), "mine", false));
+        assert_eq!(seen(&value), (Some("b"), None));
+        // The key is removed.
+        assert!(value.update(None, "mine", false));
+        assert_eq!(seen(&value), (Some("b"), Some((None, false))));
+        value.update(some("b"), "mine", false);
 
         // The watcher brings the saved value before the answer, while the user types more.
-        assert!(!value.update("mine".into(), "mine more"));
-        value.done("b", "mine".into());
-        assert_eq!((&*value.saved, value.newer.as_deref()), ("mine", None));
+        assert!(value.update(some("mine"), "mine more", false));
+        value.done(&some("b"), "mine".into());
+        assert_eq!(seen(&value), (Some("mine"), None));
         // It also brings a later change of somebody else before the answer.
-        assert!(!value.update("sent".into(), "sent"));
-        assert!(value.update("other".into(), "sent"));
-        value.done("mine", "sent".into());
-        assert_eq!((&*value.saved, value.newer.as_deref()), ("other", None));
+        assert!(!value.update(some("sent"), "sent", false));
+        assert!(!value.update(some("other"), "sent", false));
+        value.done(&some("mine"), "sent".into());
+        assert_eq!(seen(&value), (Some("other"), None));
+    }
+
+    #[test]
+    fn a_text_does_not_go_to_a_new_object_without_a_question() {
+        let mut value = Seen { saved: some("a"), question: None };
+        // The new object has the same value, and later changes do not end the question.
+        assert!(value.update(some("a"), "mine", true));
+        assert_eq!(seen(&value), (Some("a"), Some((Some("a"), true))));
+        assert!(value.update(None, "mine", false));
+        assert!(value.update(some("a"), "mine", false));
+        assert_eq!(seen(&value), (Some("a"), Some((Some("a"), true))));
+        // The answer to a save of the old object comes late.
+        value.done(&some("a"), "mine".into());
+        assert_eq!(seen(&value), (Some("a"), Some((Some("a"), true))));
+        // Without a text of the user there is no question.
+        assert!(!value.update(some("b"), "a", true));
+        assert_eq!(seen(&value), (Some("b"), None));
     }
 }

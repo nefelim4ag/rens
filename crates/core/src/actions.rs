@@ -175,8 +175,8 @@ impl Target {
         Ok((self, object))
     }
 
-    /// Changes values of a secret or of a config map: the key, the value that the user saw and the new one. The other keys stay as they are.
-    pub async fn set_data(&self, values: &[(String, String, String)]) -> Result<()> {
+    /// Changes values of a secret or of a config map: the key, the value that the user saw and the new one. `None` is a key that was not there. The other keys stay as they are.
+    pub async fn set_data(&self, values: &[(String, Option<String>, String)]) -> Result<()> {
         let is_secret = self.api.kind == "Secret";
         let data: serde_json::Map<_, _> = values.iter().map(|(k, _, v)| (k.clone(), Value::from(v.as_str()))).collect();
         let value_of = |now: &Value, key: &str| {
@@ -184,24 +184,25 @@ impl Target {
             Some(if is_secret { crate::details::decode(value).unwrap_or_else(|| value.to_owned()) } else { value.to_owned() })
         };
         let make = |now: &Value| {
-            let other = values.iter().find(|(key, seen, _)| value_of(now, key).unwrap_or_default() != *seen);
+            let other = values.iter().find(|(key, seen, _)| value_of(now, key) != *seen);
             if let Some((key, ..)) = other {
                 return Err(Error::Conflict(format!("The value {key} changed in the cluster after you opened it. k8r did not save your text.")));
             }
             Ok((None, Patch::Merge(json!({"metadata": {"resourceVersion": now.at("/metadata/resourceVersion")}, if is_secret { "stringData" } else { "data" }: data}))))
         };
-        self.change(make, |now| values.iter().all(|(key, _, new)| value_of(now, key).as_ref() == Some(new))).await
+        self.change(make, |now| values.iter().all(|(key, _, new)| value_of(now, key).as_ref() == Some(new))).await.map(drop)
     }
 
     /// Sends the patch that `make` gives for the object of now. The patch must have the version of that object.
     /// The status of an object changes often, so a patch for an old version goes out again with the newer one. No other error has a second try.
-    async fn change(&self, make: impl Fn(&Value) -> Result<(Option<&'static str>, Patch<Value>)>, is_done: impl Fn(&Value) -> bool) -> Result<()> {
+    /// Returns the object after the change.
+    async fn change(&self, make: impl Fn(&Value) -> Result<(Option<&'static str>, Patch<Value>)>, is_done: impl Fn(&Value) -> bool) -> Result<Value> {
         let mut refused = String::new();
         for _ in 0..10 {
             let now = self.get().await?;
             // The answer to an earlier try of the user can be lost.
             if is_done(&now) {
-                return Ok(());
+                return Ok(now);
             }
             let (part, patch) = make(&now)?;
             let (api, params) = (self.api(), PatchParams::default());
@@ -212,7 +213,7 @@ impl Target {
                 }
             };
             let lost = match tokio::time::timeout(Duration::from_secs(30), request).await {
-                Ok(Ok(_)) => return Ok(()),
+                Ok(Ok(object)) => return Ok(object.value),
                 Ok(Err(kube::Error::Api(status))) if status.code == 409 => {
                     refused = status.message;
                     // Two writers with the same rhythm would meet again.
@@ -225,8 +226,10 @@ impl Target {
                 Err(_) => "the API server did not answer in 30 s".to_owned(),
             };
             // The server can have done its work before the answer was lost.
-            if self.get().await.is_ok_and(|now| is_done(&now)) {
-                return Ok(());
+            if let Ok(now) = self.get().await
+                && is_done(&now)
+            {
+                return Ok(now);
             }
             return Err(Error::Kube(format!("k8r does not know if the change is saved, because {lost}. Your text is still here. Save again to check it.")));
         }
@@ -267,7 +270,9 @@ impl Target {
                 }
             })
         };
-        self.change(make, |now| edit::is_saved(first, now, save)).await
+        let answer = self.change(make, |now| edit::is_saved(first, now, save)).await?;
+        let kept = edit::not_removed(first, &answer, save);
+        if kept.is_empty() { Ok(()) } else { Err(Error::Invalid(format!("The cluster accepted the request, but it did not remove {}.", kept.join(", ")))) }
     }
 }
 
@@ -645,7 +650,7 @@ mod tests {
                     mine["data"]["a"] = "2".into();
                     map.save(&first, &edit::changes(&first, &mine).unwrap().unwrap()).await
                 } else {
-                    map.set_data(&[("a".into(), "1".into(), "2".into())]).await
+                    map.set_data(&[("a".into(), Some("1".into()), "2".into())]).await
                 }
             });
             let patches = state.lock().unwrap().1;

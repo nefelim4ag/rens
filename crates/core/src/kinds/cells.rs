@@ -352,7 +352,8 @@ pub fn replication_controller(r: &Value) -> Cells {
 }
 
 pub(crate) fn job_status(job: &Value) -> Cell {
-    let has = |kind: &str| job.list("/status/conditions").iter().any(|c| c.str("/type") == kind);
+    // Freelens ignores the status, so there a resumed job stays "Suspended".
+    let has = |kind: &str| job.list("/status/conditions").iter().any(|c| c.str("/type") == kind && c.str("/status") == "True");
     let text = if has("Complete") {
         "Complete"
     } else if has("Failed") {

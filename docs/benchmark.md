@@ -30,3 +30,17 @@ so a CPU number from such a run says nothing about k8r.
 
 Freelens 2.2.0 used 556 MB (sum of its five processes) at that time, but with other clusters open.
 The two loads are not the same. A comparison on one cluster is not done yet, because a second Freelens would write to the data of the user.
+
+# M2 measurements
+
+Release build with the UI driver, the same machine. One pod prints 5,000 log lines in a second. Date: 2026-12-27.
+
+| State | Footprint |
+|---|---|
+| Pod list on the screen | 50 MB |
+| Log tab with 100,000 lines (the limit), new lines arrive | 77 MB |
+| The same, peak during a search that matches each line | 132 MB |
+| The same, 3 s after the search | 104 MB |
+
+While the lines arrive, a mouse move takes about 4 ms and a typed character in the search field 9 to 16 ms.
+CPU time is 0.6 s in 5 s, with the UI driver, which adds about 10 % of a core.

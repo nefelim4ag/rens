@@ -67,6 +67,8 @@ pub struct Dock {
     height: f32,
     /// The window was drawn with this tab, so its content has the focus.
     focused: u64,
+    /// The menu of a tab was opened.
+    tab_menu: bool,
     focus: FocusHandle,
 }
 
@@ -99,6 +101,7 @@ impl Dock {
         Self {
             link,
             forwards: Forwards::default(),
+            tab_menu: false,
             cli: None,
             tabs: Vec::new(),
             active: 0,
@@ -331,7 +334,18 @@ impl Dock {
             .hover(move |s| s.bg(hover).text_color(accent))
             .role(Role::Tab)
             .aria_label(tab.title.clone())
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            // The tooltip would cover the menu, so it waits until the mouse comes back.
+            .when(!self.tab_menu, |el| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                this.tab_menu = true;
+                cx.notify();
+            }))
+            .on_hover(cx.listener(|this, over, _, cx| {
+                if *over && this.tab_menu {
+                    this.tab_menu = false;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 (this.active, this.open, this.focused) = (id, true, 0);
                 cx.notify();

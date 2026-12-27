@@ -142,3 +142,10 @@ fn custom_kind() {
     assert_eq!(row.cells[2].plain(), "true");
     assert!(Kind::custom(&json!({})).is_none());
 }
+
+#[test]
+fn a_resumed_job_runs() {
+    let job = |status| json!({"status": {"startTime": "2026-01-01T00:00:00Z", "conditions": [{"type": "Suspended", "status": status}]}});
+    assert_eq!(cells::job_status(&job("True")).plain(), "Suspended");
+    assert_eq!(cells::job_status(&job("False")).plain(), "Running");
+}

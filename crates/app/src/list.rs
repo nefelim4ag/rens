@@ -208,6 +208,11 @@ impl ListView {
         cx.notify();
     }
 
+    /// The marked rows on the screen. The user must not delete a row that the search hides.
+    fn marked(&self) -> impl Iterator<Item = &Arc<Row>> {
+        self.visible.iter().filter(|r| self.selected.contains(&r.uid))
+    }
+
     fn all_selected(&self) -> bool {
         !self.visible.is_empty() && self.visible.iter().all(|r| self.selected.contains(&r.uid))
     }
@@ -375,7 +380,7 @@ impl ListView {
 
     /// The round button over the list, while rows are marked.
     fn render_remove(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let count = self.selected.len();
+        let count = self.marked().count();
         let tip = SharedString::from(format!("Remove selected items ({count})"));
         (count > 0).then(|| {
             div()
@@ -396,8 +401,7 @@ impl ListView {
                 .aria_label(tip.clone())
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let marked = this.selected.iter().filter_map(|uid| this.rows.get(uid)).cloned().collect();
-                    cx.emit(ListEvent::Remove(marked));
+                    cx.emit(ListEvent::Remove(this.marked().cloned().collect()));
                 }))
                 .child(ui::material("remove", ui::ICON))
                 .test_support()

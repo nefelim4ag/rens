@@ -8,6 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -526,6 +527,7 @@ impl Shell {
                         .p(px(16.))
                         .child(div().text_size(px(16.)).text_color(p.text_color_tertiary).child("Clusters"))
                         .child(div().flex_1().text_center().child(if count == 1 { "1 item".to_owned() } else { format!("{count} items") }))
+                        .child(Button::new("sync").outline().label("Sync kubeconfig(s)").on_click(cx.listener(|_, _, window, cx| sync_files(window, cx))))
                         .child(Button::new("add-cluster").outline().label("Add cluster").on_click(cx.listener(|this, _, window, cx| this.go(Page::AddCluster, window, cx))))
                         .child(div().w(px(220.)).child(Input::new(&self.search).cleanable(true).suffix(ui::material("search", ui::ICON_SMALLEST)))),
                 )
@@ -533,6 +535,23 @@ impl Shell {
                 .child(div().id("clusters").flex_1().min_h_0().overflow_y_scroll().children(shown.into_iter().map(|e| row(cx, e)).collect::<Vec<_>>())),
         )
     }
+}
+
+/// Asks for kubeconfig files and folders. The catalog follows them from then on.
+fn sync_files(window: &mut Window, cx: &mut Context<Shell>) {
+    let options = PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Sync".into()) };
+    let answer = cx.prompt_for_paths(options);
+    window
+        .spawn(cx, async move |cx| {
+            // Without the window nobody can read the message.
+            _ = match answer.await {
+                Ok(Ok(Some(paths))) => cx.update(|_, cx| store(cx).update(cx, |store, cx| store.change(cx, |state| state.preferences.sync(&paths)))),
+                Ok(Err(error)) => cx.update(|window, cx| window.push_notification(Notification::error(error.to_string()), cx)),
+                // The user cancelled the dialog.
+                _ => return,
+            };
+        })
+        .detach();
 }
 
 impl Render for Shell {

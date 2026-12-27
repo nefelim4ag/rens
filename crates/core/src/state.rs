@@ -237,6 +237,17 @@ impl Hotbar {
     }
 }
 
+impl Preferences {
+    /// Follows these kubeconfig files and folders too.
+    pub fn sync(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if !self.sync_kubeconfig_entries.iter().any(|e| files::expand(&e.file_path) == *path) {
+                self.sync_kubeconfig_entries.push(SyncEntry { file_path: path.display().to_string() });
+            }
+        }
+    }
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         // `parsed` fills the defaults that serde knows and `Default` of the parts does not.
@@ -400,6 +411,14 @@ pub fn app_folder(app: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::files::tests::TempDir;
+
+    #[test]
+    fn syncs_each_path_once() {
+        let mut preferences = Preferences::default();
+        let count = preferences.sync_kubeconfig_entries.len();
+        preferences.sync(&[files::home().join(".kube"), "/a".into(), "/a".into()]);
+        assert_eq!(preferences.sync_kubeconfig_entries.len(), count + 1);
+    }
 
     #[test]
     fn import_then_save_then_load() {

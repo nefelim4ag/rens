@@ -102,3 +102,17 @@ The memory of Freelens on the same cluster is still not measured.
 
 A list that was open before, or that k8r read after the connection, is on the screen at once. Its rows are old until the cluster answers.
 The footprint with the pod list is 78 MB, and it was 72 MB. The peak is 108 MB in both cases.
+
+# CPU at rest and a lost connection
+
+Release build with the UI driver and an open list of 30 pods. No driver command runs during a measurement. Date: 2026-12-27.
+
+| Case | CPU time | Part of one core |
+|---|---|---|
+| The window is visible | 0.15 s in 18 s | 0.8 % |
+| The window is hidden with cmd-h | 0.01 s in 12 s | 0.1 % |
+| No server, k8r tries to connect | 0.08 s in 14 s | 0.6 % |
+
+k8r checks the connection each 10 s, and each 60 s for a cluster that is not on the screen. It waits 10 s for the answer.
+The tries to connect again start after 2, 5, 10, 20 and then 30 s.
+After the connection came back, a port-forward answered after 3 s.

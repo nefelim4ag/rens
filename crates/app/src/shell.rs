@@ -4,7 +4,7 @@ mod catalog;
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -15,6 +15,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use k8r_core::format;
 use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
 use k8r_core::theme::Themes;
 
@@ -138,17 +139,28 @@ impl Shell {
             }),
         ];
         cx.spawn_in(window, async move |this, cx| {
+            let mut last = (Instant::now(), SystemTime::now());
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
+                let now = (Instant::now(), SystemTime::now());
+                let awake = slept(now.0 - last.0, now.1.duration_since(last.1).unwrap_or_default());
+                last = now;
                 let ticked = this.update_in(cx, |this: &mut Self, window, cx| {
                     this.check_links(cx);
                     for pane in this.clusters.values() {
-                        pane.update(cx, |pane, cx| pane.check_forwards(window, cx));
+                        pane.update(cx, |pane, cx| {
+                            pane.check_link(awake, window, cx);
+                            pane.check_forwards(window, cx);
+                        });
                     }
                     if let Page::Cluster(id) = &this.page
                         && let Some(pane) = this.clusters.get(id)
                     {
                         pane.update(cx, |pane, cx| pane.tick(window, cx));
+                        if pane.read(cx).trouble().is_some() {
+                            // The seconds until the next try.
+                            cx.notify();
+                        }
                     }
                 });
                 if ticked.is_err() {
@@ -550,6 +562,31 @@ impl Shell {
             .child(ui::icon_button("next-hotbar", "arrow_right", "Next hotbar", ui::ICON, cx).on_click(cx.listener(|this, _, _, cx| this.step_hotbar(true, cx))).test_support())
     }
 
+    /// Shows that the connection of the open cluster is lost.
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = pal(cx);
+        let bar = div().id("status-bar").flex().flex_none().items_center().gap(px(8.)).h(px(21.)).px(px(8.)).text_size(px(12.)).bg(p.primary);
+        let Page::Cluster(id) = &self.page else { return bar };
+        let Some(pane) = self.clusters.get(id).cloned() else { return bar };
+        let cluster = pane.read(cx);
+        let Some(trouble) = cluster.trouble() else { return bar };
+        let since = format::local_time(trouble.since);
+        let since = since.get(11..19).unwrap_or(&since);
+        let next = cluster.next_try().map_or_else(|| "Connecting ...".to_owned(), |seconds| format!("Next try in {seconds} s."));
+        let text = format!("No connection to {} since {since}. The data on the screen can be old. {next}", display_name(&store(cx).read(cx).settings(id).preferences.cluster_name, &cluster.entry));
+        let button = cluster.next_try().is_some().then(|| {
+            div().id("try-now").flex_none().px(px(6.)).rounded(px(3.)).bg(black().opacity(0.15)).cursor_pointer().child("Try now").on_click(move |_, window, cx| pane.update(cx, |pane, cx| pane.try_link(false, window, cx))).test_support()
+        });
+        let error = trouble.error.clone();
+        bar.bg(p.color_warning)
+            .text_color(black())
+            .child(ui::material("warning", 14.))
+            .child(div().flex_none().child(text))
+            .children(button)
+            .child(div().flex_1().min_w_0().truncate().opacity(0.75).child(error.clone()))
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(error.clone()).build(window, cx))
+    }
+
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let dim = p.text_color_dimmed;
@@ -653,6 +690,11 @@ impl Shell {
     }
 }
 
+/// `Instant` stops while the computer sleeps, and `SystemTime` does not.
+fn slept(instant: Duration, system: Duration) -> bool {
+    system > instant + Duration::from_secs(5)
+}
+
 fn active_hotbar(cx: &App) -> String {
     store(cx).read(cx).state.active_hotbar_id.clone()
 }
@@ -708,7 +750,23 @@ impl Render for Shell {
             .text_size(px(14.))
             .child(self.render_top_bar(cx))
             .child(div().flex().flex_1().min_h_0().child(hotbar).child(div().flex_1().min_w_0().h_full().child(content)))
-            .child(div().flex_none().h(px(21.)).bg(p.primary))
+            .child(self.render_status_bar(cx))
             .children(self.palette.as_ref().map(|(list, hint, _)| commands::render(list, hint, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_sleep_is_seen() {
+        let seconds = Duration::from_secs_f32;
+        assert!(!super::slept(seconds(1.), seconds(1.1)));
+        // A busy computer is late with both clocks.
+        assert!(!super::slept(seconds(40.), seconds(40.)));
+        // The user set the clock back.
+        assert!(!super::slept(seconds(1.), seconds(0.)));
+        assert!(super::slept(seconds(1.), seconds(600.)));
     }
 }

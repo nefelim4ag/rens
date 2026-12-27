@@ -320,3 +320,56 @@ fn new_objects_and_subjects() {
         }
     });
 }
+
+#[test]
+#[ignore = "needs the kind cluster k8r-test"]
+fn streams_go_on_after_a_lost_connection() {
+    RUNTIME.block_on(async {
+        let ((cluster, _), (other, _)) = futures::join!(test_cluster(), test_cluster());
+        let name = unique_name("k8r-link");
+        let pod = target(&other, "", "Pod", Some("default"), &name);
+        let script = "i=0; while true; do i=$((i+1)); echo $i; sleep 0.3; done";
+        let body = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default"},
+            "spec": {"terminationGracePeriodSeconds": 0, "containers": [{"name": "a", "image": "docker.io/library/busybox:1.37", "command": ["sh", "-c", script]}]}});
+        pod.create(body).await.unwrap();
+        until("the pod runs", &pod, |p| p["status"]["phase"] == "Running").await;
+        let source = Source { pod: name.clone(), container: "a".into() };
+        let mut log = logs::follow(cluster.client.clone(), "default", vec![source], 100, false);
+        let mut rows = watch::list(cluster.client.clone(), cluster.kind("", "ConfigMap").unwrap().clone(), Query { namespaces: vec!["default".into()], ..Query::default() });
+        assert!(matches!(rows.updates.next().await, Some(watch::Update::Reset(..))));
+        let mut numbers: Vec<u32> = Vec::new();
+        let mut read = async |least: usize| {
+            while numbers.len() < least {
+                match tokio::time::timeout(Duration::from_secs(20), log.updates.next()).await.unwrap() {
+                    Some(logs::Update::Lines(lines)) => numbers.extend(lines.iter().map(|l| l.text.trim().parse::<u32>().unwrap())),
+                    Some(_) => {}
+                    None => panic!("the log ended"),
+                }
+            }
+            numbers.clone()
+        };
+        read(3).await;
+
+        cluster.connection.close();
+        assert!(cluster.connection.check().await.is_err());
+        // The list must learn of this later.
+        let map = target(&other, "", "ConfigMap", Some("default"), &name);
+        map.create(json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "default"}})).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        cluster.connection.restore().await.unwrap();
+
+        let found = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match rows.updates.next().await.unwrap() {
+                    watch::Update::Change(rows, _) | watch::Update::Reset(_, rows) if rows.iter().any(|r| *r.name == *name) => return,
+                    watch::Update::Failed(error) => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        });
+        found.await.unwrap();
+        let all = read(20).await;
+        futures::join!(pod.delete(Delete::Force), map.delete(Delete::Normal)).0.unwrap();
+        assert!(all.windows(2).all(|w| w[1] == w[0] + 1), "lines are lost or doubled: {all:?}");
+    });
+}

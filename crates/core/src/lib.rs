@@ -4,6 +4,7 @@ pub mod actions;
 pub mod chart;
 pub mod cli;
 pub mod cluster;
+pub mod connection;
 pub mod cron;
 pub mod details;
 pub mod edit;

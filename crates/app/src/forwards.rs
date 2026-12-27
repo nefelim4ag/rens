@@ -180,6 +180,18 @@ impl Dock {
         }
     }
 
+    pub fn has_ended_forwards(&mut self) -> bool {
+        self.forwards.running.values_mut().any(|f| !f.is_running())
+    }
+
+    /// Starts all forwards again after the connection was lost.
+    pub fn renew_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let all: Vec<_> = self.forwards.running.keys().filter_map(|id| self.forward(id, cx)).collect();
+        for (forward, _) in all {
+            self.start_forward(forward, false, window, cx);
+        }
+    }
+
     /// Finds the forwards whose program ended, for example because the pod is gone.
     pub fn check_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ended: Vec<_> = self.forwards.running.iter_mut().filter_map(|(id, f)| (!f.is_running()).then(|| id.clone())).collect();

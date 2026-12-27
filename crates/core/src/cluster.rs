@@ -13,14 +13,14 @@ use k8s_openapi::api::core::v1::Namespace;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 pub use kube::api::ApiResource;
 use kube::api::{DynamicObject, ListParams, PartialObjectMeta, PostParams};
-use kube::config::KubeConfigOptions;
 use kube::discovery::{Discovery, Scope};
-use kube::{Api, Client, Config, ResourceExt};
+use kube::{Api, Client, ResourceExt};
 
+use crate::connection::Connection;
 use crate::kinds::{KINDS, Kind, Menu};
 use crate::shell_env::Env;
 use crate::state::ClusterSettings;
-use crate::{Error, Result, kubeconfig};
+use crate::{Error, Result};
 
 /// Network work runs here, away from the thread that draws.
 pub static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -47,7 +47,7 @@ pub struct Cluster {
     pub kinds: Vec<Arc<Kind>>,
     /// Custom resources by group. Their columns are known only after `custom_kind`.
     pub custom: Vec<CustomResource>,
-    context_namespace: String,
+    pub connection: Connection,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,38 +64,20 @@ impl CustomResource {
 
 /// `progress` gets short texts for the connection screen.
 pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env: &Env, progress: impl Fn(&str)) -> Result<Cluster> {
-    progress("Reading kubeconfig ...");
-    let mut file = kubeconfig::read(path)?;
-    kubeconfig::prepare(&mut file, env);
-    let options = KubeConfigOptions { context: Some(context.to_owned()), ..Default::default() };
-    let mut config = Config::from_custom_kubeconfig(file, &options).await.map_err(|e| Error::Kubeconfig(e.to_string()))?;
-    config.connect_timeout = Some(Duration::from_secs(10));
-    // The cluster writes this name into the managed fields of what the user changes.
-    if let (Ok(name), Ok(value)) = ("user-agent".parse(), "k8r".parse()) {
-        config.headers.push((name, value));
-    }
-    let proxy = settings.preferences.https_proxy.trim();
-    if !proxy.is_empty() {
-        config.proxy_url = Some(proxy.parse().map_err(|e| Error::Invalid(format!("the HTTPS proxy {proxy} is not a URL: {e}")))?);
-    }
-    let context_namespace = config.default_namespace.clone();
-
-    progress("Getting credentials ...");
-    // A credential plugin is a program, and kube waits for it on the calling thread.
-    let client = tokio::task::spawn_blocking(move || Client::try_from(config))
-        .await
-        .map_err(|e| Error::Kube(format!("the connection stopped: {e}")))??;
+    let connection = Connection::open(path, context, settings, env, &progress).await?;
+    let client = connection.client();
 
     progress("Connecting to the API server ...");
     let version = timed(client.apiserver_version()).await?.git_version;
 
     progress("Checking permissions ...");
-    load(client, version, settings, &context_namespace, false).await
+    load(client, connection, version, settings, false).await
 }
 
 /// Reads what the cluster has and what the user may do.
 /// With `strict` a part that does not answer is an error. Without it that part stays empty, so the user can connect.
-async fn load(client: Client, version: String, settings: &ClusterSettings, context_namespace: &str, strict: bool) -> Result<Cluster> {
+async fn load(client: Client, connection: Connection, version: String, settings: &ClusterSettings, strict: bool) -> Result<Cluster> {
+    let context_namespace = &*connection.namespace;
     let namespaces = async {
         if !settings.accessible_namespaces.is_empty() {
             return Ok((settings.accessible_namespaces.clone(), true));
@@ -123,7 +105,7 @@ async fn load(client: Client, version: String, settings: &ClusterSettings, conte
     };
     let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect()).unwrap_or_default();
     let (kinds, custom) = visible(&discovery, &rules, &crds);
-    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, context_namespace: context_namespace.to_owned() })
+    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection })
 }
 
 /// `None` when the user may not read this, and without `strict` after each error.
@@ -240,7 +222,7 @@ impl Cluster {
     /// The cluster as it is now, through the same connection.
     pub async fn refresh(&self, settings: &ClusterSettings) -> Result<Self> {
         let version = timed(self.client.apiserver_version()).await?.git_version;
-        load(self.client.clone(), version, settings, &self.context_namespace, true).await
+        load(self.client.clone(), self.connection.clone(), version, settings, true).await
     }
 
     /// The API of an object, when the cluster has it and the user may list it.

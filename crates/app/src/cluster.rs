@@ -143,6 +143,20 @@ enum Status {
     Ready(Arc<Cluster>),
 }
 
+/// The connection is lost.
+pub struct Trouble {
+    pub since: i64,
+    pub error: SharedString,
+    tries: usize,
+}
+
+/// Seconds between the tries to connect again.
+const DELAYS: [u64; 5] = [2, 5, 10, 20, 30];
+/// Seconds between the checks of a connection that works.
+const CHECK: u64 = 10;
+/// The same for a cluster that is not on the screen.
+const HIDDEN: u64 = 60;
+
 pub struct ClusterPane {
     pub entry: Entry,
     status: Status,
@@ -160,6 +174,11 @@ pub struct ClusterPane {
     source: Option<Arc<Prometheus>>,
     /// When the pane was on the screen the last time.
     seen: Instant,
+    trouble: Option<Trouble>,
+    /// The last time that the connection was checked.
+    checked: Instant,
+    checking: bool,
+    _link: Task<()>,
     /// The tabs under the list, while the cluster is connected.
     dock: Option<Entity<Dock>>,
     /// The open menu of a row and its place.
@@ -249,6 +268,10 @@ impl ClusterPane {
             overview: None,
             source: None,
             seen: Instant::now(),
+            trouble: None,
+            checked: Instant::now(),
+            checking: false,
+            _link: Task::ready(()),
             dock: None,
             menu: None,
             drawer: None,
@@ -281,6 +304,8 @@ impl ClusterPane {
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
         self._refresh = Task::ready(());
+        self._link = Task::ready(());
+        (self.trouble, self.checking, self.checked) = (None, false, Instant::now());
         self._names = Task::ready(());
         self._preload = Task::ready(());
         self.log.clear();
@@ -577,10 +602,94 @@ impl ClusterPane {
         }
     }
 
-    pub fn check_forwards(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dock) = &self.dock {
-            dock.update(cx, |dock, cx| dock.check_forwards(window, cx));
+    pub fn check_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dock) = self.dock.clone() {
+            if self.trouble.is_some() || self.checking || !dock.update(cx, |dock, _| dock.has_ended_forwards()) {
+                return;
+            }
+            // A forward often ends before k8r knows that the connection is lost. Then it starts again later.
+            if self.checked.elapsed() > Duration::from_secs(3) {
+                self.try_link(false, window, cx);
+            } else {
+                dock.update(cx, |dock, cx| dock.check_forwards(window, cx));
+            }
         }
+    }
+
+    pub fn trouble(&self) -> Option<&Trouble> {
+        self.trouble.as_ref()
+    }
+
+    /// Seconds until the next try to connect. `None` while a try runs.
+    pub fn next_try(&self) -> Option<u64> {
+        (!self.checking).then(|| self.wait().saturating_sub(self.checked.elapsed().as_secs()))
+    }
+
+    fn wait(&self) -> u64 {
+        let wait = self.trouble.as_ref().map_or(CHECK, |t| DELAYS[t.tries.min(DELAYS.len() - 1)]);
+        if self.seen.elapsed() < Duration::from_secs(3) { wait } else { wait.max(HIDDEN) }
+    }
+
+    /// Runs each second. After a sleep of the computer the old connection is dead, but the system does not say so.
+    pub fn check_link(&mut self, awake: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.status {
+            Status::Ready(_) if awake || self.checked.elapsed().as_secs() >= self.wait() => self.try_link(awake, window, cx),
+            // Perhaps there was no network before.
+            Status::Failed(_) if awake => self.connect(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Checks the connection, and makes a new one when it is broken or when `renew` asks for it.
+    pub fn try_link(&mut self, renew: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Status::Ready(cluster) = &self.status else { return };
+        if self.checking && !renew {
+            return;
+        }
+        let link = cluster.connection.clone();
+        let is_broken = renew || self.trouble.is_some();
+        self.checking = true;
+        self._link = cx.spawn_in(window, async move |this, cx| {
+            let mut result = Ok(());
+            if !is_broken {
+                let link = link.clone();
+                result = run(async move { link.check().await }).await;
+            }
+            if is_broken || result.is_err() {
+                link.close();
+                let error = match &result {
+                    Err(error) => Some(error.to_string()),
+                    Ok(()) => renew.then(|| "The computer was asleep.".to_owned()),
+                };
+                if let Some(error) = error {
+                    // The user sees this while k8r connects again.
+                    _ = this.update(cx, |this, cx| {
+                        let since = this.trouble.as_ref().map_or_else(now, |t| t.since);
+                        this.trouble = Some(Trouble { since, error: error.into(), tries: 0 });
+                        cx.notify();
+                    });
+                }
+                result = run(async move { link.restore().await }).await;
+                if result.is_ok() {
+                    // Their programs can wait for the old connection without an end.
+                    _ = this.update_in(cx, |this, window, cx| {
+                        if let Some(dock) = &this.dock {
+                            dock.update(cx, |dock, cx| dock.renew_forwards(window, cx));
+                        }
+                    });
+                }
+            }
+            // The pane can be closed before the answer comes.
+            _ = this.update(cx, |this, cx| {
+                (this.checking, this.checked) = (false, Instant::now());
+                let old = this.trouble.take();
+                let changed = old.is_some() || result.is_err();
+                this.trouble = result.err().map(|error| Trouble { since: old.as_ref().map_or_else(now, |t| t.since), error: error.to_string().into(), tries: old.map_or(0, |t| t.tries + 1) });
+                if changed {
+                    cx.notify();
+                }
+            });
+        });
     }
 
     /// Loads the page again, or connects again after a failure.

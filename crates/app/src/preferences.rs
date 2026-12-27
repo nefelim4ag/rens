@@ -68,7 +68,7 @@ fn set<T>(target: &mut T, value: Option<T>) -> bool {
     is_good
 }
 
-fn is_url(text: &str, schemes: &[&str]) -> bool {
+pub fn is_url(text: &str, schemes: &[&str]) -> bool {
     text.is_empty() || schemes.iter().any(|s| text.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
 }
 

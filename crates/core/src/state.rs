@@ -252,10 +252,47 @@ impl Hotbar {
     }
 }
 
+/// Takes the item at `from` out and puts it at `to`.
+fn shift<T>(list: &mut Vec<T>, from: usize, to: usize) {
+    if from < list.len() && to < list.len() {
+        let item = list.remove(from);
+        list.insert(to, item);
+    }
+}
+
+impl Favorites {
+    /// The numbers are places in the order that the user sees.
+    pub fn move_item(&mut self, from: usize, to: usize) {
+        self.items.sort_by_key(|f| f.order);
+        shift(&mut self.items, from, to);
+        (10..).step_by(10).zip(&mut self.items).for_each(|(order, item)| item.order = order);
+    }
+}
+
 /// The zooms that the user can choose, in percent.
 pub const ZOOM_STEPS: [u32; 10] = [67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 
 impl Preferences {
+    /// The items of the sidebar as the user sees them. `all` has their usual order.
+    pub fn menu_order(&self, all: &[(&str, i64)]) -> Vec<String> {
+        // A saved item that this app does not know keeps its place for Freelens.
+        let mut order = self.cluster_page_menu_order.clone();
+        all.iter().for_each(|(id, place)| _ = order.entry((*id).into()).or_insert(*place));
+        let mut order: Vec<_> = order.into_iter().collect();
+        order.sort_by_key(|(_, place)| *place);
+        order.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Puts an item of the sidebar in the place of another one.
+    pub fn move_menu(&mut self, all: &[(&str, i64)], from: &str, to: &str) {
+        let mut order = self.menu_order(all);
+        let place = |id: &str| order.iter().position(|o| o == id);
+        if let (Some(from), Some(to)) = (place(from), place(to)) {
+            shift(&mut order, from, to);
+            self.cluster_page_menu_order = order.into_iter().zip((10..).step_by(10)).collect();
+        }
+    }
+
     pub fn zoom(&self) -> u32 {
         if ZOOM_STEPS.contains(&self.zoom) { self.zoom } else { 100 }
     }
@@ -466,6 +503,25 @@ impl PrometheusService {
 mod tests {
     use super::*;
     use crate::files::tests::TempDir;
+
+    #[test]
+    fn moves_items_of_the_sidebar() {
+        let all = [("a", 0), ("b", 10), ("c", 20)];
+        let mut p = Preferences { cluster_page_menu_order: [("x".to_owned(), 5)].into(), ..Default::default() };
+        assert_eq!(p.menu_order(&all), ["a", "x", "b", "c"]);
+        p.move_menu(&all, "c", "a");
+        assert_eq!(p.menu_order(&all), ["c", "a", "x", "b"]);
+        p.move_menu(&all, "c", "b");
+        assert_eq!(p.menu_order(&all), ["a", "x", "b", "c"]);
+        p.move_menu(&all, "c", "none");
+        assert_eq!(p.menu_order(&all), ["a", "x", "b", "c"]);
+        let item = |id: &str, order| Favorite { id: id.into(), order, ..Default::default() };
+        let mut f = Favorites { items: vec![item("b", 7), item("a", 3)], ..Default::default() };
+        f.move_item(1, 0);
+        assert_eq!(f.items, [item("b", 10), item("a", 20)]);
+        f.move_item(0, 9);
+        assert_eq!(f.items.len(), 2);
+    }
 
     #[test]
     fn syncs_each_path_once() {

@@ -1,5 +1,7 @@
 //! The main window: the top bar, the hotbar, the catalog and the open clusters.
 
+mod catalog;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -13,12 +15,13 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use k8r_core::kubeconfig::Entry;
 use k8r_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
 use k8r_core::theme::Themes;
 
 use crate::commands::{self, Command, OpenedPalette, Palette};
 use crate::cluster::{ClusterPane, PageLeft, display_name};
+use crate::list::ListEvent;
+use self::catalog::{Catalog, general, web_link};
 use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
 use crate::overview::OpenSettings;
@@ -27,9 +30,6 @@ use crate::store::{Notice, store};
 use crate::theme::pal;
 use crate::ui::{self, px};
 
-const CATALOG: &str = "catalog-entity";
-/// Freelens uses the same id in its hotbars.
-const TERMINAL: &str = "terminal-page-entity";
 const HOTBAR_WIDTH: f32 = 75.;
 
 /// The cell that the user drags.
@@ -69,6 +69,7 @@ pub struct Shell {
     forward: Vec<Place>,
     clusters: HashMap<String, Entity<ClusterPane>>,
     search: Entity<InputState>,
+    catalog: Catalog,
     /// The page with fields that is open, so its text stays while it is drawn again.
     form: Option<AnyView>,
     /// The shells go on when the user leaves their page.
@@ -85,7 +86,7 @@ impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::commands::set_main(window, cx);
         crate::repositories::forget(cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search Clusters...").clean_on_escape());
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search...").clean_on_escape());
         let _subscriptions = vec![
             // On macOS the app goes on when its window is closed.
             cx.on_release(|this, cx| this.stop(cx)),
@@ -100,6 +101,9 @@ impl Shell {
                 if this.page == Page::Preferences && event.action.is_none() && event.keystroke.key == "escape" {
                     this.step(true, window, cx);
                     return;
+                }
+                if this.page == Page::Catalog && event.action.is_none() && event.keystroke.key == "escape" {
+                    this.show_details(None, cx);
                 }
                 if let Page::Cluster(id) = &this.page
                     && event.action.is_none()
@@ -117,6 +121,11 @@ impl Shell {
                 let text = text.clone();
                 window.push_notification(if *is_problem { Notification::warning(text).autohide(false) } else { Notification::info(text) }, cx);
             }),
+            cx.subscribe(&cx.entity(), |this, _, event, cx| {
+                if matches!(event, ListEvent::Close) {
+                    this.show_details(None, cx);
+                }
+            }),
             cx.observe_window_appearance(window, |this, _, cx| {
                 this.style = None;
                 this.restyle(cx);
@@ -132,6 +141,7 @@ impl Shell {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let ticked = this.update_in(cx, |this: &mut Self, window, cx| {
+                    this.check_links(cx);
                     for pane in this.clusters.values() {
                         pane.update(cx, |pane, cx| pane.check_forwards(window, cx));
                     }
@@ -147,7 +157,7 @@ impl Shell {
             }
         })
         .detach();
-        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, form: None, terminals: None, hotbar_shown: false, palette: None, style: None, _subscriptions }
+        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, catalog: Catalog::default(), form: None, terminals: None, hotbar_shown: false, palette: None, style: None, _subscriptions }
     }
 
     fn stop(&mut self, cx: &mut App) {
@@ -373,7 +383,10 @@ impl Shell {
     }
 
     fn toggle_pin(&self, id: &str, cx: &mut Context<Self>) {
-        let name = store(cx).read(cx).entry(id).map(|e| e.context.clone());
+        let cluster = store(cx).read(cx).entry(id).map(|e| e.context.clone());
+        let page = general(id).map(|(_, name, _)| name.to_owned());
+        let source = if page.is_some() { "app" } else { "local" };
+        let name = cluster.or(page).or_else(|| web_link(id, cx).map(|l| l.name));
         store(cx).update(cx, |store, cx| {
             store.change(cx, |state| {
                 let Some(hotbar) = state.active_hotbar() else { return };
@@ -383,7 +396,7 @@ impl Shell {
                     return;
                 }
                 let Some(name) = name else { return };
-                let entity = HotbarEntity { uid: id.to_owned(), name, source: Some("local".into()) };
+                let entity = HotbarEntity { uid: id.to_owned(), name, source: Some(source.into()) };
                 let item = Some(HotbarItem { entity });
                 match hotbar.items.iter_mut().find(|i| i.is_none()) {
                     Some(cell) => *cell = item,
@@ -402,7 +415,7 @@ impl Shell {
     }
 
     /// The menu of a cluster in the hotbar and in the catalog.
-    fn cluster_menu(&self, id: &str, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    fn thing_menu(&self, id: &str, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let (this, id) = (cx.entity().downgrade(), id.to_owned());
         move |menu, _, cx| {
             let Some(shell) = this.upgrade() else { return menu };
@@ -415,8 +428,11 @@ impl Shell {
                 PopupMenuItem::new(title).on_click(move |_, window, cx| _ = this.update(cx, |shell, cx| act(shell, window, cx)))
             };
             let (settings, own) = (id.clone(), id.clone());
-            menu.when(entry.is_some(), |menu| menu.item(item("Settings", Box::new(move |shell, window, cx| shell.go(Page::Settings(settings.clone()), window, cx)))))
+            let (details, link) = (id.clone(), id.clone());
+            menu.when(shell.read(cx).page == Page::Catalog, |menu| menu.item(item("View Details", Box::new(move |shell, _, cx| shell.show_details(Some(details.clone()), cx)))))
+                .when(entry.is_some(), |menu| menu.item(item("Settings", Box::new(move |shell, window, cx| shell.go(Page::Settings(settings.clone()), window, cx)))))
                 .when(connected, |menu| menu.item(item("Disconnect", Box::new(move |shell, window, cx| shell.disconnect(&own, window, cx)))))
+                .when(web_link(&id, cx).is_some(), |menu| menu.item(item("Delete", Box::new(move |shell, window, cx| shell.delete_link(&link, window, cx)))))
                 .item({
                     let id = id.clone();
                     item(if pinned { "Remove from Hotbar" } else { "Add to Hotbar" }, Box::new(move |shell, _, cx| shell.toggle_pin(&id, cx)))
@@ -601,19 +617,15 @@ impl Shell {
         let Some(item) = item else { return cell.bg(p.layout_background).into_any_element() };
         let uid = item.entity.uid;
         let store = store(cx).read(cx);
-        let general = match uid.as_str() {
-            CATALOG => Some((Page::Catalog, "view_list")),
-            TERMINAL => Some((Page::Terminal, "terminal")),
-            _ => None,
-        };
-        let is_general = general.is_some();
-        let page = if let Some((page, _)) = &general { Some(page.clone()) } else { store.entry(&uid).map(|_| Page::Cluster(uid.clone())) };
-        let active = page.as_ref() == Some(&self.page);
+        let general = general(&uid);
+        let is_cluster = store.entry(&uid).is_some();
+        let is_known = is_cluster || general.is_some() || web_link(&uid, cx).is_some();
+        let active = general.as_ref().map_or_else(|| Page::Cluster(uid.clone()), |(page, ..)| page.clone()) == self.page;
         let settings = store.settings(&uid).preferences;
         let name = if settings.cluster_name.is_empty() { item.entity.name } else { settings.cluster_name.clone() };
         let online = self.clusters.get(&uid).is_some_and(|c| c.read(cx).is_ready());
         let (accent, primary) = (p.text_color_accent, p.primary);
-        let face = if let Some((_, icon)) = general {
+        let face = if let Some((_, _, icon)) = general {
             div().size_full().rounded(px(6.)).bg(primary).text_color(white()).flex().items_center().justify_center().child(ui::material(icon, ui::ICON))
         } else {
             ui::avatar(&name, &settings, 40.)
@@ -625,91 +637,19 @@ impl Shell {
             .aria_label(tip.clone())
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
             // The context of this item is not in a kubeconfig file now.
-            .when(page.is_none(), |el| el.opacity(0.4))
+            .when(!is_known, |el| el.opacity(0.4))
             .on_drag(HotbarDrag(ix), move |_, _, _, cx| cx.new(|_| DragName(name.clone())))
             .child(face)
             .when(active, |el| el.child(div().absolute().inset(px(-5.)).rounded(px(9.)).border_3().border_color(accent)))
-            .when(!is_general, |el| {
+            .when(is_cluster, |el| {
                 el.child(div().absolute().left(px(3.)).top(px(3.)).size(px(8.)).rounded_full().bg(if online { primary } else { black().opacity(0.4) }))
             })
-            .when_some(page, |el, page| el.on_click(cx.listener(move |this, _, window, cx| this.go(page.clone(), window, cx))))
+            .on_click(cx.listener({
+                let uid = uid.clone();
+                move |this, _, window, cx| this.open_thing(&uid, window, cx)
+            }))
             .test_support()
-            .map(|el| if is_general { el.into_any_element() } else { div().flex_none().child(el).context_menu(self.cluster_menu(&uid, cx)).into_any_element() })
-    }
-
-    fn render_catalog(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = pal(cx);
-        let store = store(cx).read(cx);
-        let needle = self.search.read(cx).value().trim().to_lowercase();
-        let named = store.entries.iter().map(|e| (display_name(&store.settings(&e.id).preferences.cluster_name, e), e.clone()));
-        let mut shown: Vec<_> = named.filter(|(name, e)| name.to_lowercase().contains(&needle) || e.server.contains(&needle)).collect();
-        shown.sort_by(|a, b| k8r_core::model::natural(&a.0, &b.0));
-        let hotbar = store.state.hotbars.iter().find(|h| h.id == store.state.active_hotbar_id);
-        let pinned: Vec<_> = hotbar.iter().flat_map(|h| h.items.iter().flatten()).map(|i| i.entity.uid.clone()).collect();
-        let (notes, count) = (store.notes.clone(), shown.len());
-        let home = k8r_core::files::home().display().to_string();
-        let row = |cx: &mut Context<Self>, (name, entry): (String, Entry)| {
-            let online = self.clusters.get(&entry.id).is_some_and(|c| c.read(cx).is_ready());
-            let is_pinned = pinned.contains(&entry.id);
-            let settings = crate::store::store(cx).read(cx).settings(&entry.id).preferences;
-            let (id, pin, file) = (entry.id.clone(), entry.id.clone(), entry.path.display().to_string().replacen(&home, "~", 1));
-            let p = pal(cx);
-            let hover = p.table_bgc_selected;
-            div()
-                .id(SharedString::from(entry.id.clone()))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .px(px(16.))
-                .py(px(6.))
-                .cursor_pointer()
-                .role(Role::Button)
-                .aria_label(SharedString::from(name.clone()))
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(move |this, _, window, cx| this.go(Page::Cluster(id.clone()), window, cx)))
-                .child(ui::avatar(&name, &settings, 24.))
-                .child(div().flex_1().truncate().child(name))
-                .child(div().flex_1().truncate().text_color(p.text_color_secondary).child(format!("file={file}")))
-                .child(
-                    div()
-                        .w(px(100.))
-                        .text_color(if online { p.color_success } else { p.half_gray })
-                        .child(if online { "connected" } else { "disconnected" }),
-                )
-                .child(
-                    ui::icon_button("pin", "push_pin", if is_pinned { "Remove from Hotbar" } else { "Add to Hotbar" }, ui::ICON_SMALLEST, cx)
-                        .when(is_pinned, |el| el.text_color(p.primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_pin(&pin, cx);
-                        })),
-                )
-                .test_support()
-                .map(|el| div().child(el).context_menu(self.cluster_menu(&entry.id, cx)))
-        };
-        let error = p.color_error;
-        div().size_full().bg(p.main_background).p(px(16.)).child(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .bg(p.content_color)
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(16.))
-                        .p(px(16.))
-                        .child(div().text_size(px(16.)).text_color(p.text_color_tertiary).child("Clusters"))
-                        .child(div().flex_1().text_center().child(if count == 1 { "1 item".to_owned() } else { format!("{count} items") }))
-                        .child(Button::new("sync").outline().label("Sync kubeconfig(s)").on_click(cx.listener(|_, _, window, cx| sync_files(window, cx))))
-                        .child(Button::new("add-cluster").outline().label("Add cluster").on_click(cx.listener(|this, _, window, cx| this.go(Page::AddCluster, window, cx))))
-                        .child(div().w(px(220.)).child(Input::new(&self.search).cleanable(true).suffix(ui::material("search", ui::ICON_SMALLEST)))),
-                )
-                .children(notes.into_iter().map(|n| div().flex_none().px(px(16.)).pb(px(8.)).text_color(error).child(n)))
-                .child(div().id("clusters").flex_1().min_h_0().overflow_y_scroll().children(shown.into_iter().map(|e| row(cx, e)).collect::<Vec<_>>())),
-        )
+            .map(|el| div().flex_none().child(el).context_menu(self.thing_menu(&uid, cx)).into_any_element())
     }
 }
 

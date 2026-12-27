@@ -82,7 +82,7 @@
 - [~] job-details
 - [x] kube-event-details
 - [x] kube-object-details
-- [ ] kubernetes-cluster-details.injectable
+- [x] kubernetes-cluster-details.injectable
 - [~] lease-details
 - [~] limit-range-details
 - [~] mutating-admission-policies-details
@@ -106,11 +106,11 @@
 - [~] pod-security-policy-details
 - [-] port-forward-details. Щелчок по строке открывает объект, потому что в панели Freelens те же поля, что в строке
 - [~] priority-classes-details
-- [ ] release-details
-- [ ] release-details-content
-- [ ] release-details-drawer
-- [ ] release-details-drawer-toolbar
-- [ ] release-details-model.injectable
+- [x] release-details
+- [x] release-details-content
+- [x] release-details-drawer
+- [x] release-details-drawer-toolbar
+- [x] release-details-model.injectable
 - [~] replicaset-details
 - [~] replication-controller-details
 - [~] resource-quota-details
@@ -129,7 +129,7 @@
 - [~] volume-details
 - [x] volume-details-list
 - [~] vpa-details
-- [ ] weblink-details.injectable
+- [x] weblink-details.injectable
 
 Не сделано в панелях:
 
@@ -287,14 +287,14 @@
 
 ## Каркас
 
-- [~] Каталог: категории, поиск, меню сущности, добавление в хотбар. Есть только категория Clusters
-- [ ] Weblinks
+- [~] Каталог: категории, поиск, сортировка, меню сущности, подробности, добавление в хотбар. Скрывать колонки нельзя. Версия и дистрибутив видны только у подключённого кластера
+- [x] Weblinks
 - [~] Добавление кластера из текста и файлов. Системный диалог выбора файлов на экране не проверен
 - [x] Синхронизация kubeconfig
 - [x] Хотбары: создание, переименование, удаление, перетаскивание, автоскрытие
 - [x] Welcome. Открывается из меню Help
-- [~] Избранное и Favorites Overview. Нет Favorites Overview
-- [~] Поиск по сайдбару и порядок пунктов. Порядок берётся из импорта, поиска нет
+- [x] Избранное и Favorites Overview
+- [x] Поиск по сайдбару и порядок пунктов
 - [x] Фильтр namespace
 - [x] История вперёд/назад
 - [~] Уведомления

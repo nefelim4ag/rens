@@ -1,5 +1,7 @@
 //! The screen of one cluster: the connection, the sidebar and the open list.
 
+mod favorites;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -16,6 +18,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -33,7 +36,7 @@ use k8r_core::watch::{self, Items, Query, Update};
 
 use crate::act;
 use crate::charts::{self, ChartDrawer};
-use crate::commands::{Command, short_name};
+use crate::commands::{Command, OpenPalette, short_name};
 use crate::dock::{Dock, Link, ShowRelease};
 use crate::drawer::Drawer;
 use crate::forwards;
@@ -66,15 +69,44 @@ enum Rows {
     Charts,
 }
 
-/// The groups of the sidebar: the order, the kinds, the id of Freelens, the title and the icon.
-const GROUPS: [(i64, Menu, &str, &str, &str); 7] = [
-    (30, Menu::Workloads, "sidebar-item-workloads", "Workloads", "workloads"),
-    (40, Menu::Config, "sidebar-item-config", "Config", "list"),
-    (50, Menu::Network, "sidebar-item-network", "Network", "device_hub"),
-    (60, Menu::Storage, "sidebar-item-storage", "Storage", "storage"),
-    (90, Menu::Helm, "sidebar-item-helm", "Helm", "helm"),
-    (100, Menu::Access, "sidebar-item-user-management", "Access Control", "security"),
-    (110, Menu::Custom, "sidebar-item-custom-resources", "Custom Resources", "extension"),
+/// The items of the sidebar with the order that Freelens gives them.
+const ORDER: [(&str, i64); 12] = [
+    (FAVORITES, 0),
+    ("sidebar-item-cluster-overview", 10),
+    ("sidebar-item-nodes", 20),
+    ("sidebar-item-workloads", 30),
+    ("sidebar-item-config", 40),
+    ("sidebar-item-network", 50),
+    ("sidebar-item-storage", 60),
+    ("sidebar-item-namespaces", 70),
+    ("sidebar-item-events", 80),
+    ("sidebar-item-helm", 90),
+    ("sidebar-item-user-management", 100),
+    ("sidebar-item-custom-resources", 110),
+];
+
+/// The item of the sidebar that the user drags.
+struct DragItem(&'static str);
+
+/// The name of the thing that the user drags, next to the pointer.
+struct DragName(SharedString);
+
+impl Render for DragName {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div().px(px(8.)).py(px(4.)).rounded(px(3.)).bg(p.primary).text_color(white()).child(self.0.clone())
+    }
+}
+
+/// The groups of the sidebar: the kinds, the id of Freelens, the title and the icon.
+const GROUPS: [(Menu, &str, &str, &str); 7] = [
+    (Menu::Workloads, "sidebar-item-workloads", "Workloads", "workloads"),
+    (Menu::Config, "sidebar-item-config", "Config", "list"),
+    (Menu::Network, "sidebar-item-network", "Network", "device_hub"),
+    (Menu::Storage, "sidebar-item-storage", "Storage", "storage"),
+    (Menu::Helm, "sidebar-item-helm", "Helm", "helm"),
+    (Menu::Access, "sidebar-item-user-management", "Access Control", "security"),
+    (Menu::Custom, "sidebar-item-custom-resources", "Custom Resources", "extension"),
 ];
 
 /// The pages of a group that show no kind of the API.
@@ -511,27 +543,10 @@ impl ClusterPane {
         }
     }
 
-    /// The pages of the sidebar for the command palette.
-    pub fn commands(&self) -> Vec<Command> {
-        let Status::Ready(cluster) = &self.status else { return Vec::new() };
-        let id = self.entry.id.clone();
-        let command = |titles: &[&str], page: String, api: Option<&ApiResource>| {
-            let id = id.clone();
-            let aliases = api.map(|api| [api.plural.clone(), format!("{}.{}", api.plural, api.group)].into_iter().chain(short_name(&api.kind).map(Into::into)).collect());
-            Command { aliases: aliases.unwrap_or_default(), ..Command::new(titles.join(": "), move |shell, window, cx| shell.open_cluster_page(&id, page.clone(), window, cx)) }
-        };
-        let mut out = Vec::new();
-        if cluster.kind("", "Node").is_some() {
-            out.push(command(&["Cluster"], CLUSTER.into(), None));
-        }
-        let of = |menu: Menu| cluster.kinds.iter().filter(move |k| k.menu == menu);
-        out.extend(of(Menu::Top).map(|k| command(&[&k.title], key(&k.api.group, &k.api.kind), Some(&k.api))));
-        for (_, menu, _, title, _) in GROUPS {
-            out.extend(own_pages(menu).iter().map(|(page, name)| command(&[title, name], (*page).into(), None)));
-            out.extend(of(menu).map(|k| command(&[title, &k.title], key(&k.api.group, &k.api.kind), Some(&k.api))));
-        }
-        out.extend(cluster.custom.iter().map(|c| command(&["Custom Resources", &c.api.group, &c.api.kind], key(&c.api.group, &c.api.kind), Some(&c.api))));
-        out
+    /// The version and the distribution of the open cluster.
+    pub fn about(&self) -> Option<(String, &'static str)> {
+        let Status::Ready(cluster) = &self.status else { return None };
+        Some((cluster.version.clone(), k8r_core::cluster::distribution(&cluster.version, &self.entry.server)))
     }
 
     fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -579,7 +594,9 @@ impl ClusterPane {
         let Status::Ready(cluster) = &self.status else { return };
         let cluster = cluster.clone();
         let (group, name) = page.split_once('/').unwrap_or(("", &page));
-        if page == FORWARDS {
+        if page == favorites::PAGE {
+            self.close_list();
+        } else if page == FORWARDS {
             self.open_forwards(window, cx);
         } else if page == RELEASES {
             self.open_releases(&cluster, window, cx);
@@ -982,27 +999,27 @@ impl ClusterPane {
             kinds.map(|k| Child::page(key(&k.api.group, &k.api.kind), k.title.to_string())).collect()
         };
         let (blue, primary) = (p.blue, p.primary);
-        let own_order = store(cx).read(cx).state.preferences.cluster_page_menu_order.clone();
-        let place = |id: &str, order: i64| own_order.get(id).copied().unwrap_or(order);
-        let mut items = Vec::new();
+        let mut items: Vec<(&'static str, SharedString, AnyElement)> = Vec::new();
         let favorites = self.favorites(cluster, cx);
-        if !favorites.is_empty() {
+        let starred: Vec<_> = favorites.iter().filter_map(|(_, child)| Some(child.as_ref()?.id.clone())).collect();
+        let favorites = [Child::page(favorites::PAGE.into(), "Overview")].into_iter().chain(favorites.into_iter().filter_map(|(_, child)| child)).collect();
+        {
             let icon = ui::material("star", ui::ICON_SMALL).into_any_element();
-            items.push((place("sidebar-item-favorites", 0), self.render_item(FAVORITES.into(), icon, "Favorites".into(), None, favorites, cx)));
+            items.push((FAVORITES, "Favorites".into(), self.render_item(FAVORITES.into(), icon, "Favorites".into(), favorites, &starred, cx)));
         }
         if cluster.kind("", "Node").is_some() {
             let icon = ui::svg_icon("kube", ui::ICON_SMALL).text_color(if self.page == CLUSTER { p.sidebar_active_color } else { p.text_color_secondary });
-            items.push((place("sidebar-item-cluster-overview", 10), self.render_item(CLUSTER.into(), icon.into_any_element(), "Cluster".into(), Some(CLUSTER.into()), Vec::new(), cx)));
+            items.push(("sidebar-item-cluster-overview", "Cluster".into(), self.render_item(CLUSTER.into(), icon.into_any_element(), "Cluster".into(), Vec::new(), &starred, cx)));
         }
         for Child { id: page, title, .. } in of(Menu::Top) {
-            let (id, order, icon) = match &*title {
-                "Nodes" => ("sidebar-item-nodes", 20, ui::svg_icon("nodes", ui::ICON_SMALL).text_color(if page == self.page { p.sidebar_active_color } else { p.text_color_secondary }).into_any_element()),
-                "Namespaces" => ("sidebar-item-namespaces", 70, ui::material("layers", ui::ICON_SMALL).into_any_element()),
-                _ => ("sidebar-item-events", 80, ui::material("access_time", ui::ICON_SMALL).into_any_element()),
+            let (id, icon) = match &*title {
+                "Nodes" => ("sidebar-item-nodes", ui::svg_icon("nodes", ui::ICON_SMALL).text_color(if page == self.page { p.sidebar_active_color } else { p.text_color_secondary }).into_any_element()),
+                "Namespaces" => ("sidebar-item-namespaces", ui::material("layers", ui::ICON_SMALL).into_any_element()),
+                _ => ("sidebar-item-events", ui::material("access_time", ui::ICON_SMALL).into_any_element()),
             };
-            items.push((place(id, order), self.render_item(page.clone(), icon, title, Some(page), Vec::new(), cx)));
+            items.push((id, title.clone(), self.render_item(page, icon, title, Vec::new(), &starred, cx)));
         }
-        for (order, menu, id, title, icon) in GROUPS {
+        for (menu, id, title, icon) in GROUPS {
             let mut children = of(menu);
             let own = own_pages(menu).iter().map(|(page, title)| Child::page((*page).into(), *title));
             match menu {
@@ -1035,9 +1052,20 @@ impl ClusterPane {
             } else {
                 ui::material(icon, ui::ICON_SMALL).into_any_element()
             };
-            items.push((place(id, order), self.render_item(id.into(), icon, title.into(), None, children, cx)));
+            items.push((id, title.into(), self.render_item(id.into(), icon, title.into(), children, &starred, cx)));
         }
-        items.sort_by_key(|(order, _)| *order);
+        let order = store(cx).read(cx).state.preferences.menu_order(&ORDER);
+        items.sort_by_key(|(id, ..)| order.iter().position(|o| o == id));
+        let items = items.into_iter().map(|(id, title, element)| {
+            div()
+                .id(SharedString::from(format!("move:{id}")))
+                .border_t_1()
+                .border_color(transparent_black())
+                .on_drag(DragItem(id), move |_, _, _, cx| cx.new(|_| DragName(title.clone())))
+                .drag_over::<DragItem>(move |s, _, _, _| s.border_color(primary))
+                .on_drop(move |from: &DragItem, _, cx| store(cx).update(cx, |store, cx| store.change(cx, |state| state.preferences.move_menu(&ORDER, from.0, id))))
+                .child(element)
+        });
         div()
             .relative()
             .flex()
@@ -1056,7 +1084,33 @@ impl ClusterPane {
                     .child(ui::avatar(&name, &settings, 40.))
                     .child(div().flex_1().truncate().font_weight(FontWeight::BOLD).text_color(p.text_color_accent).child(name)),
             )
-            .child(div().id("menu").flex_1().min_h_0().overflow_y_scroll().pb(px(24.)).children(items.into_iter().map(|(_, el)| el)))
+            .child(
+                div()
+                    .id("sidebar-search")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .mx(px(9.6))
+                    .mb(px(8.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .border_1()
+                    .border_color(p.half_gray)
+                    .rounded(px(3.))
+                    .text_color(p.text_color_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(primary))
+                    .role(Role::Button)
+                    .aria_label("Search")
+                    .tooltip(|window, cx| Tooltip::new("Open the command palette").build(window, cx))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenPalette), cx))
+                    .child(ui::material("search", ui::ICON_SMALL))
+                    .child(div().flex_1().truncate().child("Search"))
+                    .child(div().text_size(px(12.)).text_color(p.text_color_tertiary).child(if cfg!(target_os = "macos") { "⇧⌘P" } else { "Ctrl+Shift+P" }))
+                    .test_support(),
+            )
+            .child(div().id("menu").flex_1().min_h_0().overflow_y_scroll().pb(px(24.)).children(items))
             .child(
                 div()
                     .id("sidebar-edge")
@@ -1114,14 +1168,16 @@ impl ClusterPane {
         id: String,
         icon: AnyElement,
         title: SharedString,
-        page: Option<String>,
         children: Vec<Child>,
+        starred: &[String],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = pal(cx);
         let is_favorites = id == FAVORITES;
+        // An item without lines under it is a page.
+        let page = children.is_empty().then(|| id.clone());
         // A page has two places when it is a favorite. The one in its own group is the active one.
-        let active = page.as_ref() == Some(&self.page) || !is_favorites && children.iter().any(|c| c.id == self.page);
+        let active = page.as_ref() == Some(&self.page) || is_favorites == (self.page == favorites::PAGE) && children.iter().any(|c| c.id == self.page);
         let open = self.expanded.get(&id).copied().unwrap_or_default();
         let (primary, bright) = (p.primary, p.sidebar_active_color);
         let has_children = !children.is_empty();
@@ -1148,18 +1204,18 @@ impl ClusterPane {
             .when(has_children, |el| el.child(ui::material(if open { "keyboard_arrow_up" } else { "keyboard_arrow_down" }, ui::ICON_SMALL)))
             .test_support();
         let list = (open && has_children).then(|| {
-            let lines: Vec<_> = children.into_iter().map(|child| self.render_child(child, is_favorites, cx)).collect();
+            let lines: Vec<_> = children.into_iter().map(|child| self.render_child(child, is_favorites, starred, cx)).collect();
             div().border_l_4().border_color(if active { primary } else { transparent_black() }).children(lines)
         });
         div().text_color(p.text_color_secondary).child(head).children(list).into_any_element()
     }
 
-    fn render_child(&self, child: Child, in_favorites: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_child(&self, child: Child, in_favorites: bool, starred: &[String], cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let bright = p.sidebar_submenu_active_color;
         let Child { id, title, is_group, deep } = child;
-        let (target, starred) = (id.clone(), id.clone());
-        let is_favorite = !is_group && (in_favorites || store(cx).read(cx).state.favorites.items.iter().any(|f| f.id == id));
+        let (target, own) = (id.clone(), id.clone());
+        let is_favorite = starred.contains(&id);
         let place = if in_favorites { format!("favorite:{id}") } else { id.clone() };
         div()
             .id(SharedString::from(place.clone()))
@@ -1178,7 +1234,7 @@ impl ClusterPane {
                 if is_group { this.toggle_group(&target, cx) } else { this.navigate(target.clone(), window, cx) }
             }))
             .child(div().flex_1().min_w_0().child(title.clone()))
-            .when(!is_group, |el| {
+            .when(!is_group && id != favorites::PAGE, |el| {
                 let tip = if is_favorite { "Remove from Favorites" } else { "Add to Favorites" };
                 el.child(
                     ui::icon_button("star", if is_favorite { "star" } else { "star_border" }, tip, ui::ICON_SMALLEST, cx)
@@ -1186,46 +1242,13 @@ impl ClusterPane {
                         .group_hover(SharedString::from(place), |s| s.visible())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.toggle_favorite(&starred, &title, cx);
+                            this.toggle_favorite(&own, cx);
                         }))
                         .test_support(),
                 )
             })
             .test_support()
             .into_any_element()
-    }
-
-    /// The favorite pages this cluster has. An entry from Freelens has an id of its own, so its title finds the page.
-    fn favorites(&self, cluster: &Cluster, cx: &App) -> Vec<Child> {
-        let mut items = store(cx).read(cx).state.favorites.items.clone();
-        items.sort_by_key(|f| f.order);
-        let find = |f: Favorite| {
-            let own = [Menu::Workloads, Menu::Network, Menu::Helm].into_iter().flat_map(own_pages);
-            // `Overview` alone names more than one page.
-            if let Some((page, _)) = own.into_iter().find(|(page, title)| f.id == *page || f.title == *title && *title != "Overview") {
-                return Some(Child::page((*page).into(), f.title));
-            }
-            let built_in = cluster.kinds.iter().find(|k| key(&k.api.group, &k.api.kind) == f.id || k.title == f.title);
-            let custom = || cluster.custom.iter().find(|c| key(&c.api.group, &c.api.kind) == f.id);
-            let api = built_in.map(|k| &k.api).or_else(|| custom().map(|c| &c.api))?;
-            Some(Child::page(key(&api.group, &api.kind), f.title))
-        };
-        items.into_iter().filter_map(find).collect()
-    }
-
-    fn toggle_favorite(&self, page: &str, title: &str, cx: &mut Context<Self>) {
-        store(cx).update(cx, |store, cx| {
-            store.change(cx, |state| {
-                let items = &mut state.favorites.items;
-                let before = items.len();
-                items.retain(|f| f.id != page && f.title != title);
-                if items.len() == before {
-                    let order = items.iter().map(|f| f.order).max().map_or(0, |o| o.saturating_add(1));
-                    items.push(Favorite { id: page.to_owned(), kind: "page".into(), title: title.to_owned(), order });
-                }
-            });
-        });
-        cx.notify();
     }
 
     fn render_status(&self, error: Option<&SharedString>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1312,10 +1335,11 @@ impl Render for ClusterPane {
                             .flex_col()
                             .when(!self.dock.as_ref().is_some_and(|d| d.read(cx).is_full()), |el| {
                                 el.children(self.render_tabs(&cluster, cx)).child(match (&self.list, &self.overview) {
-                                    (Some(list), _) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()),
-                                    (None, Some(Overview::Cluster(page))) => div().flex_1().min_h_0().child(page.clone()),
-                                    (None, Some(Overview::Workloads(page))) => div().flex_1().min_h_0().child(page.clone()),
-                                    (None, None) => div().flex_1().p(px(16.)).children(self.log.last().cloned()),
+                                    _ if self.page == favorites::PAGE => self.render_favorites(&cluster, cx).into_any_element(),
+                                    (Some(list), _) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()).into_any_element(),
+                                    (None, Some(Overview::Cluster(page))) => div().flex_1().min_h_0().child(page.clone()).into_any_element(),
+                                    (None, Some(Overview::Workloads(page))) => div().flex_1().min_h_0().child(page.clone()).into_any_element(),
+                                    (None, None) => div().flex_1().p(px(16.)).children(self.log.last().cloned()).into_any_element(),
                                 })
                             })
                             .children(self.dock.clone()),

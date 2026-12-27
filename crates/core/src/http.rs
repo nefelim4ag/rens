@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::{Request, Uri, header};
+use http::{Request, Response, Uri, header};
 use http_body::Body as _;
 use kube::client::Body;
 use kube::{Client, Config};
@@ -41,6 +41,12 @@ pub async fn get(url: &str, net: &Net, limit: usize, time: Duration) -> Result<V
     tokio::time::timeout(time, work).await.unwrap_or_else(|_| Err(Error::Invalid(format!("{url} did not answer in {} s", time.as_secs()))))
 }
 
+/// If a server gives an answer for this address, but no error of its own.
+pub async fn answers(url: &str, net: &Net) -> bool {
+    let work = async { Ok::<_, Error>(send(&url.parse().map_err(|_| Error::Invalid(String::new()))?, net).await?.status()) };
+    tokio::time::timeout(Duration::from_secs(20), work).await.is_ok_and(|status| status.is_ok_and(|s| !s.is_server_error()))
+}
+
 enum Step {
     Done(Vec<u8>),
     Redirect(String),
@@ -59,7 +65,7 @@ fn follow(from: &Uri, to: &str) -> Result<Uri> {
     if kept && to.host().is_some() { Ok(to) } else { Err(wrong()) }
 }
 
-async fn step(url: &Uri, net: &Net, limit: usize) -> Result<Step> {
+async fn send(url: &Uri, net: &Net) -> Result<Response<Body>> {
     let (Some(scheme), Some(authority)) = (url.scheme_str(), url.authority()) else { return Err(Error::Invalid(format!("{url} is not a full address"))) };
     let base = format!("{scheme}://{authority}").parse().map_err(|_| Error::Invalid(format!("{url} is not an address")))?;
     let mut config = Config::new(base);
@@ -70,8 +76,12 @@ async fn step(url: &Uri, net: &Net, limit: usize) -> Result<Step> {
     let path = url.path_and_query().map_or("/", |p| p.as_str());
     // Some servers, such as the one of GitHub, refuse a request without a name of the client.
     let request = Request::get(path).header(header::USER_AGENT, "k8r").body(Body::empty()).map_err(|e| Error::Invalid(e.to_string()))?;
+    client.send(request).await.map_err(Into::into)
+}
+
+async fn step(url: &Uri, net: &Net, limit: usize) -> Result<Step> {
     let lost = |_| Error::Invalid(format!("{url} sends nothing for {} s", STALL.as_secs()));
-    let answer = tokio::time::timeout(STALL, client.send(request)).await.map_err(lost)??;
+    let answer = tokio::time::timeout(STALL, send(url, net)).await.map_err(lost)??;
     let status = answer.status();
     if status.is_redirection() {
         let to = answer.headers().get(header::LOCATION).and_then(|v| v.to_str().ok());

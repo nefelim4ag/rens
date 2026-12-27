@@ -44,3 +44,18 @@ Release build with the UI driver, the same machine. One pod prints 5,000 log lin
 
 While the lines arrive, a mouse move takes about 4 ms and a typed character in the search field 9 to 16 ms.
 CPU time is 0.6 s in 5 s, with the UI driver, which adds about 10 % of a core.
+
+# M3 measurements
+
+Release build with the UI driver, the same machine and the same kind cluster. The Cluster overview is on the screen with its charts and rings. Date: 2026-12-27.
+
+| Time after the start | Footprint |
+|---|---|
+| 30 s | 81 MB |
+| 60 s | 80 MB |
+| 180 s | 81 MB |
+| 300 s | 81 MB |
+| 600 s | 81 MB |
+| 635 s, after the user left the page | 81 MB |
+
+CPU time is 7.4 s in 600 s, with the UI driver.

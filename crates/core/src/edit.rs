@@ -1,5 +1,7 @@
 //! The YAML of one object: how it is shown, and what is sent when the user saves it.
 
+use std::collections::HashSet;
+
 use json_patch::{Patch, PatchOperation};
 use serde_json::{Value, json};
 
@@ -64,7 +66,10 @@ pub fn changes(first: &Value, current: &Value) -> Result<Option<Save>> {
         }
     }
     if current.str("/kind") == "Pod" {
-        if patch.0.iter().any(|op| is_resource_path(op) && op.path().to_string().contains("/resources/claims")) {
+        // The claims can also come or go with all resources of a container.
+        let claims = |pod: &Value, path, name: &Value| pod.list(path).iter().find(|c| c.at("/name") == name).map(|c| c.list("/resources/claims").to_vec());
+        let is_changed = |path| current.list(path).iter().map(|c| c.at("/name")).any(|name| claims(first, path, name).is_some_and(|old| Some(old) != claims(current, path, name)));
+        if is_changed("/spec/containers") || is_changed("/spec/initContainers") {
             return Err(Error::Invalid("Kubernetes cannot change the resource claims of a pod. Create a new pod for that.".into()));
         }
         let resources = patch.0.iter().filter(|op| is_resource_path(op)).count();
@@ -216,7 +221,7 @@ fn ids(place: &[String], list: &[Value]) -> Option<Vec<String>> {
         _ => text(item, "name"),
     };
     let ids: Vec<_> = list.iter().map(id).collect::<Option<_>>()?;
-    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    let unique: HashSet<_> = ids.iter().collect();
     (unique.len() == ids.len()).then_some(ids)
 }
 
@@ -224,7 +229,10 @@ fn ids(place: &[String], list: &[Value]) -> Option<Vec<String>> {
 /// The order of init containers and of variables has a meaning, so a new item stays behind the one before it.
 fn order(old: &[String], theirs: &[String], own: &[String]) -> (Vec<String>, bool) {
     let same_order = |a: &[String], b: &[String]| a.iter().filter(|id| b.contains(id)).eq(b.iter().filter(|id| a.contains(id)));
-    let is_moved = !same_order(own, old);
+    // A new item that both people added, but not between the same items.
+    let before = |a: &[String], b: &[String], id: &String| a.iter().take_while(|i| *i != id).filter(|i| b.contains(i)).cloned().collect::<HashSet<_>>();
+    let is_apart = own.iter().filter(|id| !old.contains(id) && theirs.contains(id)).any(|id| before(own, theirs, id) != before(theirs, own, id));
+    let is_moved = is_apart || !same_order(own, old);
     let (base, extra) = if is_moved { (own, theirs) } else { (theirs, own) };
     let mut out = base.to_vec();
     let mut place = 0;
@@ -237,7 +245,7 @@ fn order(old: &[String], theirs: &[String], own: &[String]) -> (Vec<String>, boo
             }
         }
     }
-    (out, is_moved && !same_order(theirs, old) && !same_order(theirs, own))
+    (out, is_apart || is_moved && !same_order(theirs, old) && !same_order(theirs, own))
 }
 
 /// `now` has everything that `save` changes in `first`. A normal form that only the server knows can look like a difference.
@@ -480,6 +488,11 @@ mod tests {
         // Both give another order.
         assert_eq!(merged("abcd", "bacd", "abdc"), ("abdc".into(), "initContainers (the order)".into()));
         assert_eq!(merged("abc", "cba", "cbxa"), good("cbxa"));
+        // Both add the same one, in different places and in the same place.
+        assert_eq!(merged("ab", "xab", "abx"), ("abx".into(), "initContainers (the order)".into()));
+        assert_eq!(merged("", "xy", "yx"), ("yx".into(), "initContainers (the order)".into()));
+        assert_eq!(merged("ab", "axb", "axyb"), good("axyb"));
+        assert_eq!(merged("abc", "xcba", "xabc"), good("xcba"));
 
         // The same value, an item that the other one removed, and lists without names: the text of the user wins, and `lost` names the place.
         let first = json!({"containers": [{"name": "a", "v": 1, "args": ["1"]}, {"name": "b", "v": 1}]});
@@ -538,7 +551,19 @@ mod tests {
         mine["spec"]["containers"][0]["resources"] = json!({"limits": {"memory": "1Gi"}});
         assert_eq!(save(&mine)["containers"][0]["resources"], json!({"limits": {"memory": "1Gi", "cpu": null}}));
         mine["spec"]["containers"][0]["resources"] = json!({"limits": {"cpu": "1"}, "claims": [{"name": "c"}]});
-        assert!(changes(&first, &mine).is_err());
+        // The claims come, go, and change. The other resources come and go with them.
+        let bare = |list| {
+            let mut pod = mine.clone();
+            pod["spec"][list] = json!([{"name": "a"}]);
+            pod
+        };
+        let mut other = mine.clone();
+        other["spec"]["containers"][0]["resources"]["claims"] = json!([{"name": "d"}]);
+        let mut init = mine.clone();
+        init["spec"]["initContainers"] = mine["spec"]["containers"].clone();
+        for (first, mine) in [(&first, &mine), (&bare("containers"), &mine), (&mine, &bare("containers")), (&mine, &other), (&init, &bare("initContainers"))] {
+            assert!(changes(first, mine).unwrap_err().to_string().contains("resource claims"));
+        }
     }
 
     #[test]

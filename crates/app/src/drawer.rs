@@ -371,7 +371,7 @@ impl Drawer {
                 .child(text_block(newer, cx))
                 .child(div().flex().gap(px(8.)).child(button(true, "Keep my text")).child(button(false, "Use the value of the cluster")))
         });
-        field_input(&field.state).children(choice).into_any_element()
+        div().child(field_input(&field.state)).children(choice).into_any_element()
     }
 
     /// Starts a watcher for each new list. A change of the object keeps the lists that stay the same.

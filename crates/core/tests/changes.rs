@@ -397,6 +397,24 @@ fn nobody_changes_the_object_of_somebody_else() {
         assert!(matches!(seen.set_data(&[value("b", "1", "3")]).await, Err(k8r_core::Error::Conflict(_))));
         assert_eq!(map.get().await.unwrap()["data"], json!({"a": "2", "b": "2"}));
 
+        // Two writers at once: the server refuses many old versions, and each save must still succeed.
+        let editor = async {
+            for n in 0..20 {
+                let first = map.get().await.unwrap();
+                let mut mine = first.clone();
+                mine["data"]["editor"] = n.to_string().into();
+                map.save(&first, &edit::changes(&first, &mine).unwrap().unwrap()).await.unwrap();
+            }
+        };
+        let field = async {
+            for n in 0..20 {
+                let old = if n == 0 { String::new() } else { (n - 1).to_string() };
+                seen.set_data(&[value("field", &old, &n.to_string())]).await.unwrap();
+            }
+        };
+        futures::join!(editor, field);
+        assert_eq!(map.get().await.unwrap()["data"], json!({"a": "2", "b": "2", "editor": "19", "field": "19"}));
+
         // An object with the same name and another uid.
         map.delete(Delete::Normal).await.unwrap();
         map.delete(Delete::Finalize).await.unwrap();

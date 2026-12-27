@@ -197,7 +197,7 @@ impl Target {
     /// The status of an object changes often, so a patch for an old version goes out again with the newer one. No other error has a second try.
     async fn change(&self, make: impl Fn(&Value) -> Result<(Option<&'static str>, Patch<Value>)>, is_done: impl Fn(&Value) -> bool) -> Result<()> {
         let mut refused = String::new();
-        for _ in 0..5 {
+        for _ in 0..10 {
             let now = self.get().await?;
             // The answer to an earlier try of the user can be lost.
             if is_done(&now) {
@@ -215,17 +215,20 @@ impl Target {
                 Ok(Ok(_)) => return Ok(()),
                 Ok(Err(kube::Error::Api(status))) if status.code == 409 => {
                     refused = status.message;
+                    // Two writers with the same rhythm would meet again.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }
                 Ok(Err(kube::Error::Api(status))) if (400..500).contains(&status.code) => return Err(kube::Error::Api(status).into()),
-                Ok(Err(error)) => Error::from(error).to_string(),
+                Ok(Err(error @ kube::Error::Api(_))) => format!("the API server had an error: {}", Error::from(error)),
+                Ok(Err(error)) => format!("the answer was lost: {}", Error::from(error)),
                 Err(_) => "the API server did not answer in 30 s".to_owned(),
             };
             // The server can have done its work before the answer was lost.
             if self.get().await.is_ok_and(|now| is_done(&now)) {
                 return Ok(());
             }
-            return Err(Error::Kube(format!("k8r does not know if the change is saved, because the answer of the cluster was lost: {lost}. Your text is still here. Save again to check it.")));
+            return Err(Error::Kube(format!("k8r does not know if the change is saved, because {lost}. Your text is still here. Save again to check it.")));
         }
         Err(Error::Kube(format!("The object changes all the time, so k8r could not save. {refused}")))
     }
@@ -663,7 +666,7 @@ mod tests {
             assert!(patches == 1 && matches!(result, Err(Error::Forbidden(_))), "{patches} {result:?}");
         }
         for (patches, result) in save_requests(&[Refuses(409)]) {
-            assert!(patches == 5 && matches!(result, Err(Error::Kube(_))), "{patches} {result:?}");
+            assert!(patches == 10 && matches!(result, Err(Error::Kube(_))), "{patches} {result:?}");
         }
         for (patches, result) in save_requests(&[IsLost]).into_iter().chain(save_requests(&[Refuses(500)])) {
             assert!(patches == 1 && result.as_ref().unwrap_err().to_string().contains("does not know"), "{patches} {result:?}");

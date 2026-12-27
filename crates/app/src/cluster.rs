@@ -171,6 +171,7 @@ pub struct ClusterPane {
     sidebar_width: f32,
     _connect: Task<()>,
     _refresh: Task<()>,
+    _names: Task<()>,
     _watch: Task<()>,
     /// Fills the cells of the list that come from other objects.
     _extra: Vec<Task<()>>,
@@ -251,6 +252,7 @@ impl ClusterPane {
             sidebar_width: if view.sidebar_width < 100. { SIDEBAR_WIDTH } else { view.sidebar_width.min(600.) },
             _connect: Task::ready(()),
             _refresh: Task::ready(()),
+            _names: Task::ready(()),
             _watch: Task::ready(()),
             _extra: Vec::new(),
             _subscriptions: vec![changed],
@@ -269,6 +271,7 @@ impl ClusterPane {
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
         self._refresh = Task::ready(());
+        self._names = Task::ready(());
         self.log.clear();
         self.close_list();
         self.source = None;
@@ -305,6 +308,7 @@ impl ClusterPane {
                 match result {
                     Ok(cluster) => {
                         this.namespaces.update(cx, |filter, _| filter.all.clone_from(&cluster.namespaces));
+                        this.follow_names(&cluster, cx);
                         let cluster = Arc::new(cluster);
                         this.open_dock(Link { cluster: cluster.clone(), entry: this.entry.clone() }, window, cx);
                         this.status = Status::Ready(cluster);
@@ -315,6 +319,32 @@ impl ClusterPane {
                 }
                 cx.notify();
             });
+        });
+    }
+
+    /// Keeps the names in the namespace filter up to date.
+    fn follow_names(&mut self, cluster: &Cluster, cx: &mut Context<Self>) {
+        let Some(kind) = cluster.kind("", "Namespace").filter(|_| !cluster.namespaces_are_fixed).cloned() else { return };
+        let mut updates = watch::list(cluster.client.clone(), kind, Query::default());
+        self._names = cx.spawn(async move |this, cx| {
+            let mut rows = Items::default();
+            while let Some(update) = updates.updates.next().await {
+                // After a failure the names stay as they were.
+                if rows.apply(update).is_err() {
+                    continue;
+                }
+                let mut names: Vec<_> = rows.iter().map(|row| row.name.to_string()).collect();
+                names.sort_unstable();
+                let shown = this.update(cx, |this, cx| {
+                    this.namespaces.update(cx, |filter, cx| {
+                        filter.all = names;
+                        cx.notify();
+                    });
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
         });
     }
 

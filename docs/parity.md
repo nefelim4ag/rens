@@ -152,12 +152,12 @@
 - [x] ReplicaSet, ReplicationController: Scale
 - [x] Job: Logs, Suspend, Resume
 - [x] CronJob: Trigger, Suspend, Resume
-- [x] Node: Shell, Cordon, Uncordon, Drain, Stop draining. Остановка проверена с поддельным kubectl
+- [x] Node: Shell, Cordon, Uncordon, Drain, Stop draining. Остановка проверена с поддельным kubectl: его процесс завершается
 - [x] ServiceAccount: Kubeconfig. Нужен секрет с токеном, как в Freelens. `current-context` указывает на существующий контекст, в Freelens нет
 - [x] IngressClass: Set as default
 - [x] Service/Pod port: Start, Stop, Open port-forward. Открытие браузера не проверено
 - [x] Secret: показ и правка значений
-- [~] Кнопка «+» над списком создаёт Namespace, Secret, ResourceQuota, ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding. На экране созданы Namespace, ResourceQuota и RoleBinding, живым тестом ServiceAccount и RoleBinding
+- [~] Кнопка «+» над списком создаёт Namespace, Secret, ResourceQuota, ServiceAccount, Role, ClusterRole, RoleBinding, ClusterRoleBinding. На экране созданы Namespace, Secret, ResourceQuota и RoleBinding, живым тестом ServiceAccount и RoleBinding
 - [x] RoleBinding, ClusterRoleBinding: добавление и удаление субъектов
 - [x] ConfigMap: правка значений. Значения больше 50 000 байт и двоичные только для чтения
 

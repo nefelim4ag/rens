@@ -481,6 +481,8 @@ impl Drawer {
                 div().py(px(8.)).child(div().pb(px(4.)).child(name.clone())).child(body).into_any_element()
             }
             Detail::SecretValue { key, base64 } => {
+                // The place in the list changes when certificates come or go. Then another key would be open.
+                let id = format!("secret-value/{key}");
                 let shown = self.open.contains(&id);
                 let decoded = if shown { details::decode(base64) } else { None };
                 let text = if shown { decoded.unwrap_or_else(|| base64.clone()) } else { "•".repeat(12) };
@@ -620,7 +622,9 @@ impl Drawer {
                     let left = at - now;
                     let color = if left <= 0 { p.color_error } else if left <= 30 * 86400 { p.color_warning } else { p.text_color_primary };
                     let text = if left <= 0 { format!("{} ago", format::age(-left)) } else { format!("in {}", format::age(left)) };
-                    div().text_color(color).child(format!("{text} ({})", format::local_time(*at))).into_any_element()
+                    // The last hours of the year 9999 have no local time.
+                    let time = Some(format::local_time(*at)).filter(|t| !t.is_empty()).map(|t| format!(" ({t})")).unwrap_or_default();
+                    div().text_color(color).child(format!("{text}{time}")).into_any_element()
                 }
                 Part::Value(source) => self.render_value(source, key, cx),
                 Part::Port(port) => self.render_port(port, key, cx),

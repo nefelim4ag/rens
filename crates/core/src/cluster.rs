@@ -90,39 +90,49 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
     let version = timed(client.apiserver_version()).await?.git_version;
 
     progress("Checking permissions ...");
-    load(client, version, settings, &context_namespace).await
+    load(client, version, settings, &context_namespace, false).await
 }
 
 /// Reads what the cluster has and what the user may do.
-async fn load(client: Client, version: String, settings: &ClusterSettings, context_namespace: &str) -> Result<Cluster> {
+/// With `strict` a part that does not answer is an error. Without it that part stays empty, so the user can connect.
+async fn load(client: Client, version: String, settings: &ClusterSettings, context_namespace: &str, strict: bool) -> Result<Cluster> {
     let namespaces = async {
         if !settings.accessible_namespaces.is_empty() {
-            return (settings.accessible_namespaces.clone(), true);
+            return Ok((settings.accessible_namespaces.clone(), true));
         }
-        match timed(Api::<PartialObjectMeta<Namespace>>::all(client.clone()).list_metadata(&ListParams::default())).await {
-            Ok(list) => (list.iter().map(ResourceExt::name_any).collect(), false),
+        let list = timed(Api::<PartialObjectMeta<Namespace>>::all(client.clone()).list_metadata(&ListParams::default())).await;
+        Ok(match optional(list, strict)? {
+            Some(list) => (list.iter().map(ResourceExt::name_any).collect(), false),
             // `default` here means that the context names no namespace.
-            Err(_) if context_namespace != "default" => (vec![context_namespace.to_owned()], true),
-            Err(_) => (Vec::new(), true),
-        }
+            None if context_namespace != "default" => (vec![context_namespace.to_owned()], true),
+            None => (Vec::new(), true),
+        })
     };
     let all = ListParams::default();
     let crds = Api::<PartialObjectMeta<CustomResourceDefinition>>::all(client.clone());
-    let (admin, (namespaces, namespaces_are_fixed), discovery, crds) = tokio::join!(
-        may_create_all(&client),
+    let (admin, (namespaces, namespaces_are_fixed), discovery, crds) = tokio::try_join!(
+        may_create_all(&client, strict),
         namespaces,
         discover(&client),
-        timed(crds.list_metadata(&all)),
-    );
-    let discovery = discovery?;
+        async { optional(timed(crds.list_metadata(&all)).await, strict) },
+    )?;
     let rules = if settings.preferences.skip_namespace_authorization_check {
         Rules::All
     } else {
-        Rules::load(&client, &namespaces).await
+        Rules::load(&client, &namespaces, strict).await?
     };
     let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect()).unwrap_or_default();
     let (kinds, custom) = visible(&discovery, &rules, &crds);
     Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, context_namespace: context_namespace.to_owned() })
+}
+
+/// `None` when the user may not read this, and without `strict` after each error.
+fn optional<T>(answer: Result<T>, strict: bool) -> Result<Option<T>> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(error) if strict && !matches!(error, Error::Forbidden(_)) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The API server answers these requests at once, so a slow one means a dead connection.
@@ -141,7 +151,7 @@ async fn discover(client: &Client) -> Result<Discovery> {
     }
 }
 
-async fn may_create_all(client: &Client) -> bool {
+async fn may_create_all(client: &Client, strict: bool) -> Result<bool> {
     let attributes = ResourceAttributes {
         namespace: Some("kube-system".into()),
         resource: Some("*".into()),
@@ -153,7 +163,7 @@ async fn may_create_all(client: &Client) -> bool {
         ..Default::default()
     };
     let answer = timed(Api::<SelfSubjectAccessReview>::all(client.clone()).create(&PostParams::default(), &review)).await;
-    answer.ok().and_then(|r| r.status).is_some_and(|s| s.allowed)
+    Ok(optional(answer, strict)?.and_then(|r| r.status).is_some_and(|s| s.allowed))
 }
 
 /// What the user may list, as the API server reports it.
@@ -163,7 +173,7 @@ enum Rules {
 }
 
 impl Rules {
-    async fn load(client: &Client, namespaces: &[String]) -> Self {
+    async fn load(client: &Client, namespaces: &[String], strict: bool) -> Result<Self> {
         let review = |namespace: String| async move {
             let spec = SelfSubjectRulesReviewSpec { namespace: Some(namespace) };
             let review = SelfSubjectRulesReview { spec, ..Default::default() };
@@ -174,17 +184,17 @@ impl Rules {
         let names = if namespaces.is_empty() { vec!["default".to_owned()] } else { namespaces.to_vec() };
         let mut answers = futures::stream::iter(names).map(review).buffer_unordered(5);
         while let Some(answer) = answers.next().await {
-            match answer.ok().and_then(|r| r.status) {
+            match optional(answer, strict)?.and_then(|r| r.status) {
                 // Webhook authorizers cannot list rules. Then all kinds are shown, and a list shows its own error.
-                None => return Self::All,
-                Some(status) if status.incomplete => return Self::All,
+                None => return Ok(Self::All),
+                Some(status) if status.incomplete => return Ok(Self::All),
                 Some(status) => rules.extend(status.resource_rules),
             }
             if rules.iter().any(|r| allows(r, "*", "*")) {
-                return Self::All;
+                return Ok(Self::All);
             }
         }
-        Self::Some(rules)
+        Ok(Self::Some(rules))
     }
 
     fn may_list(&self, api: &ApiResource) -> bool {
@@ -230,7 +240,7 @@ impl Cluster {
     /// The cluster as it is now, through the same connection.
     pub async fn refresh(&self, settings: &ClusterSettings) -> Result<Self> {
         let version = timed(self.client.apiserver_version()).await?.git_version;
-        load(self.client.clone(), version, settings, &self.context_namespace).await
+        load(self.client.clone(), version, settings, &self.context_namespace, true).await
     }
 
     /// The API of an object, when the cluster has it and the user may list it.
@@ -274,6 +284,14 @@ mod tests {
     fn rule(groups: &[&str], resources: &[&str], verbs: &[&str]) -> ResourceRule {
         let texts = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         ResourceRule { api_groups: Some(texts(groups)), resources: Some(texts(resources)), verbs: texts(verbs), ..Default::default() }
+    }
+
+    #[test]
+    fn a_refresh_fails_when_a_part_does_not_answer() {
+        let (late, denied) = (|| Err::<(), _>(Error::Kube("late".into())), || Err::<(), _>(Error::Forbidden("no".into())));
+        assert!(optional(late(), true).is_err());
+        assert!(matches!(optional(late(), false), Ok(None)));
+        assert!(matches!(optional(denied(), true), Ok(None)));
     }
 
     #[test]

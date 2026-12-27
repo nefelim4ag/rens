@@ -161,7 +161,8 @@ fn time(tag: u8, body: &[u8]) -> Option<i64> {
         _ => text.to_owned(),
     };
     let time = jiff::civil::DateTime::strptime("%Y%m%d%H%M%SZ", text).ok()?;
-    Some(time.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_second())
+    // A `Timestamp` ends before 99991231235959Z, the date of a certificate that does not expire.
+    Some(time.duration_since(jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0)).as_secs())
 }
 
 fn public_key(body: &[u8]) -> Option<String> {
@@ -273,6 +274,12 @@ mod tests {
         assert_eq!(read.public_key.as_deref(), Some("RSA 2048"));
         assert_eq!((read.names.emails.as_slice(), read.names.uris.as_slice()), (["a@example.test".to_owned()].as_slice(), ["spiffe://x/y".to_owned()].as_slice()));
         assert_eq!(request("no request"), None);
+    }
+
+    #[test]
+    fn reads_the_date_of_no_expiry() {
+        assert_eq!(time(0x18, b"99991231235959Z"), Some(253_402_300_799));
+        assert_eq!(time(0x17, b"700101000001Z"), Some(1));
     }
 
     #[test]

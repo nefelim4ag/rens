@@ -75,6 +75,10 @@ impl Target {
                     values.values_mut().for_each(|v| *v = Value::Null);
                 }
             }
+            // `kubectl apply` keeps a copy of the values here.
+            if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
+                metadata.remove("annotations");
+            }
         }
         Ok(object)
     }

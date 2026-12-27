@@ -6,6 +6,8 @@ pub enum Error {
     Theme(String),
     Kubeconfig(String),
     Kube(String),
+    /// The user may not do this.
+    Forbidden(String),
     Io(std::io::Error),
     Command(String),
     Invalid(String),
@@ -18,7 +20,7 @@ impl fmt::Display for Error {
         match self {
             Self::Theme(m) => write!(f, "theme: {m}"),
             Self::Kubeconfig(m) => write!(f, "kubeconfig: {m}"),
-            Self::Kube(m) | Self::Command(m) | Self::Invalid(m) => f.write_str(m),
+            Self::Kube(m) | Self::Forbidden(m) | Self::Command(m) | Self::Invalid(m) => f.write_str(m),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -38,7 +40,8 @@ impl From<kube::Error> for Error {
         if let kube::Error::Api(status) = &e
             && !status.message.is_empty()
         {
-            return Self::Kube(status.message.clone());
+            let text = status.message.clone();
+            return if status.code == 403 { Self::Forbidden(text) } else { Self::Kube(text) };
         }
         // The `Display` of this one prints the output of the plugin as a list of bytes.
         if let kube::Error::Auth(kube::client::AuthError::AuthExecRun { cmd, out }) = &e {

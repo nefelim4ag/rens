@@ -57,8 +57,9 @@ to a Developer ID Application identity for distribution.
 The [release workflow](.github/workflows/release.yml) builds all three packages.
 Run it manually on a branch to test packaging without publishing. To publish,
 set the workspace version in `Cargo.toml`, update `Cargo.lock`, and push a
-matching tag such as `v0.1.0`. After all tests and builds succeed, GitHub Actions creates
-the release with the three packages and their SHA-256 checksums.
+matching tag such as `v0.1.2`. You can also create the tag with a release on the GitHub
+website, after the version change is on `main`. After all tests and builds succeed, GitHub
+Actions adds the three packages and their SHA-256 checksums to the release.
 
 ## Settings
 

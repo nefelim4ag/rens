@@ -129,7 +129,10 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           sha256sum "Rens-$version-macos-arm64.dmg" "Rens-$version-windows-x64.zip" "Rens-$version-linux-x64.tar.gz" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          # A release made on the GitHub website already exists here: keep its text and add the files.
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Rens $version" --generate-notes \
-            --notes "Download the DMG for Apple Silicon, the ZIP for Windows x64, or the tar.gz for Linux x64. The macOS app is ad hoc signed and has not been notarized. The Windows executable is unsigned. On Windows, install kubectl and Helm separately and add them to PATH." \
+            --notes "Download the DMG for Apple Silicon, the ZIP for Windows x64, or the tar.gz for Linux x64. The macOS app is ad hoc signed and has not been notarized. The Windows executable is unsigned. On Windows, install kubectl and Helm separately and add them to PATH."
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
             ./*.dmg ./*.zip ./*.tar.gz SHA256SUMS

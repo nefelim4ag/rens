@@ -1,6 +1,7 @@
 //! What the user can do from the menu of the system, with a shortcut and from the command palette.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
@@ -8,6 +9,7 @@ use gpui_kit::component::{IndexPath, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::drawer::link;
 use crate::shell::{Page, Shell};
 use crate::store::store;
 use crate::theme::pal;
@@ -52,7 +54,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
-    on::<About>(|_, window, cx| message("About Rens", concat!("Rens ", env!("CARGO_PKG_VERSION"), "\n\nA native desktop app for Kubernetes. Its look and its functions follow Freelens.").into(), window, cx), cx);
+    on::<About>(|_, window, cx| about(window, cx), cx);
     on::<OpenLicenses>(|_, window, cx| message("Licenses", concat!(include_str!("../../../NOTICE"), "\n\n", include_str!("../../../assets/LICENSE-freelens")).into(), window, cx), cx);
     on::<OpenPreferences>(|shell, window, cx| shell.go(Page::Preferences, window, cx), cx);
     on::<NewCluster>(|shell, window, cx| shell.go(Page::AddCluster, window, cx), cx);
@@ -131,6 +133,31 @@ pub fn init(cx: &mut App) {
 
 fn message(title: &'static str, text: SharedString, window: &mut Window, cx: &mut App) {
     window.open_alert_dialog(cx, move |dialog, _, _| dialog.title(title).width(px(560.)).child(div().id("text").max_h(px(420.)).overflow_y_scroll().child(text.clone())));
+}
+
+fn about(window: &mut Window, cx: &mut App) {
+    let icon = crate::icons::small(include_bytes!("../../../assets/app/about.png"), 192).map(Arc::new);
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let color = pal(cx).primary;
+        let line = |title: &'static str, text: &'static str, url: &'static str| {
+            div().flex().gap(px(8.)).child(div().w(px(80.)).child(title)).child(link(title.into(), text.into(), color).on_click(move |_, _, cx| cx.open_url(url)).test_support())
+        };
+        dialog.title("About Rens").width(px(460.)).child(
+            div().id("about").flex().gap(px(20.)).children(icon.clone().map(|icon| img(icon).flex_none().size(px(96.)))).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().font_weight(FontWeight::BOLD).child(concat!("Rens ", env!("CARGO_PKG_VERSION"))))
+                    .child("A native desktop app for Kubernetes. Its look and its functions follow Freelens.")
+                    .child(line("Author", "rvvg", "https://github.com/rvvg"))
+                    .child(line("Repository", "github.com/rvvg/rens", "https://github.com/rvvg/rens"))
+                    .child(line("License", "Apache-2.0", "https://github.com/rvvg/rens/blob/main/LICENSE")),
+            ),
+        )
+    });
 }
 
 type Run = dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>);

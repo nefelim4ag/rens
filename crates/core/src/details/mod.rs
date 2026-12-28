@@ -63,7 +63,7 @@ pub struct Related {
     pub fields: String,
     /// Keeps only the objects that this uid owns.
     pub owner: Option<String>,
-    /// Keeps only the pods that mount this claim.
+    /// Keeps only the rows that have this in `Row::claims`.
     pub claim: Option<String>,
     /// Keeps only the rows with this text in the column with this id.
     pub cell: Option<(&'static str, String)>,

@@ -16,10 +16,11 @@ impl Render for DragName {
 }
 
 /// The groups of the sidebar: the kinds, the id of Freelens, the title and the icon.
-pub(super) const GROUPS: [(Menu, &str, &str, &str); 7] = [
+pub(super) const GROUPS: [(Menu, &str, &str, &str); 8] = [
     (Menu::Workloads, "sidebar-item-workloads", "Workloads", "workloads"),
     (Menu::Config, "sidebar-item-config", "Config", "list"),
     (Menu::Network, "sidebar-item-network", "Network", "device_hub"),
+    (Menu::Gateway, "sidebar-item-gateway-api", "Gateway API", "router"),
     (Menu::Storage, "sidebar-item-storage", "Storage", "storage"),
     (Menu::Helm, "sidebar-item-helm", "Helm", "helm"),
     (Menu::Access, "sidebar-item-user-management", "Access Control", "security"),
@@ -27,13 +28,14 @@ pub(super) const GROUPS: [(Menu, &str, &str, &str); 7] = [
 ];
 
 /// The items of the sidebar with the order that Freelens gives them.
-const ORDER: [(&str, i64); 12] = [
+const ORDER: [(&str, i64); 13] = [
     (FAVORITES, 0),
     ("sidebar-item-cluster-overview", 10),
     ("sidebar-item-nodes", 20),
     ("sidebar-item-workloads", 30),
     ("sidebar-item-config", 40),
     ("sidebar-item-network", 50),
+    ("sidebar-item-gateway-api", 55),
     ("sidebar-item-storage", 60),
     ("sidebar-item-namespaces", 70),
     ("sidebar-item-events", 80),
@@ -262,8 +264,9 @@ impl ClusterPane {
         let is_favorites = id == FAVORITES;
         // An item without lines under it is a page.
         let page = children.is_empty().then(|| id.clone());
-        // A page has two places when it is a favorite. The one in its own group is the active one.
-        let active = page.as_ref() == Some(&self.page) || is_favorites == (self.page == favorites::PAGE) && children.iter().any(|c| c.id == self.page);
+        // A page has two places when it is a favorite, or a custom resource with a list of its own. The one in its own group is the active one.
+        let elsewhere = id == "sidebar-item-custom-resources" && rens_core::kinds::KINDS.iter().any(|k| k.menu != Menu::Custom && key(&k.api.group, &k.api.kind) == self.page);
+        let active = page.as_ref() == Some(&self.page) || is_favorites == (self.page == favorites::PAGE) && !elsewhere && children.iter().any(|c| c.id == self.page);
         let open = self.expanded.get(&id).copied().unwrap_or_default();
         let (primary, bright) = (p.primary, p.sidebar_active_color);
         let has_children = !children.is_empty();

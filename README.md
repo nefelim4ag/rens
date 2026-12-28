@@ -26,7 +26,7 @@ Freelens is rewritten in Rust.
 
 ## Features
 
-- **Resources:** lists and details for workloads, configuration, network, storage, access control and custom resources. Search, sort, filter by namespace and act on many rows at once.
+- **Resources:** lists and details for workloads, configuration, network, the Gateway API, storage, access control and custom resources. Search, sort, filter by namespace and act on many rows at once.
 - **Editing:** YAML editor, templates for new resources, and forms for ConfigMap and Secret values. If somebody else changes the same field, Rens asks before it replaces their value.
 - **Logs:** follow, search, timestamps, previous containers, and one tab for all pods of a workload.
 - **Terminals:** cluster shell, pod shell, attach, debug containers and node shell.

@@ -73,7 +73,7 @@ This checklist is based on the Freelens source at tag `v2.2.0`.
 ## Details panels
 
 - [x] certificate-signing-request-details
-- [~] config-map-details
+- [~] config-map-details (Rens also shows the certificates in the data.)
 - [x] cronjob-details
 - [~] daemonset-details
 - [x] deployment-details
@@ -86,7 +86,7 @@ This checklist is based on the Freelens source at tag `v2.2.0`.
 - [-] extension-details
 - [x] helm-chart-details
 - [~] ingress-class-details
-- [x] Gateway, ListenerSet and BackendTLSPolicy: links to their certificates. Freelens does not have these details. A ConfigMap also shows its certificates.
+- [x] Gateway API: Rens has a sidebar group with ten lists, and details for gateways, classes, listener sets, routes, backend TLS policies and reference grants. Freelens shows them only as custom resources.
 - [~] ingress-details (The names in TLS open the secret with the certificate. In Freelens they are plain text.)
 - [~] job-details
 - [x] kube-event-details

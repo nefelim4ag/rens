@@ -90,6 +90,12 @@ struct Panel {
     _events: Subscription,
 }
 
+impl Panel {
+    fn is_changed(&self, cx: &App) -> bool {
+        self.object.as_ref().is_some_and(|d| d.read(cx).is_changed(cx)) || self.release.as_ref().is_some_and(|d| d.read(cx).is_changed(cx))
+    }
+}
+
 /// A page that is not a list.
 enum Overview {
     Cluster(Entity<ClusterOverview>),
@@ -241,17 +247,45 @@ impl ClusterPane {
 
     /// Opens a page because the user asks for it, so `Back` can return to the page before it.
     pub fn navigate(&mut self, page: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page != page {
-            cx.emit(PageLeft(self.page.clone()));
+        if self.page == page {
+            return self.open_page(page, window, cx);
         }
-        self.open_page(page, window, cx);
+        self.leave_drawer(window, cx, move |this, window, cx| {
+            cx.emit(PageLeft(this.page.clone()));
+            this.open_page(page.clone(), window, cx);
+        });
+    }
+
+    /// Does what closes the panel or puts another one in its place. Text of the user in it needs a question first.
+    pub(crate) fn leave_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>, then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+        if !self.drawer.as_ref().is_some_and(|d| d.is_changed(cx)) {
+            return then(self, window, cx);
+        }
+        let this = cx.entity().downgrade();
+        ui::ask_discard("The panel with the details has text that is not saved.".into(), window, cx, move |window, cx| {
+            // The cluster can be disconnected while the dialog is open.
+            _ = this.update(cx, |this, cx| {
+                this.drawer = None;
+                then(this, window, cx);
+            });
+        });
+    }
+
+    /// What the user would lose without this cluster.
+    pub fn unsaved(&self, cx: &App) -> Vec<String> {
+        let mut out = self.dock.as_ref().map(|dock| dock.read(cx).unsaved(cx)).unwrap_or_default();
+        if self.drawer.as_ref().is_some_and(|d| d.is_changed(cx)) {
+            out.push("the panel with the details".into());
+        }
+        out
     }
 
     /// The ages on the screen run also when the cluster sends no change.
     pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.seen = Instant::now();
-        // The user changed how the cluster finds its metrics.
-        if self.source.as_ref().is_some_and(|s| !s.is_for(&store(cx).read(cx).settings(&self.entry.id).preferences)) {
+        // The user changed how the cluster finds its metrics. A panel with text of the user can finish first.
+        if !self.drawer.as_ref().is_some_and(|d| d.is_changed(cx))
+            && self.source.as_ref().is_some_and(|s| !s.is_for(&store(cx).read(cx).settings(&self.entry.id).preferences)) {
             self.source = None;
             self.close_drawer(cx);
             self.open_page(self.page.clone(), window, cx);
@@ -273,6 +307,9 @@ impl ClusterPane {
 
     /// Opens an overview, or the list of a built-in or a custom kind.
     pub fn open_page(&mut self, page: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page && self.drawer.as_ref().is_some_and(|d| d.is_changed(cx)) {
+            return self.leave_drawer(window, cx, move |this, window, cx| this.open_page(page.clone(), window, cx));
+        }
         let Status::Ready(cluster) = &self.status else { return };
         let cluster = cluster.clone();
         let (group, name) = page.split_once('/').unwrap_or(("", &page));
@@ -360,6 +397,10 @@ impl ClusterPane {
         let (Some(api), Some(dock)) = (cluster.api(&target.api_version, &target.kind).cloned(), self.dock.clone()) else {
             return window.push_notification(Notification::error(format!("You may not list {} in this cluster, or it does not have this kind.", target.kind)), cx);
         };
+        if self.drawer.as_ref().is_some_and(|d| d.is_changed(cx)) {
+            let target = target.clone();
+            return self.leave_drawer(window, cx, move |this, window, cx| this.follow(&target, window, cx));
+        }
         let cluster = cluster.clone();
         let source = self.source(&cluster, cx);
         let drawer = cx.new(|cx| Drawer::new(dock, (cluster, source), target.clone(), api, window, cx));
@@ -371,14 +412,18 @@ impl ClusterPane {
 
     fn show_panel<V: Render + EventEmitter<ListEvent>>(&mut self, view: &Entity<V>, window: &mut Window, cx: &mut Context<Self>) {
         let _events = cx.subscribe_in(view, window, |this, _, event, window, cx| match event {
-            ListEvent::Close => this.close_drawer(cx),
+            ListEvent::Close => this.ask_close_drawer(window, cx),
             _ => this.on_link(event, window, cx),
         });
         self.drawer = Some(Panel { view: view.clone().into(), object: None, release: None, _events });
         cx.notify();
     }
 
-    pub fn close_drawer(&mut self, cx: &mut Context<Self>) {
+    pub fn ask_close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_drawer(window, cx, |this, _, cx| this.close_drawer(cx));
+    }
+
+    fn close_drawer(&mut self, cx: &mut Context<Self>) {
         self.drawer = None;
         if let Some(list) = &self.list {
             list.update(cx, |list, cx| list.set_open(None, cx));

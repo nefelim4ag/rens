@@ -2,11 +2,12 @@
 //!
 //! The expected checksums are in the app. A checksum from the server of the file would prove nothing.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::channel::mpsc::UnboundedSender;
 use sha2::{Digest, Sha256};
@@ -113,10 +114,16 @@ impl Pin {
 
     async fn get(&self, mirror: &str, net: &Net, folder: &Path, tell: &impl Fn(String, bool)) -> Result<PathBuf> {
         // Two terminals that open together need one download. A second app writes the same bytes in one step.
-        static ONE: Mutex<()> = Mutex::const_new(());
-        let _one = ONE.lock().await;
+        // It knows the files that had the right checksum, because each forward and each terminal asks for one.
+        static CHECKED: Mutex<BTreeMap<PathBuf, (SystemTime, u64)>> = Mutex::const_new(BTreeMap::new());
+        let mut checked = CHECKED.lock().await;
         let path = folder.join(self.name).join(self.version).join(self.name);
-        if sum_of(&path).is_ok_and(|sum| sum == self.program) {
+        // Another file in the same place gets its own check.
+        let stamp = fs::metadata(&path).and_then(|m| Ok((m.modified()?, m.len()))).ok();
+        if let Some(stamp) = stamp
+            && (checked.get(&path) == Some(&stamp) || sum_of(&path).is_ok_and(|sum| sum == self.program))
+        {
+            checked.insert(path.clone(), stamp);
             return Ok(path);
         }
         tell(format!("Downloading {} {} ...", self.name, self.version), false);

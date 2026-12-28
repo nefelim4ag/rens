@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::format::{bytes_with, quantity};
 use crate::json::{Json, seconds, text};
-use crate::kinds::cells::{event_count, event_last_seen, event_object, has_issues, node_roles, pod_status};
+use crate::kinds::cells::{event_count, event_last_seen, event_object, has_issues, node_roles, pod_status, sidecars};
 use crate::kinds::{Column, col, pod_claims};
 use crate::model::{Cell, Meter, Row, Tone, shared};
 use crate::prometheus::Answer;
@@ -124,7 +124,7 @@ impl PodName {
 
 impl Pod {
     pub fn read(pod: &Value) -> Self {
-        let request = |name| pod.list("/spec/containers").iter().filter_map(|c| quantity(&text(c.at("/resources/requests").get(name)?))).sum();
+        let request = |name| pod.list("/spec/containers").iter().chain(sidecars(pod)).filter_map(|c| quantity(&text(c.at("/resources/requests").get(name)?))).sum();
         Self {
             uid: uid(pod),
             namespace: namespace(pod),
@@ -569,6 +569,17 @@ mod tests {
                 "conditions": [{"type": "Ready", "status": "True"}, {"type": "DiskPressure", "status": "True", "reason": "Full", "message": "m"}, {"type": "EtcdIsVoter", "status": "True"}],
             },
         })
+    }
+
+    #[test]
+    fn a_sidecar_counts_like_a_container() {
+        let mut object = pod("p1", "Running", "rs1", "web");
+        object["spec"]["initContainers"] = json!([
+            {"name": "proxy", "restartPolicy": "Always", "resources": {"requests": {"cpu": "100m", "memory": "2Mi"}}},
+            {"name": "setup", "resources": {"requests": {"cpu": "5", "memory": "1Gi"}}},
+        ]);
+        let read = Pod::read(&object);
+        assert_eq!((read.cpu, read.memory), (0.35, 3. * 1024. * 1024.));
     }
 
     #[test]

@@ -277,10 +277,12 @@ fn a_release_from_install_to_uninstall() {
         assert_eq!((&loaded.all["text"], loaded.all.get("remove"), loaded.notes.trim()), (&json!("hello"), None, "The text is hello."));
         assert_eq!(loaded.resources.unwrap()[0].name.to_string(), format!("{name}-small"));
 
-        // The text of all values gives the same values, and an empty text removes them.
-        tool.upgrade(Change { values: edit::text(&loaded.all, true).unwrap(), force: true, ..change.clone() }, "Secret").await.unwrap();
+        // The text of all values gives only the ones of the user, so a later chart keeps its own defaults. An empty text removes them.
+        let values = helm::overrides(&loaded.defaults, &loaded.own, &edit::text(&loaded.all, true).unwrap()).unwrap();
+        tool.upgrade(Change { values, force: true, ..change.clone() }, "Secret").await.unwrap();
         let second = release(&cluster, &name, |r| r.revision == 2 && &*r.status == "deployed").await.unwrap();
-        assert_eq!(details(&second).await.own, loaded.all);
+        let second = details(&second).await;
+        assert_eq!((second.own, second.all), (own.clone(), loaded.all));
         tool.upgrade(Change { values: String::new(), ..change.clone() }, "Secret").await.unwrap();
         let third = release(&cluster, &name, |r| r.revision == 3).await.unwrap();
         assert!(details(&third).await.own.as_object().is_none_or(|o| o.is_empty()));

@@ -129,17 +129,18 @@ impl Target {
         self.patch(Patch::Strategic(json!({"spec": {"suspend": suspend}}))).await
     }
 
-    /// Only one ingress class can be the default one.
+    /// Only one ingress class can be the default one. The new one comes first, because a failure must not leave the cluster without any.
     pub async fn make_default_ingress_class(&self) -> Result<()> {
         const DEFAULT: &str = "ingressclass.kubernetes.io/is-default-class";
         let mark = |on: bool| Patch::Merge(json!({"metadata": {"annotations": {DEFAULT: on.to_string()}}}));
+        self.patch(mark(true)).await?;
         for class in timed(self.api().list(&ListParams::default())).await?.items {
             let (name, annotations) = (class.value.str("/metadata/name"), class.value.at("/metadata/annotations"));
             if name != self.name && annotations.get(DEFAULT).and_then(Value::as_str) == Some("true") {
                 timed(self.api().patch(name, &PatchParams::default(), &mark(false))).await?;
             }
         }
-        self.patch(mark(true)).await
+        Ok(())
     }
 
     /// A kubeconfig that signs in as this service account. It needs a token secret, which new clusters do not make on their own.

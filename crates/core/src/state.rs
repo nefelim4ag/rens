@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::json::Json;
+use crate::kubeconfig::{self, Entry};
 use crate::prometheus::Range;
 use crate::{Error, Result, files};
 
@@ -34,6 +35,14 @@ stored! {
         preferences: Preferences,
         /// By the id of the cluster.
         views: BTreeMap<String, ClusterView>,
+        /// The clusters that the user deleted from the catalog and whose kubeconfig stays.
+        removed_clusters: Vec<RemovedCluster>,
+    }
+
+    struct RemovedCluster {
+        id: String,
+        kube_config_path: PathBuf,
+        context_name: String,
     }
 
     /// What the user set for a cluster. A cluster without settings is not here.
@@ -415,6 +424,7 @@ impl State {
             web_links: each(links.at("/weblinks"), "web link", &mut notes),
             preferences: field_by_field(user.at("/preferences"), "preference", &mut notes),
             views: BTreeMap::new(),
+            removed_clusters: Vec::new(),
         };
         for cluster in &state.clusters {
             let path = format!("lens-local-storage/{}.json", cluster.id);
@@ -442,9 +452,66 @@ impl State {
         self.clusters.iter().find(|c| c.id == id)
     }
 
+    pub fn is_removed(&self, id: &str) -> bool {
+        self.removed_clusters.iter().any(|r| r.id == id)
+    }
+
+    /// Whether `own`, the folder of the pasted kubeconfigs, has the file of this cluster, and no other cluster in `all` uses it.
+    pub fn owns_file_of(&self, entry: &Entry, all: &[Entry], own: &Path) -> bool {
+        entry.path.starts_with(own) && !all.iter().any(|e| e.path == entry.path && e.id != entry.id)
+    }
+
+    /// Forgets a cluster and keeps it out of the catalog. `all` has the clusters of the catalog, `own` is the folder of the pasted kubeconfigs.
+    /// Returns the file of a pasted kubeconfig that no other cluster needs. Such a cluster does not come back, so nothing about it stays.
+    pub fn remove_cluster(&mut self, entry: &Entry, all: &[Entry], own: &Path) -> Option<PathBuf> {
+        self.clusters.retain(|c| c.id != entry.id);
+        self.views.remove(&entry.id);
+        for cell in self.hotbars.iter_mut().flat_map(|h| &mut h.items) {
+            cell.take_if(|item| item.entity.uid == entry.id);
+        }
+        self.removed_clusters.retain(|r| r.id != entry.id);
+        if self.owns_file_of(entry, all, own) {
+            self.removed_clusters.retain(|r| r.kube_config_path != entry.path);
+            return Some(entry.path.clone());
+        }
+        self.removed_clusters.push(RemovedCluster { id: entry.id.clone(), kube_config_path: entry.path.clone(), context_name: entry.context.clone() });
+        None
+    }
+
+    /// Shows a cluster again.
+    pub fn restore_cluster(&mut self, id: &str) {
+        let Some(at) = self.removed_clusters.iter().position(|r| r.id == id) else { return };
+        let RemovedCluster { id, kube_config_path, context_name } = self.removed_clusters.remove(at);
+        // Only its settings lead to a file that is not in a synced place.
+        if self.settings(&id).is_none() {
+            self.clusters.push(ClusterSettings { id, kube_config_path, context_name, ..Default::default() });
+        }
+    }
+
+    /// The state after its folder moved from `old` to `new`. The paths change, and with them the ids of the clusters in that folder.
+    pub fn moved(self, old: &Path, new: &Path) -> Result<Self> {
+        let place = |path: &Path| path.strip_prefix(old).ok().map(|rest| new.join(rest));
+        let known = self.clusters.iter().map(|c| (&c.id, &c.kube_config_path, &c.context_name));
+        let removed = self.removed_clusters.iter().map(|r| (&r.id, &r.kube_config_path, &r.context_name));
+        let ids: BTreeMap<_, _> = known.chain(removed).filter_map(|(id, path, context)| Some((id.clone(), kubeconfig::id(&place(path)?, context)))).collect();
+        let change = |text: &str| ids.get(text).cloned().or_else(|| Some(place(&files::expand(text))?.display().to_string()));
+        let failed = |e| Error::Invalid(format!("cannot move the settings to {}: {e}", new.display()));
+        serde_json::from_value(changed(serde_json::to_value(&self).map_err(failed)?, &change)).map_err(failed)
+    }
+
     pub fn active_hotbar(&mut self) -> Option<&mut Hotbar> {
         let id = self.active_hotbar_id.clone();
         self.hotbars.iter_mut().find(|h| h.id == id)
+    }
+}
+
+/// Changes all texts and all names in `value`.
+fn changed(value: Value, change: &impl Fn(&str) -> Option<String>) -> Value {
+    match value {
+        Value::String(text) => Value::String(change(&text).unwrap_or(text)),
+        Value::Array(list) => list.into_iter().map(|v| changed(v, change)).collect(),
+        Value::Object(map) => map.into_iter().map(|(key, v)| (change(&key).unwrap_or(key), changed(v, change))).collect(),
+        other => other,
     }
 }
 
@@ -476,8 +543,34 @@ pub fn app_folder(app: &str) -> PathBuf {
     } else if cfg!(windows) {
         std::env::var_os("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from).join(app)
     } else {
-        std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from).join(app)
+        std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()).map_or_else(|| home.join(".config"), PathBuf::from).join(app)
     }
+}
+
+/// The folder of Rens.
+pub fn own_folder() -> PathBuf {
+    app_folder(if cfg!(target_os = "linux") { "rens" } else { "Rens" })
+}
+
+/// Moves the content of the `old` folder of Rens to the `new` one. Without a move it returns `false`, and the old folder stays in use.
+///
+/// The state goes last. So after a crash the next start goes on, and a folder with a state is complete.
+pub fn move_folder(old: &Path, new: &Path) -> std::io::Result<bool> {
+    const STATE: &str = "state.json";
+    if !old.join(STATE).exists() || new.join(STATE).exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(new)?;
+    let names = std::fs::read_dir(old)?.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+    if names.iter().any(|name| new.join(name).exists()) {
+        return Err(std::io::Error::other(format!("{} has files with the same names", new.display())));
+    }
+    for name in names.iter().filter(|name| *name != STATE).chain(&[STATE.into()]) {
+        std::fs::rename(old.join(name), new.join(name))?;
+    }
+    // Only an empty folder goes away. Any other one does no harm.
+    let _ = std::fs::remove_dir(old);
+    Ok(true)
 }
 
 impl PrometheusService {
@@ -572,6 +665,78 @@ mod tests {
 
         std::fs::write(&path, "{").unwrap();
         assert!(State::load(&path, &freelens).is_err());
+    }
+
+    /// A state with a context of the user and two pasted ones in `folder`.
+    fn with_clusters(folder: &Path) -> (State, Vec<Entry>) {
+        let pasted = folder.join("kubeconfigs/abc");
+        let entries: Vec<_> = [(PathBuf::from("/k/config"), "dev"), (pasted.clone(), "one"), (pasted, "two")]
+            .into_iter()
+            .map(|(path, context)| Entry { id: kubeconfig::id(&path, context), path, context: context.into(), server: String::new() })
+            .collect();
+        let mut state = State::default();
+        let mut items = vec![None];
+        for entry in &entries {
+            state.clusters.push(ClusterSettings { id: entry.id.clone(), kube_config_path: entry.path.clone(), context_name: entry.context.clone(), ..Default::default() });
+            state.views.insert(entry.id.clone(), ClusterView { last_page: entry.context.clone(), ..Default::default() });
+            items.push(Some(HotbarItem { entity: HotbarEntity { uid: entry.id.clone(), name: entry.context.clone(), source: None } }));
+        }
+        state.hotbars.push(Hotbar { items, ..Default::default() });
+        (state, entries)
+    }
+
+    #[test]
+    fn a_deleted_cluster_stays_away_until_the_user_wants_it() {
+        let own = Path::new("/r/kubeconfigs");
+        let (mut state, mut all) = with_clusters(Path::new("/r"));
+        let [dev, one, two] = [0, 1, 2].map(|ix| all[ix].clone());
+        // The kubeconfig of the user stays, so the cluster is only hidden.
+        assert_eq!(state.remove_cluster(&dev, &all, own), None);
+        assert!(state.is_removed(&dev.id) && state.settings(&dev.id).is_none() && !state.views.contains_key(&dev.id));
+        assert!(state.hotbars[0].items[1].is_none() && state.hotbars[0].items.len() == 4);
+        state.restore_cluster(&dev.id);
+        assert!(!state.is_removed(&dev.id) && state.settings(&dev.id).is_some_and(|c| c.context_name == "dev"));
+        // The other context of the pasted file still needs the file. After it nothing does.
+        assert_eq!(state.remove_cluster(&one, &all, own), None);
+        assert!(state.is_removed(&one.id));
+        all.remove(1);
+        assert_eq!(state.remove_cluster(&two, &all, own), Some(two.path.clone()));
+        assert!(state.removed_clusters.is_empty());
+        assert_eq!(state.clusters.len(), 1);
+    }
+
+    #[test]
+    fn a_new_folder_keeps_the_clusters() {
+        let dir = TempDir::new("move");
+        let (old, new) = (dir.0.join("before"), dir.0.join("after"));
+        let (mut state, entries) = with_clusters(&old);
+        state.preferences.download_binaries_path = old.join("tools").display().to_string();
+        state.remove_cluster(&entries[2], &entries, &old.join("kubeconfigs"));
+        state.save(&old.join("state.json")).unwrap();
+        files::write_private(&entries[1].path, b"x").unwrap();
+        // Only the folder of the running programs can be there before the move.
+        std::fs::create_dir_all(new.join("run")).unwrap();
+        assert!(move_folder(&old, &new).unwrap());
+        assert!(!old.exists() && new.join("kubeconfigs/abc").exists());
+        assert!(!move_folder(&old, &new).unwrap());
+
+        let (read, _) = State::load(&new.join("state.json"), &dir.0.join("none")).unwrap();
+        let read = read.moved(&old, &new).unwrap();
+        let path = new.join("kubeconfigs/abc");
+        let (one, two) = (kubeconfig::id(&path, "one"), kubeconfig::id(&path, "two"));
+        assert_eq!((&read.clusters[0].id, &read.clusters[0].kube_config_path), (&entries[0].id, &entries[0].path));
+        assert_eq!((&read.clusters[1].id, &read.clusters[1].kube_config_path), (&one, &path));
+        assert_eq!((read.views[&one].last_page.as_str(), read.hotbars[0].items[2].as_ref().unwrap().entity.uid.as_str()), ("one", one.as_str()));
+        assert!(read.is_removed(&two));
+        assert_eq!(read.preferences.download_binaries_path, new.join("tools").display().to_string());
+        assert_eq!(read.clone().moved(&old, &new).unwrap(), read);
+
+        // Two complete folders stay as they are, and a file with the same name stops the move.
+        state.save(&old.join("state.json")).unwrap();
+        assert!(!move_folder(&old, &new).unwrap());
+        std::fs::remove_file(new.join("state.json")).unwrap();
+        std::fs::create_dir_all(old.join("run")).unwrap();
+        assert!(move_folder(&old, &new).is_err() && old.join("state.json").exists());
     }
 
     #[test]

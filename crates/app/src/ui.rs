@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{EditorState, TabSize};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
@@ -219,6 +221,19 @@ pub fn choice(title: &'static str, items: Vec<SharedString>, chosen: usize, choo
             menu.item(PopupMenuItem::new(item.clone()).checked(ix == chosen).on_click(move |_, window, cx| choose(ix, window, cx)))
         })
     })
+}
+
+/// Asks before something closes that has text of the user in it.
+pub fn ask_discard(text: String, window: &mut Window, cx: &mut App, then: impl Fn(&mut Window, &mut App) + 'static) {
+    let (text, then) = (SharedString::from(text), Rc::new(then));
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let then = then.clone();
+        let props = DialogButtonProps::default().ok_text("Discard").ok_variant(ButtonVariant::Danger).show_cancel(true);
+        dialog.title("Discard your changes?").description(text.clone()).button_props(props).on_ok(move |_, window, cx| {
+            then(window, cx);
+            true
+        })
+    });
 }
 
 /// An editor for YAML that follows the settings of the app.

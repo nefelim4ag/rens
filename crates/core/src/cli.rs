@@ -16,7 +16,7 @@ use crate::json::Json;
 use crate::programs::Loaded;
 use crate::cluster::RUNTIME;
 use crate::shell_env::Env;
-use crate::state::{ClusterSettings, Preferences};
+use crate::state::{self, ClusterSettings, Preferences};
 use crate::{Error, Result, edit, files};
 
 /// A running program that is found with the environment of the login shell. Its kubeconfig is deleted when this is dropped.
@@ -37,6 +37,48 @@ const VERBS: [&str; 7] = ["apply", "attach", "create", "debug", "drain", "exec",
 
 pub fn is_allowed(args: &[impl AsRef<str>]) -> bool {
     args.first().is_some_and(|verb| VERBS.contains(&verb.as_ref()))
+}
+
+/// Where each `Cli` has its folder. The temporary folder of macOS and of Windows belongs to the user, and the one of Linux to all users.
+fn folder() -> PathBuf {
+    if cfg!(all(target_os = "linux", not(test))) { state::own_folder().join("run") } else { std::env::temp_dir() }
+}
+
+/// Makes a folder that only the user can open. One that exists already is not ours, so the next number is tried.
+fn new_folder(parent: &Path) -> Result<PathBuf> {
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
+    std::fs::create_dir_all(parent)?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    loop {
+        let folder = parent.join(format!("rens-{}-{}", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed)));
+        match builder.create(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Error::Command(format!("cannot make the folder {}: {e}", folder.display()))),
+        }
+    }
+}
+
+/// Deletes the folders that a crash left. Other systems clean their temporary folder themselves.
+#[cfg(target_os = "linux")]
+pub fn clean() {
+    delete_old(&folder(), |pid| !Path::new("/proc").join(pid).exists());
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn delete_old(parent: &Path, is_gone: impl Fn(&str) -> bool) {
+    // Without the folder there is nothing to delete.
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let pid = name.strip_prefix("rens-").and_then(|n| n.split_once('-')).map(|(pid, _)| pid).filter(|pid| pid.parse::<u32>().is_ok());
+        if pid.is_some_and(&is_gone)
+            && let Err(error) = std::fs::remove_dir_all(entry.path())
+        {
+            eprintln!("rens: cannot delete {}: {error}", entry.path().display());
+        }
+    }
 }
 
 /// The first path that is set, or the program of this name in the `PATH` of `env`.
@@ -73,11 +115,8 @@ impl Cli {
     }
 
     fn with(config: &Kubeconfig, kubectl: PathBuf, helm: Option<PathBuf>, mut env: Env, mut helm_env: Env) -> Result<Self> {
-        static NUMBER: AtomicU32 = AtomicU32::new(0);
         let text = serde_json::to_vec(config).map_err(|e| Error::Kubeconfig(e.to_string()))?;
-        // shortcut: a crash leaves the file in the private temporary folder, delete old ones at the start if that matters
-        let name = format!("rens-{}-{}/kubeconfig", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
-        let kubeconfig = std::env::temp_dir().join(name);
+        let kubeconfig = new_folder(&folder())?.join("kubeconfig");
         files::write_private(&kubeconfig, &text)?;
         for env in [&mut env, &mut helm_env] {
             env.insert("KUBECONFIG".into(), kubeconfig.display().to_string());
@@ -413,6 +452,31 @@ mod tests {
             assert!(line.contains(&format!("={}={seen}={}/{history}", config.display(), home.display())), "{shell}: {text}");
             assert!(!line.ends_with("/own"), "{shell}: {text}");
         }
+    }
+
+    #[test]
+    fn a_private_folder_is_new_and_goes_with_its_program() {
+        let dir = TempDir::new("cli-folder");
+        let first = new_folder(&dir.0).unwrap();
+        // Another user made the next ones before Rens.
+        let number: u32 = first.display().to_string().rsplit('-').next().unwrap().parse().unwrap();
+        let name = |pid: &str, number: u32| dir.0.join(format!("rens-{pid}-{number}"));
+        let own = std::process::id().to_string();
+        for next in number + 1..number + 20 {
+            std::fs::create_dir(name(&own, next)).unwrap();
+        }
+        let second = new_folder(&dir.0).unwrap();
+        assert!(second.display().to_string().rsplit('-').next().unwrap().parse::<u32>().unwrap() >= number + 20);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&second).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        for other in ["rens-7-1", "rens-x-1", "rens", "state"] {
+            std::fs::create_dir(dir.0.join(other)).unwrap();
+        }
+        delete_old(&dir.0, |pid| pid == "7");
+        assert!(!name("7", 1).exists() && second.exists() && dir.0.join("rens-x-1").exists() && dir.0.join("state").exists());
     }
 
     #[test]

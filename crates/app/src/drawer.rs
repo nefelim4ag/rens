@@ -365,6 +365,10 @@ impl Drawer {
         .detach();
     }
 
+    pub fn is_changed(&self, cx: &App) -> bool {
+        !self.changed_fields(cx).is_empty()
+    }
+
     /// The key, the value that the user started from and the new one.
     fn changed_fields(&self, cx: &App) -> Vec<(String, Option<String>, String)> {
         let changed = |(key, field): (&String, &Field)| {
@@ -841,7 +845,10 @@ impl Drawer {
                 // The panel can be closed while a menu is open.
                 _ = this.update(cx, |this, cx| {
                     this.dock.update(cx, |dock, cx| dock.act(&this.object, action.clone(), window, cx));
-                    cx.emit(ListEvent::Close);
+                    // The panel stays when it has text of the user.
+                    if !this.is_changed(cx) {
+                        cx.emit(ListEvent::Close);
+                    }
                 });
             }
         };

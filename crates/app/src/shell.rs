@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -111,7 +111,7 @@ impl Shell {
                     && event.keystroke.key == "escape"
                     && let Some(pane) = this.clusters.get(id)
                 {
-                    pane.update(cx, |pane, cx| pane.close_drawer(cx));
+                    pane.update(cx, |pane, cx| pane.ask_close_drawer(window, cx));
                 }
             }),
             cx.observe(&store(cx), |this, _, cx| {
@@ -426,6 +426,53 @@ impl Shell {
         cx.notify();
     }
 
+    /// The user wants to disconnect. Text that is not saved needs a question first.
+    fn ask_disconnect(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let lost = self.unsaved(id, cx);
+        if lost.is_empty() {
+            return self.disconnect(id, window, cx);
+        }
+        let (this, id) = (cx.entity().downgrade(), id.to_owned());
+        ui::ask_discard(format!("The text is not saved: {}", lost.join(", ")), window, cx, move |window, cx| _ = this.update(cx, |this, cx| this.disconnect(&id, window, cx)));
+    }
+
+    fn unsaved(&self, id: &str, cx: &App) -> Vec<String> {
+        self.clusters.get(id).map(|pane| pane.read(cx).unsaved(cx)).unwrap_or_default()
+    }
+
+    /// Asks, then deletes a cluster from the catalog.
+    fn delete_cluster(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let store = store(cx).read(cx);
+        let Some(entry) = store.entry(id).cloned() else { return };
+        let name = display_name(&store.settings(id).preferences.cluster_name, &entry);
+        let mut text = "The cluster itself does not change. Rens forgets its settings for this cluster.".to_owned();
+        text += &if store.owns_file_of(&entry) {
+            " Its pasted kubeconfig is deleted, and that cannot be undone.".to_owned()
+        } else {
+            format!(" The context {} stays in {}. You can restore the cluster in Preferences, Kubernetes.", entry.context, entry.path.display())
+        };
+        let lost = self.unsaved(id, cx);
+        if !lost.is_empty() {
+            text += &format!("\nThe text is not saved: {}", lost.join(", "));
+        }
+        let (this, text) = (cx.entity().downgrade(), SharedString::from(text));
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (this, entry) = (this.clone(), entry.clone());
+            let props = DialogButtonProps::default().ok_text("Delete").ok_variant(ButtonVariant::Danger).show_cancel(true);
+            dialog.title(format!("Delete the cluster {name} from the catalog?")).description(text.clone()).button_props(props).on_ok(move |_, window, cx| {
+                _ = this.update(cx, |shell, cx| {
+                    // The open cluster and the page of its settings would write the settings again.
+                    shell.disconnect(&entry.id, window, cx);
+                    if shell.page == Page::Settings(entry.id.clone()) {
+                        shell.go(Page::Catalog, window, cx);
+                    }
+                    crate::store::store(cx).update(cx, |store, cx| store.remove_cluster(&entry, cx));
+                });
+                true
+            })
+        });
+    }
+
     /// The menu of a cluster in the hotbar and in the catalog.
     fn thing_menu(&self, id: &str, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let (this, id) = (cx.entity().downgrade(), id.to_owned());
@@ -440,10 +487,11 @@ impl Shell {
                 PopupMenuItem::new(title).on_click(move |_, window, cx| _ = this.update(cx, |shell, cx| act(shell, window, cx)))
             };
             let (settings, own) = (id.clone(), id.clone());
-            let (details, link) = (id.clone(), id.clone());
+            let (details, link, cluster) = (id.clone(), id.clone(), id.clone());
             menu.when(shell.read(cx).page == Page::Catalog, |menu| menu.item(item("View Details", Box::new(move |shell, _, cx| shell.show_details(Some(details.clone()), cx)))))
                 .when(entry.is_some(), |menu| menu.item(item("Settings", Box::new(move |shell, window, cx| shell.go(Page::Settings(settings.clone()), window, cx)))))
-                .when(connected, |menu| menu.item(item("Disconnect", Box::new(move |shell, window, cx| shell.disconnect(&own, window, cx)))))
+                .when(connected, |menu| menu.item(item("Disconnect", Box::new(move |shell, window, cx| shell.ask_disconnect(&own, window, cx)))))
+                .when(entry.is_some(), |menu| menu.item(item("Delete", Box::new(move |shell, window, cx| shell.delete_cluster(&cluster, window, cx)))))
                 .when(web_link(&id, cx).is_some(), |menu| menu.item(item("Delete", Box::new(move |shell, window, cx| shell.delete_link(&link, window, cx)))))
                 .item({
                     let id = id.clone();
@@ -770,25 +818,13 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, px, size, test::TestWindowExt};
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt};
     use super::{Page, Shell, Update};
 
     /// The window of the app with an empty profile in the folder.
     fn open(profile: &std::path::Path, cx: &mut TestAppContext) -> (Entity<Shell>, WindowHandle<Root>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-            crate::commands::init(cx);
-            crate::store::init_test_profile(profile, cx);
-            crate::theme::load(&crate::store::store(cx).read(cx).state.preferences.clone(), "", cx).unwrap();
-        });
-        let mut shell = None;
-        let window = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
-            let view = cx.new(|cx| Shell::new(window, cx));
-            shell = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        (shell.unwrap(), window)
+        cx.update(crate::commands::init);
+        crate::store::test_window(profile, cx, Shell::new)
     }
 
     #[gpui_kit::test]
@@ -841,6 +877,45 @@ mod tests {
                 assert!(shell.read(cx).page == page, "navigation failed after clicking {button}");
             }
         }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_cluster_is_deleted_from_the_catalog(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (shell, window) = open(profile.path(), cx);
+        let text = "clusters: [{name: c, cluster: {server: 'https://127.0.0.1:1'}}]\ncontexts: [{name: one, context: {cluster: c, user: u}}, {name: two, context: {cluster: c, user: u}}]\n";
+        let folder = cx.update(|cx| crate::store::store(cx).read(cx).kubeconfig_folder());
+        let entries = rens_core::kubeconfig::add_pasted(text, &folder).unwrap();
+        let file = entries[0].path.clone();
+        cx.update(|cx| crate::store::store(cx).update(cx, |store, cx| store.add_clusters(entries.clone(), cx)));
+        let mut delete = |id: &str, answer: &'static str| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                shell.update(cx, |shell, cx| shell.delete_cluster(id, window, cx));
+                window.render_frame(cx);
+                window.click(answer, cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| crate::store::store(cx).read(cx).entries.iter().map(|e| e.context.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(delete(&entries[0].id, "cancel"), ["one", "two"]);
+        assert_eq!(delete(&entries[0].id, "ok"), ["two"]);
+        assert!(file.exists());
+        assert!(delete(&entries[1].id, "ok").is_empty());
+        assert!(!file.exists());
+        // The same text brings both back.
+        let entries = rens_core::kubeconfig::add_pasted(text, &folder).unwrap();
+        cx.update(|cx| {
+            crate::store::store(cx).update(cx, |store, cx| {
+                store.add_clusters(entries, cx);
+                assert_eq!((store.entries.len(), store.state.removed_clusters.len()), (2, 0));
+                let first = store.entries[0].clone();
+                store.remove_cluster(&first, cx);
+                assert_eq!((store.entries.len(), store.state.removed_clusters.len()), (1, 1));
+                store.restore_cluster(&first.id, cx);
+                assert_eq!((store.entries.len(), store.state.removed_clusters.len()), (2, 0));
+            });
+        });
     }
 
     #[test]

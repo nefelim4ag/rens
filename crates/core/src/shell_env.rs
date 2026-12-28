@@ -76,7 +76,12 @@ pub async fn load(shell: Option<&str>) -> Result<Env> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     // An interactive shell must not take the terminal that Rens may have been started from.
-    command.process_group(0);
+    // A new process group is not enough: zsh finds the terminal through `/dev/tty` and stops until it is in the foreground.
+    // A new session has no terminal.
+    // SAFETY: the closure runs between fork and exec, and `setsid` is async-signal-safe and allocates nothing.
+    unsafe {
+        command.pre_exec(|| nix::unistd::setsid().map(drop).map_err(Into::into));
+    }
     let output = tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
         .map_err(|_| Error::Command(format!("{shell} did not finish in 30 s. Check its start-up files.")))?

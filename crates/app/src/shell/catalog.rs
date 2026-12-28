@@ -192,7 +192,7 @@ impl Shell {
         let Some(link) = web_link(id, cx) else { return };
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let id = link.id.clone();
-            dialog.title(format!("Remove the web link \"{}\" from Rens?", link.name)).button_props(DialogButtonProps::default().ok_text("Remove").show_cancel(true)).on_ok(move |_, _, cx| {
+            dialog.title(format!("Remove the web link \"{}\" from Rens?", link.name)).button_props(DialogButtonProps::default().ok_text("Remove").ok_variant(ButtonVariant::Danger).show_cancel(true)).on_ok(move |_, _, cx| {
                 store(cx).update(cx, |store, cx| store.change(cx, |state| state.web_links.retain(|l| l.id != id)));
                 true
             })

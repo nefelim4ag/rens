@@ -635,4 +635,26 @@ mod tests {
         assert_eq!(step(&mut |window, cx| dock.update(cx, |dock, cx| dock.ask_close(dock.active, super::Close::All, window, cx))), 1);
         assert_eq!(step(&mut |window, cx| window.click("ok", cx)), 0);
     }
+    #[gpui_kit::test]
+    fn enter_does_not_confirm_a_dangerous_action(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (dock, window) = crate::store::test_window(profile.path(), cx, |_, cx| Dock::new(None, cx));
+        let done = std::rc::Rc::new(std::cell::Cell::new(0));
+        for (ok, count) in [("Restart", 0), ("Apply", 0), ("Resume", 1)] {
+            let told = done.clone();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                dock.update(cx, |dock, cx| dock.confirm("Sure?".into(), ok, window, cx, move |_, _, _| told.set(told.get() + 1)));
+                window.render_frame(cx);
+            }).unwrap();
+            // A dialog takes no answer before its first frame is done.
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.press("enter", cx);
+            }).unwrap();
+            cx.run_until_parked();
+            assert_eq!(done.get(), count, "{ok}");
+        }
+    }
 }

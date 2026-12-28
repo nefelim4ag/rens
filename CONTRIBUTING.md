@@ -68,3 +68,14 @@ gh pr create --base develop --fill
 
    If this pull request has conflicts, create a branch from `develop`, merge `main` into
    it, and open the pull request from that branch.
+
+## macOS signature
+
+All releases have the signature of one self-signed certificate, `assets/app/signing.crt`.
+With the same signature, macOS sees a new version as the same app. Apple does not notarize Rens.
+
+- The secrets `MACOS_CERTIFICATE` and `MACOS_CERTIFICATE_PASSWORD` hold the key. A release
+  without them fails. Other builds then get an ad hoc signature.
+- GitHub does not show the secrets again, so the owner must keep a copy of the key.
+- A new key makes the next version a new app for macOS. Replace `assets/app/signing.crt` and
+  the secrets, and put the new SHA-1 in `scripts/install-macos.sh`.

@@ -92,8 +92,32 @@ jobs:
 
       - name: Package macOS
         if: steps.release.outcome == 'success' && runner.os == 'macOS'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
           test "$(uname -m)" = arm64
+          signer=$(openssl x509 -in assets/app/signing.crt -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          grep -q "signer=$signer\$" scripts/install-macos.sh
+          if [[ -n "$CERTIFICATE" ]]; then
+            # codesign does not use a certificate that the computer does not trust.
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain assets/app/signing.crt
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            password=$(openssl rand -hex 16)
+            base64 -d <<< "$CERTIFICATE" > "$RUNNER_TEMP/signing.p12"
+            security create-keychain -p "$password" "$keychain"
+            security set-keychain-settings -u -t 3600 "$keychain"
+            security unlock-keychain -p "$password" "$keychain"
+            security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -f pkcs12 -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            rm "$RUNNER_TEMP/signing.p12"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+            security list-keychains -d user -s "$keychain" login.keychain-db
+            export SIGN="$signer"
+          elif [[ "$GITHUB_REF_TYPE" == tag || "$GITHUB_BASE_REF" == main ]]; then
+            # Another signature would make the release a new app for macOS.
+            echo "::error::A release needs the secrets MACOS_CERTIFICATE and MACOS_CERTIFICATE_PASSWORD"
+            exit 1
+          fi
           BIN=target/release/rens scripts/bundle.sh
           hdiutil verify target/Rens.dmg
           mkdir dist
@@ -141,10 +165,21 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           sha256sum "Rens-$version-macos-arm64.dmg" "Rens-$version-windows-x64.zip" "Rens-$version-linux-x64.tar.gz" > SHA256SUMS
+          notes='Download the DMG for Apple Silicon, the ZIP for Windows x64, or the tar.gz for Linux x64.
+
+          **macOS:** this command installs or updates Rens in Applications, and macOS opens it without a question:
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/rvvg/rens/main/scripts/install-macos.sh | sh
+          ```
+
+          Apple did not notarize the app. If you download the DMG with a browser, allow Rens in System Settings, Privacy & Security, Open Anyway.
+
+          **Windows:** the executable is unsigned. Install kubectl and Helm separately and add them to PATH.'
           # A release made on the GitHub website already exists here: keep its text and add the files.
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null ||
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Rens $version" --generate-notes \
-            --notes "Download the DMG for Apple Silicon, the ZIP for Windows x64, or the tar.gz for Linux x64. The macOS app is ad hoc signed and has not been notarized. The Windows executable is unsigned. On Windows, install kubectl and Helm separately and add them to PATH."
+            --notes "$notes"
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
             ./*.dmg ./*.zip ./*.tar.gz SHA256SUMS

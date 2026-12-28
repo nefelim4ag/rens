@@ -117,7 +117,7 @@ Rens stores its settings in `state.json`:
 | Windows | `%APPDATA%\Rens` |
 | Linux | `~/.config/rens`, or `$XDG_CONFIG_HOME/rens` |
 
-Until version 0.1.6 the folder on Linux was `~/.config/Rens`. The next version moves
+Until version 0.1.6 the folder on Linux was `~/.config/Rens`. Version 0.1.7 moves
 its content to the new folder at the first start. The kubeconfigs of running terminals
 and of Helm are in `~/.config/rens/run`, and only you can read them.
 

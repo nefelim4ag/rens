@@ -32,6 +32,13 @@ pub struct Cli {
     pub helm_env: Env,
 }
 
+/// All that Rens runs kubectl for. It reads the cluster through the `kube` library, so there is no `get`, `describe` or `logs`.
+const VERBS: [&str; 7] = ["apply", "attach", "create", "debug", "drain", "exec", "port-forward"];
+
+pub fn is_allowed(args: &[impl AsRef<str>]) -> bool {
+    args.first().is_some_and(|verb| VERBS.contains(&verb.as_ref()))
+}
+
 /// The first path that is set, or the program of this name in the `PATH` of `env`.
 fn program(own: &[&String], name: &str, env: &Env) -> Option<PathBuf> {
     own.iter().find(|p| !p.trim().is_empty()).map(|p| files::expand(p.trim())).or_else(|| find(name, env))
@@ -80,6 +87,7 @@ impl Cli {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        debug_assert!(is_allowed(args), "see VERBS: kubectl {args:?}");
         let mut command = Command::new(&self.kubectl);
         command.args(args).env_clear().envs(&self.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         command

@@ -161,9 +161,9 @@ impl ListView {
         self.refresh(cx);
     }
 
-    /// The rows, when all of them came.
+    /// The rows, when all of them came. A later error does not make them wrong.
     pub fn loaded_rows(&self) -> Option<Vec<Arc<Row>>> {
-        (self.loaded && self.error.is_none()).then(|| self.rows.values().cloned().collect())
+        self.loaded.then(|| self.rows.values().cloned().collect())
     }
 
     fn insert(&mut self, rows: Vec<Arc<Row>>) {

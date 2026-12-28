@@ -90,7 +90,7 @@ This checklist is based on the Freelens source at tag `v2.2.0`.
 - [~] ingress-details (The names in TLS open the secret with the certificate. In Freelens they are plain text.)
 - [~] job-details
 - [x] kube-event-details
-- [x] kube-object-details
+- [x] kube-object-details (In Rens the menu of a label or an annotation also copies all of it, its key or its value.)
 - [x] kubernetes-cluster-details.injectable
 - [~] lease-details
 - [~] limit-range-details

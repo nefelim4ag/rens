@@ -9,7 +9,7 @@ use futures::StreamExt;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
@@ -450,8 +450,9 @@ impl Drawer {
                 (false, None) => "This key was removed from the cluster while you edited its value.",
             };
             let now = question.now.as_ref().map(|now| {
+                let id = format!("now/{key}");
                 if &*self.target.kind != "Secret" {
-                    return text_block(now, cx);
+                    return text_block(id, now, cx);
                 }
                 let (icon, tip) = if question.is_shown { ("visibility_off", "Hide") } else { ("visibility", "Show") };
                 let name = key.to_owned();
@@ -461,7 +462,7 @@ impl Drawer {
                         cx.notify();
                     }
                 });
-                let text = if question.is_shown { text_block(now, cx) } else { text_block(&"•".repeat(12), cx) };
+                let text = if question.is_shown { text_block(id, now, cx) } else { text_block(id, &"•".repeat(12), cx) };
                 let button = ui::icon_button(SharedString::from(format!("secret-now/{key}")), icon, tip, ui::ICON_SMALL, cx).on_click(toggle).test_support();
                 div().flex().items_start().gap(px(8.)).child(div().flex_1().min_w_0().child(text)).child(button)
             });
@@ -635,7 +636,7 @@ impl Drawer {
             }
             Detail::Code(name, text, _) | Detail::ConfigValue { key: name, value: text } => {
                 let field = if matches!(detail, Detail::ConfigValue { .. }) { self.fields.get(name) } else { None };
-                let body = if let Some(field) = field { self.render_field(name, field, cx) } else { text_block(text, cx).into_any_element() };
+                let body = if let Some(field) = field { self.render_field(name, field, cx) } else { text_block(id, text, cx).into_any_element() };
                 div().py(px(8.)).child(div().pb(px(4.)).child(name.clone())).child(body).into_any_element()
             }
             Detail::SecretValue { key, base64 } => {
@@ -645,7 +646,7 @@ impl Drawer {
                 let decoded = if shown { details::decode(base64) } else { None };
                 let text = if shown { decoded.unwrap_or_else(|| base64.clone()) } else { "•".repeat(12) };
                 let field = self.fields.get(key).filter(|_| shown);
-                let body = if let Some(field) = field { self.render_field(key, field, cx) } else { text_block(&text, cx).into_any_element() };
+                let body = if let Some(field) = field { self.render_field(key, field, cx) } else { text_block(format!("{id}/text"), &text, cx).into_any_element() };
                 let (icon, tip) = if shown { ("visibility_off", "Hide") } else { ("visibility", "Show") };
                 div()
                     .py(px(8.))
@@ -714,7 +715,7 @@ impl Drawer {
         let button = ui::icon_button(SharedString::from(format!("{id}/{key}/show")), icon, tip, ui::ICON_SMALL, cx)
             .on_click(cx.listener(move |this, _, window, cx| this.reveal(target.clone(), name.clone(), window, cx)))
             .test_support();
-        let text = shown.map_or_else(|| label.unwrap_or_else(|| "•".repeat(12).into_any_element()), |value| value.clone().into_any_element());
+        let text = shown.map_or_else(|| label.unwrap_or_else(|| "•".repeat(12).into_any_element()), |value| ui::selectable(SharedString::from(format!("{id}/{key}/text")), value.clone()).into_any_element());
         div().max_w_full().flex().items_center().gap(px(8.)).child(div().min_w_0().child(text)).child(button).into_any_element()
     }
 
@@ -726,7 +727,7 @@ impl Drawer {
         let Some(key) = &source.key else {
             // All values, each on a line of its own.
             let lines: Vec<_> = values.into_iter().flat_map(|v| v.pairs("")).map(|(key, value)| {
-                let value = if is_secret { self.render_secret(&source.object, key, None, &id, cx) } else { value.str("").to_owned().into_any_element() };
+                let value = if is_secret { self.render_secret(&source.object, key, None, &id, cx) } else { ui::selectable(SharedString::from(format!("{id}/{key}")), value.str("").to_owned()).into_any_element() };
                 div().flex().gap(px(8.)).child(format!("{}{key} : ", source.prefix)).child(div().min_w_0().child(value)).into_any_element()
             }).collect();
             return if lines.is_empty() { link } else { div().w_full().flex().flex_col().gap(px(4.)).children(lines).into_any_element() };
@@ -735,7 +736,7 @@ impl Drawer {
             return self.render_secret(&source.object, key, Some(link), &id, cx);
         }
         match values.and_then(|v| v.get(key)).and_then(Value::as_str) {
-            Some(value) => div().max_w_full().child(value.to_owned()).into_any_element(),
+            Some(value) => ui::selectable(id, value.to_owned()).max_w_full().into_any_element(),
             None => link,
         }
     }
@@ -745,25 +746,13 @@ impl Drawer {
         let one = |(ix, part): (usize, &Part)| {
             let key = SharedString::from(format!("{id}#{ix}"));
             match part {
-                Part::Text(text) => div().max_w_full().child(text.clone()).into_any_element(),
-                Part::Status(text, t) => div().text_color(tone(*t, cx)).child(text.clone()).into_any_element(),
+                Part::Text(text) => ui::selectable(key, text.clone()).max_w_full().into_any_element(),
+                Part::Status(text, t) => ui::selectable(key, text.clone()).max_w_full().text_color(tone(*t, cx)).into_any_element(),
                 Part::Bool(value) => {
                     let color = if *value { p.color_success } else { p.color_error };
                     div().text_color(color).child(if *value { "True" } else { "False" }).into_any_element()
                 }
-                Part::Badge(text, t, tip) => {
-                    let tip = SharedString::from(tip.clone());
-                    div()
-                        .id(key)
-                        .max_w_full()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(3.))
-                        .map(|el| if *t == Tone::Plain { el.bg(p.color_vague) } else { el.bg(tone(*t, cx)).text_color(white()) })
-                        .when(!tip.is_empty(), |el| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
-                        .child(text.clone())
-                        .into_any_element()
-                }
+                Part::Badge(text, t, tip) => badge(key, text, *t, tip, cx).into_any_element(),
                 Part::Link(text, target) => {
                     let target = target.clone();
                     link(key, text.clone(), p.primary)
@@ -775,14 +764,14 @@ impl Drawer {
                     let target = url.clone();
                     link(key, url.clone(), p.primary).on_click(move |_, _, cx| cx.open_url(&target)).into_any_element()
                 }
-                Part::Time(at) => div().child(format!("{} ago ({})", format::age(now - at), format::local_time(*at))).into_any_element(),
+                Part::Time(at) => ui::selectable(key, format!("{} ago ({})", format::age(now - at), format::local_time(*at))).max_w_full().into_any_element(),
                 Part::Expiry(at) => {
                     let left = at - now;
                     let color = if left <= 0 { p.color_error } else if left <= 30 * 86400 { p.color_warning } else { p.text_color_primary };
                     let text = if left <= 0 { format!("{} ago", format::age(-left)) } else { format!("in {}", format::age(left)) };
                     // The last hours of the year 9999 have no local time.
                     let time = Some(format::local_time(*at)).filter(|t| !t.is_empty()).map(|t| format!(" ({t})")).unwrap_or_default();
-                    div().text_color(color).child(format!("{text}{time}")).into_any_element()
+                    ui::selectable(key, format!("{text}{time}")).max_w_full().text_color(color).into_any_element()
                 }
                 Part::Value(source) => self.render_value(source, key, cx),
                 Part::Port(port) => self.render_port(port, key, cx),
@@ -1111,11 +1100,35 @@ fn value_of(detail: &Detail) -> Option<(&str, String, bool)> {
     Some((key, value, can_edit))
 }
 
+/// A label, an annotation or another short text on a colour. Its menu copies it.
+fn badge(id: SharedString, text: &str, color: Tone, tip: &str, cx: &App) -> impl IntoElement {
+    let (tip, copied) = (SharedString::from(tip.to_owned()), text.to_owned());
+    ui::selectable(id, text.to_owned())
+        .max_w_full()
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(3.))
+        .map(|el| if color == Tone::Plain { el.bg(pal(cx).color_vague) } else { el.bg(tone(color, cx)).text_color(white()) })
+        .when(!tip.is_empty(), |el| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
+        .test_support()
+        .context_menu(move |menu, _, _| {
+            copies(&copied).into_iter().fold(menu, |menu, (title, text)| {
+                menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+            })
+        })
+}
+
+/// What the menu of a label, an annotation or another badge copies.
+fn copies(text: &str) -> Vec<(&'static str, String)> {
+    let parts = text.split_once('=').map(|(key, value)| [("Copy key", key.to_owned()), ("Copy value", value.to_owned())]);
+    std::iter::once(("Copy", text.to_owned())).chain(parts.into_iter().flatten()).collect()
+}
+
 fn field_input(state: &Entity<TextareaState>) -> Div {
     div().font_family("RobotoMono Nerd Font").text_size(px(12.)).child(Textarea::new(state))
 }
 
-fn text_block(text: &str, cx: &App) -> Div {
+fn text_block(id: String, text: &str, cx: &App) -> Div {
     let p = pal(cx);
     let cut = text.char_indices().nth(TEXT_LIMIT).map(|(at, _)| at);
     let shown = cut.and_then(|at| text.get(..at)).unwrap_or(text);
@@ -1127,7 +1140,7 @@ fn text_block(text: &str, cx: &App) -> Div {
         .rounded(px(3.))
         .font_family("RobotoMono Nerd Font")
         .text_size(px(12.))
-        .child(SharedString::from(shown.to_owned()))
+        .child(ui::selectable(SharedString::from(id), shown.to_owned()))
         .when(cut.is_some(), |el| el.child(div().pt(px(8.)).text_color(p.color_warning).child("The text is too long to show all of it.")))
 }
 
@@ -1146,6 +1159,11 @@ impl Render for Drawer {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Context, TestAppContext, Window, div};
+    use rens_core::model::Tone;
+
     use super::Seen;
 
     fn new() -> Seen {
@@ -1162,6 +1180,44 @@ mod tests {
 
     fn sent(text: &str) -> Option<(String, bool)> {
         Some((text.to_owned(), false))
+    }
+
+    struct Label;
+
+    impl Render for Label {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(super::badge("label".into(), "team=payments", Tone::Plain, "", cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_a_label_copies_its_value(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_, window) = crate::store::test_window(profile.path(), cx, |_, _| Label);
+        for step in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                match step {
+                    0 => window.right_click("label", cx),
+                    1 => window.press("down", cx),
+                    _ => {
+                        window.press("down", cx);
+                        window.press("down", cx);
+                        window.press("enter", cx);
+                    }
+                }
+            }).unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()).as_deref(), Some("payments"));
+    }
+
+    #[test]
+    fn a_label_is_copied_whole_or_in_parts() {
+        let texts = |text| super::copies(text).into_iter().map(|(_, text)| text).collect::<Vec<_>>();
+        assert_eq!(texts("app.kubernetes.io/name=web"), ["app.kubernetes.io/name=web", "app.kubernetes.io/name", "web"]);
+        assert_eq!(texts("query=a=b"), ["query=a=b", "query", "a=b"]);
+        assert_eq!(texts("Ready"), ["Ready"]);
     }
 
     #[test]

@@ -147,6 +147,10 @@ impl ClusterPane {
         Layout { sort: view.sort.get(table).cloned(), widths: view.widths.get(table).cloned().unwrap_or_default(), toggled: toggled.unwrap_or_default() }
     }
 
+    fn is_open(&self, table: &str) -> bool {
+        self.keeps.as_ref().is_some_and(|(open, _)| open == table)
+    }
+
     /// Reads the usual lists before the user opens them.
     pub(super) fn preload(&mut self, cx: &mut Context<Self>) {
         const KINDS: [(&str, &str); 9] = [("", "Pod"), ("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "DaemonSet"), ("", "Service"), ("networking.k8s.io", "Ingress"), ("", "Node"), ("batch", "Job"), ("batch", "CronJob")];
@@ -159,8 +163,7 @@ impl ClusterPane {
                     let asked = this.update(&mut cx, |this, cx| {
                         let Status::Ready(cluster) = &this.status else { return None };
                         let kind = cluster.kind(group, name)?.clone();
-                        let is_open = this.keeps.as_ref().is_some_and(|(table, _)| *table == *kind.table);
-                        (!is_open && !this.kept.has(&kind.table)).then(|| (cluster.client.clone(), kind, this.query(cluster, cx)))
+                        (!this.is_open(&kind.table) && !this.kept.has(&kind.table)).then(|| (cluster.client.clone(), kind, this.query(cluster, cx)))
                     });
                     let Ok(Some((client, kind, query))) = asked else { return };
                     let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
@@ -169,7 +172,7 @@ impl ClusterPane {
                     let Ok(Some(rows)) = RUNTIME.spawn(watch::rows(client, kind, query)).await else { return };
                     _ = this.update(&mut cx, |this, _| {
                         // The user can be faster, and then has newer rows.
-                        if !this.kept.has(&table) {
+                        if !this.is_open(&table) && !this.kept.has(&table) {
                             this.kept.put(table, namespaces, rows);
                         }
                     });
@@ -196,7 +199,7 @@ impl ClusterPane {
         if let Some(rows) = self.kept.get(&table, &namespaces).filter(|rows| rows.iter().all(|r| r.cells.len() == kind.columns.len())) {
             list.update(cx, |list, cx| list.update_rows(Update::Change(rows, Vec::new()), cx));
         }
-        self.keeps = Some((table.clone(), namespaces));
+        self.keeps = Some((table.clone(), namespaces.clone()));
         self._extra = match &*table {
             "storage_volume_claims" => vec![self.follow_claims(cluster, query.clone(), &list, cx)],
             "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx).into_iter().collect(),
@@ -206,9 +209,13 @@ impl ClusterPane {
         let mut rows = watch::list_by_page(cluster.client.clone(), kind, query);
         self._watch = cx.spawn({
             let list = list.downgrade();
-            async move |_, cx| {
+            async move |this, cx| {
                 while let Some(update) = rows.updates.next().await {
+                    let is_complete = matches!(update, Update::Complete);
                     if list.update(cx, |list, cx| list.update_rows(update, cx)).is_err() {
+                        return;
+                    }
+                    if is_complete && this.update(cx, |this, _| this.kept.release(&table, &namespaces)).is_err() {
                         return;
                     }
                 }
@@ -220,7 +227,7 @@ impl ClusterPane {
     pub(super) fn follow_claims(&self, cluster: &Cluster, query: Query, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
         let (Some(pods), Some(claims)) = (cluster.kind("", "Pod").cloned(), cluster.kind("", "PersistentVolumeClaim")) else { return Task::ready(()) };
         let Some(column) = claims.column("pods") else { return Task::ready(()) };
-        let mut updates = watch::list(cluster.client.clone(), pods, query);
+        let mut updates = watch::follow(cluster.client.clone(), pods, query, PodName::read);
         let list = list.downgrade();
         cx.spawn(async move |_, cx| {
             let mut pods = Items::default();

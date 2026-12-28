@@ -18,8 +18,9 @@ use rens_core::actions::run;
 use rens_core::json::Json;
 use rens_core::logs::{self, Line, PAGE, Source, Update};
 use rens_core::model::natural;
+use rens_core::overview::PodName;
 use rens_core::theme::TerminalPalette;
-use rens_core::watch::{self, Query};
+use rens_core::watch::{self, Item as _, Query};
 use rens_core::{details, files, format, menu};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
@@ -34,6 +35,41 @@ const FONT: &str = "RobotoMono Nerd Font";
 const FONT_SIZE: f32 = 12.;
 /// The colours of the pod names, as numbers of xterm.
 const TAGS: [usize; 6] = [30, 130, 129, 28, 27, 162];
+
+/// The lines with matches, in their order. Each has the number of matches up to its end, so that many matches in a line take no more memory than one.
+#[derive(Default)]
+struct Matches(Vec<(usize, usize)>);
+
+impl Matches {
+    fn len(&self) -> usize {
+        self.0.last().map_or(0, |(_, end)| *end)
+    }
+
+    /// `line` comes after all lines that are here.
+    fn push(&mut self, line: usize, count: usize) {
+        if count > 0 {
+            self.0.push((line, self.len() + count));
+        }
+    }
+
+    /// The line of a match, and the number of the match in this line.
+    fn get(&self, n: usize) -> Option<(usize, usize)> {
+        let at = self.0.partition_point(|(_, end)| *end <= n);
+        let before = at.checked_sub(1).and_then(|i| self.0.get(i)).map_or(0, |(_, end)| *end);
+        self.0.get(at).map(|(line, _)| (*line, n - before))
+    }
+
+    /// Keeps the matches of these lines. The first of the lines gets the number 0.
+    fn keep(&mut self, lines: Range<usize>) {
+        self.0.truncate(self.0.partition_point(|(line, _)| *line < lines.end));
+        let gone = self.0.partition_point(|(line, _)| *line < lines.start);
+        let before = self.0.drain(..gone).next_back().map_or(0, |(_, end)| end);
+        for (line, end) in &mut self.0 {
+            *line -= lines.start;
+            *end -= before;
+        }
+    }
+}
 
 /// The tab shows another pod now.
 pub struct Renamed(pub SharedString);
@@ -67,8 +103,7 @@ pub struct LogView {
     across: ScrollHandle,
     search: Entity<InputState>,
     find: Option<Regex>,
-    /// The line and the number in this line of each match.
-    matches: Vec<(usize, usize)>,
+    matches: Matches,
     current: usize,
     /// The first and the last selected line. The first one can be below.
     selected: Option<(usize, usize)>,
@@ -123,7 +158,7 @@ impl LogView {
                 let text = search.read(cx).value();
                 // An escaped text is always a correct expression.
                 this.find = Some(text.as_str()).filter(|t| !t.is_empty()).and_then(|t| RegexBuilder::new(&regex::escape(t)).case_insensitive(true).build().ok());
-                this.matches.clear();
+                this.matches = Matches::default();
                 this.search_from(0);
                 this.current = 0;
                 this.show_match(cx);
@@ -152,7 +187,7 @@ impl LogView {
             across: ScrollHandle::new(),
             search,
             find: None,
-            matches: Vec::new(),
+            matches: Matches::default(),
             current: 0,
             selected: None,
             selecting: false,
@@ -188,7 +223,7 @@ impl LogView {
         };
         let by_owner = labels.is_empty();
         let query = Query { namespaces: vec![self.namespace.clone()], labels, ..Default::default() };
-        let mut updates = watch::list(self.link.cluster.client.clone(), kind, query);
+        let mut updates = watch::follow(self.link.cluster.client.clone(), kind, query, PodName::read);
         self._pods = cx.spawn(async move |this, cx| {
             let mut found: HashMap<_, String> = HashMap::new();
             while let Some(update) = updates.updates.next().await {
@@ -211,7 +246,7 @@ impl LogView {
                     found.remove(&uid);
                 }
                 let own = rows.into_iter().filter(|r| !by_owner || r.owners.iter().any(|o| **o == *owner));
-                found.extend(own.map(|r| (r.uid.clone(), r.name.to_string())));
+                found.extend(own.map(|r| (r.uid().clone(), r.name.to_string())));
                 let mut names: Vec<_> = found.values().cloned().collect();
                 names.sort_by(|a, b| natural(a, b));
                 if this.update(cx, |this, cx| this.set_pods(names, cx)).is_err() {
@@ -333,7 +368,7 @@ impl LogView {
             }
         }
         (self.selected, self.current) = (None, 0);
-        self.matches.clear();
+        self.matches = Matches::default();
         self.search_from(0);
         cx.notify();
     }
@@ -347,8 +382,7 @@ impl LogView {
         // First the end of the list, so the numbers at its start are still right.
         self.list.splice(start..before, self.lines.len() - kept);
         self.list.splice(0..gone.min(start), 0);
-        self.matches.retain(|(line, _)| (gone..start).contains(line));
-        self.matches.iter_mut().for_each(|(line, _)| *line -= gone);
+        self.matches.keep(gone..start);
         self.selected = self.selected.and_then(|(a, b)| Some((a.checked_sub(gone)?, b.checked_sub(gone)?)));
         self.search_from(kept);
         cx.notify();
@@ -359,7 +393,7 @@ impl LogView {
         for (ix, line) in self.lines.iter().enumerate().skip(start) {
             // Only a few lines have colours.
             let count = if line.text.contains('\u{1b}') { find.find_iter(&Colored::parse(&line.text).text).count() } else { find.find_iter(&line.text).count() };
-            self.matches.extend((0..count).map(|n| (ix, n)));
+            self.matches.push(ix, count);
         }
     }
 
@@ -374,7 +408,7 @@ impl LogView {
     fn show_match(&mut self, cx: &mut Context<Self>) {
         if let Some((line, _)) = self.matches.get(self.current) {
             self.list.pause_following_tail();
-            self.list.scroll_to_reveal_item(*line);
+            self.list.scroll_to_reveal_item(line);
         }
         cx.notify();
     }
@@ -390,7 +424,7 @@ impl LogView {
         self.tail = PAGE;
         self.lines.clear();
         self.list.reset(0);
-        self.matches.clear();
+        self.matches = Matches::default();
         self.selected = None;
         self.reload(cx);
     }
@@ -486,7 +520,7 @@ impl LogView {
             text.push_str(&stamp);
         }
         let styled = Colored::parse(&line.text);
-        let active = self.matches.get(self.current).filter(|(l, _)| *l == ix).map(|(_, n)| *n);
+        let active = self.matches.get(self.current).filter(|(l, _)| *l == ix).map(|(_, n)| n);
         let found: Vec<_> = self.find.iter().flat_map(|f| f.find_iter(&styled.text)).map(|m| m.range()).collect();
         runs.extend(styled.runs(&found, active, &plain, palette));
         text.push_str(&styled.text);
@@ -815,7 +849,29 @@ mod tests {
     use gpui_kit::{TextRun, font, white};
     use regex::Regex;
 
-    use super::{Colored, FONT};
+    use super::{Colored, FONT, Matches};
+
+    /// Compares with a list that has each match.
+    #[test]
+    fn matches_of_lines_that_come_and_go() {
+        // How many matches each line has.
+        let mut lines: Vec<usize> = Vec::new();
+        let mut matches = Matches::default();
+        for step in 0..60 {
+            // New lines can come before some old ones, and the oldest lines go. Sometimes all old lines go.
+            let start = lines.len() - (step % 3).min(lines.len());
+            let gone = if step % 17 == 16 { start + 1 } else { (step % 5).min(start) };
+            lines.extend((0..step % 7).map(|n| (step + n) * 5 % 4));
+            lines.drain(..gone.min(lines.len()));
+            let kept = start.saturating_sub(gone);
+            matches.keep(gone..start);
+            lines.iter().enumerate().skip(kept).for_each(|(line, count)| matches.push(line, *count));
+            let wanted: Vec<_> = lines.iter().enumerate().flat_map(|(line, count)| (0..*count).map(move |n| (line, n))).collect();
+            assert_eq!(matches.len(), wanted.len());
+            assert_eq!((0..wanted.len()).filter_map(|n| matches.get(n)).collect::<Vec<_>>(), wanted);
+            assert_eq!(matches.get(wanted.len()), None);
+        }
+    }
 
     #[test]
     fn colours_and_matches_make_runs() {

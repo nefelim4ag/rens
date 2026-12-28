@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use crate::drawer::link;
 use crate::shell::{Page, Shell};
-use crate::store::store;
+use crate::store::{Update, store};
 use crate::theme::pal;
 use crate::ui::px;
 
@@ -136,11 +136,21 @@ fn message(title: &'static str, text: SharedString, window: &mut Window, cx: &mu
 }
 
 fn about(window: &mut Window, cx: &mut App) {
+    store(cx).update(cx, |store, cx| store.check_update(cx));
     let icon = crate::icons::small(include_bytes!("../../../assets/app/about.png"), 192).map(Arc::new);
     window.open_alert_dialog(cx, move |dialog, _, cx| {
         let color = pal(cx).primary;
         let line = |title: &'static str, text: &'static str, url: &'static str| {
             div().flex().gap(px(8.)).child(div().w(px(80.)).child(title)).child(link(title.into(), text.into(), color).on_click(move |_, _, cx| cx.open_url(url)).test_support())
+        };
+        let update = match &store(cx).read(cx).update {
+            Update::Unknown | Update::Checking => div().child("Checking for a new version ..."),
+            Update::None => div().child("This is the latest version."),
+            Update::Newer(version) => {
+                let page = rens_core::update::page(version);
+                div().child(link("new-version".into(), format!("Rens {version} is available"), color).on_click(move |_, _, cx| cx.open_url(&page)).test_support())
+            }
+            Update::Failed(error) => div().child(format!("The check for a new version failed: {error}")),
         };
         dialog.title("About Rens").width(px(460.)).child(
             div().id("about").flex().gap(px(20.)).children(icon.clone().map(|icon| img(icon).flex_none().size(px(96.)))).child(
@@ -151,6 +161,7 @@ fn about(window: &mut Window, cx: &mut App) {
                     .flex_col()
                     .gap(px(6.))
                     .child(div().font_weight(FontWeight::BOLD).child(concat!("Rens ", env!("CARGO_PKG_VERSION"))))
+                    .child(update)
                     .child("A native desktop app for Kubernetes. Its look and its functions follow Freelens.")
                     .child(line("Author", "rvvg", "https://github.com/rvvg"))
                     .child(line("Repository", "github.com/rvvg/rens", "https://github.com/rvvg/rens"))

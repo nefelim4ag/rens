@@ -26,6 +26,7 @@ pub mod prometheus;
 pub mod shell_env;
 pub mod state;
 pub mod theme;
+pub mod update;
 pub mod usage;
 pub mod watch;
 pub mod x509;

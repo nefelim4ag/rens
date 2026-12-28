@@ -203,6 +203,7 @@ pub(crate) fn condition_tone(kind: &str) -> Tone {
         | "PodScheduled" | "Initialized" | "PodReadyToStartContainers" | "Established" | "NamesAccepted" => Tone::Ok,
         "Progressing" | "ScalingActive" | "FetchingHistory" | "ContainersReady" | "UpdateInProgress" => Tone::Info,
         "ReplicaFailure" | "Failed" | "Unschedulable" | "RecommendationMissing" | "ConfigUnsupported" | "UpdateModeUnsupported" => Tone::Error,
+        kind if super::gateway::NEGATIVE.contains(&kind) => Tone::Error,
         "ScalingLimited" | "LowConfidence" | "NoPodsMatched" => Tone::SoftError,
         _ => Tone::Plain,
     }

@@ -227,6 +227,7 @@ fn hostile_objects_do_not_panic() {
     }
     let mut full = vec![pod(), service(), deployment(), cron_job(), role_binding(), hpa(), network_policy()];
     full.extend(others());
+    full.extend(gateway_api());
     for object in &full {
         let kind = object["kind"].as_str().unwrap();
         assert!(of(object).len() > 1, "{kind} has no panel");
@@ -322,6 +323,166 @@ fn the_certificates_of_the_gateway_api_are_links() {
     let policy = of_kind("BackendTLSPolicy", json!({"validation": {"hostname": "h", "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "ca"}]}}));
     assert_eq!((shown(&policy, "Hostname"), shown(&policy, "CA Certificates"), shown(&policy, "Well-Known CA")), ("h".into(), "ca->ConfigMap/n/ca".into(), "<none>".into()));
     assert!(certificates(&of_kind("Gateway", json!({"listeners": "?", "tls": []}))).is_empty());
+}
+
+/// One object of each kind of the Gateway API, with the fields that the panels read.
+fn gateway_api() -> Vec<Value> {
+    let object = |kind: &str, spec: Value, status: Value| json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": kind, "metadata": {"name": "a", "namespace": "n"}, "spec": spec, "status": status});
+    let conditions = json!([{"type": "Accepted", "status": "True"}, {"type": "Conflicted", "status": "False"}, {"type": "Detached", "status": "True"}]);
+    let state = json!([{"parentRef": {"name": "gw", "namespace": "n", "sectionName": "web"}, "controllerName": "x/y", "conditions": conditions}, {"parentRef": {"name": "default"}, "controllerName": "x/z"}]);
+    let header = |name: &str| json!({"name": name, "value": "1"});
+    let mirror = json!({"type": "RequestMirror", "requestMirror": {"backendRef": {"name": "copy", "port": 80}, "percent": 5}});
+    vec![
+        object("HTTPRoute", json!({
+            "hostnames": ["a.b"],
+            "parentRefs": [{"name": "gw", "sectionName": "web"}, {"group": "", "kind": "Service", "name": "mesh", "port": 80}],
+            "rules": [
+                {
+                    "name": "main",
+                    "matches": [{"method": "GET", "path": {"type": "Exact", "value": "/x"}, "headers": [{"name": "h", "value": "1"}], "queryParams": [{"name": "q", "type": "RegularExpression", "value": ".*"}]}, {}],
+                    "filters": [
+                        {"type": "RequestHeaderModifier", "requestHeaderModifier": {"set": [header("a")], "add": [header("b")], "remove": ["c"]}},
+                        {"type": "ResponseHeaderModifier", "responseHeaderModifier": {"remove": ["d"]}},
+                        {"type": "RequestRedirect", "requestRedirect": {"scheme": "https", "statusCode": 301, "path": {"type": "ReplaceFullPath", "replaceFullPath": "/y"}}},
+                        {"type": "URLRewrite", "urlRewrite": {"hostname": "h", "path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/"}}},
+                        mirror,
+                        {"type": "ExtensionRef", "extensionRef": {"group": "x.io", "kind": "Limit", "name": "l"}},
+                        {"type": "CORS", "cors": {"maxAge": 5}},
+                        {"type": "New"},
+                    ],
+                    "backendRefs": [{"name": "web", "port": 80, "weight": 90}, {"name": "api", "namespace": "m", "port": 81, "weight": 0, "filters": [mirror]}, {"group": "x.io", "kind": "Bucket", "name": "b"}],
+                    "timeouts": {"request": "10s"},
+                    "retry": {"attempts": 3, "codes": [500, 503]},
+                    "sessionPersistence": {"type": "Cookie"},
+                },
+                {"backendRefs": [{"name": "one", "port": 80, "weight": 1}]},
+                {"backendRefs": [{"name": "off", "port": 80, "weight": 0}]},
+            ],
+        }), json!({"parents": state})),
+        object("GRPCRoute", json!({"rules": [{"matches": [{"method": {"service": "s", "method": "m"}}, {"method": {"type": "RegularExpression", "service": "s.*"}, "headers": [header("h")]}]}]}), json!({})),
+        object("TCPRoute", json!({"rules": [{"backendRefs": [{"name": "db", "port": 5432}]}]}), json!({})),
+        object("Gateway", json!({
+            "gatewayClassName": "c", "defaultScope": "All", "addresses": [{"value": "9.9.9.9"}],
+            "allowedListeners": {"namespaces": {"from": "Selector", "selector": {"matchLabels": {"t": "x"}}}},
+            "infrastructure": {"labels": {"l": "1"}, "annotations": {"n": "2"}, "parametersRef": {"group": "x.io", "kind": "Config", "name": "p"}},
+            "tls": {"frontend": {"default": {"validation": {"mode": "AllowValidOnly"}}, "perPort": [{"port": 8443, "tls": {"validation": {"mode": "AllowInsecureFallback"}}}]}},
+            "listeners": [{"name": "one", "port": 80, "protocol": "HTTP"}, {"name": "two", "port": 443, "protocol": "HTTPS", "tls": {"options": {"o": "1"}},
+                "allowedRoutes": {"namespaces": {"from": "Same"}, "kinds": [{"kind": "HTTPRoute"}]}, "filters": {"requests": [{"type": "ExternalAuth"}]}}],
+        }), json!({"addresses": [{"value": "1.2.3.4"}, {"value": "a.b", "routability": "Public"}], "conditions": conditions,
+            "listeners": [{"name": "two", "attachedRoutes": 7, "supportedKinds": [{"kind": "GRPCRoute"}], "conditions": conditions}]})),
+        object("ListenerSet", json!({"parentRef": {"name": "gw"}, "listeners": [{"name": "one", "port": 80, "protocol": "HTTP"}]}), json!({})),
+        object("GatewayClass", json!({"controllerName": "x/y", "description": "d", "parametersRef": {"group": "", "kind": "ConfigMap", "name": "p", "namespace": "m"}}), json!({"conditions": conditions, "supportedFeatures": [{"name": "Gateway"}]})),
+        object("BackendTLSPolicy", json!({"targetRefs": [{"group": "", "kind": "Service", "name": "web", "sectionName": "https"}], "options": {"o": "1"},
+            "validation": {"hostname": "h", "subjectAltNames": [{"type": "URI", "uri": "spiffe://a"}]}}), json!({"ancestors": [{"ancestorRef": {"name": "gw"}, "controllerName": "x/y", "conditions": conditions}]})),
+        object("ReferenceGrant", json!({"from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "m"}], "to": [{"group": "", "kind": "Service"}, {"group": "", "kind": "Secret", "name": "s"}]}), json!(null)),
+    ]
+}
+
+/// A panel as lines of text.
+fn whole(details: &[Detail]) -> String {
+    let line = |d: &Detail| match d {
+        Detail::Item(name, parts) => format!("{name}: {}", print(parts)),
+        Detail::Title(title) => format!("# {title}"),
+        Detail::Subtitle(title, _) => format!("## {title}"),
+        Detail::Table { rows, .. } => rows.iter().map(|r| r.iter().map(|c| print(c)).collect::<Vec<_>>().join("; ")).collect::<Vec<_>>().join("\n"),
+        Detail::Code(name, ..) => format!("yaml {name}"),
+        Detail::Related(r) => format!("list {} {}", r.kind, r.claim.clone().or(r.cell.clone().map(|c| c.1)).unwrap_or_default()),
+        other => format!("{other:?}"),
+    };
+    details.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn the_panels_of_the_gateway_api() {
+    let all = gateway_api();
+    // Every panel begins with the name and the namespace.
+    let panel = |kind: &str| whole(&of(all.iter().find(|o| o["kind"] == kind).unwrap())).strip_prefix("Name: a\nNamespace: n->Namespace//n\n").unwrap().to_owned();
+    assert_eq!(panel("HTTPRoute"), "\
+Hostnames: [a.b]
+# Parents
+## Gateway: gw
+Name: gw->Gateway/n/gw
+Namespace: n->Namespace//n
+Section: web
+Controller: x/y
+Conditions: [Accepted][Conflicted][Detached]
+## Service: mesh
+Name: mesh->Service/n/mesh
+Namespace: n->Namespace//n
+Port: 80
+## Gateway: default
+Name: default->Gateway/n/default
+Namespace: n->Namespace//n
+Controller: x/z
+# Rules
+## Rule 1: main
+Matches: GET Exact /x, header h = 1, query q ~ .*|All requests
+Filters: Request headers: set a: 1, add b: 1, remove c|Response headers: remove d|Redirect: status 301, scheme https, path → /y|Rewrite: host h, path prefix → /|Mirror: copy:80->Service/n/copy5%|Extension: Limit/l
+yaml Filter CORS
+yaml Filter New
+Backends: web:80->Service/n/webweight 90|m/api:81->Service/m/apiweight 0|Bucket/bweight 1
+Filtered Backend: m/api:81
+Filters: Mirror: copy:80->Service/n/copy5%
+Timeouts: [request: 10s]
+Retry: [attempts: 3][codes: 500, 503]
+yaml Session Persistence
+## Rule 2
+Matches: All requests
+Backends: one:80->Service/n/one
+## Rule 3
+Matches: All requests
+Backends: off:80->Service/n/offweight 0");
+    assert_eq!(panel("GRPCRoute"), "# Rules\n## Rule 1\nMatches: Exact s/m|RegularExpression s.*/*, header h = 1");
+    assert_eq!(panel("TCPRoute"), "# Rules\n## Rule 1\nBackends: db:5432->Service/n/db");
+    let key = "gateway.networking.k8s.io/Gateway/n/a";
+    assert_eq!(panel("Gateway"), format!("\
+Class: c->GatewayClass//c
+Addresses: 1.2.3.4|a.b Public
+Requested Addresses: 9.9.9.9
+Client Validation: AllowValidOnly|8443: AllowInsecureFallback
+Default Scope: All
+Allowed Listener Sets: Selector: t=x
+Infrastructure Labels: [l=1]
+Infrastructure Annotations: [n=2]
+Infrastructure Parameters: Config/p
+Conditions: [Accepted][Conflicted][Detached]
+# Listeners
+one; ; 80/HTTP; ; 
+two; ; 443/HTTPS; ; 
+## Listener: two
+Allowed Namespaces: Same
+Allowed Kinds: [HTTPRoute]
+TLS Options: [o: 1]
+yaml Filter ExternalAuth
+Attached Routes: 7
+Supported Kinds: [GRPCRoute]
+Conditions: [Accepted][Conflicted][Detached]
+list HTTPRoute {key}
+list GRPCRoute {key}
+list TLSRoute {key}
+list TCPRoute {key}
+list UDPRoute {key}
+list ListenerSet {key}"));
+    let set = panel("ListenerSet");
+    assert!(set.starts_with("Parent: gw->Gateway/n/gw\n# Listeners\n") && set.ends_with("list UDPRoute gateway.networking.k8s.io/ListenerSet/n/a"), "{set}");
+    assert_eq!(panel("GatewayClass"), "Controller: x/y\nDescription: d\nParameters: ConfigMap/p->ConfigMap/m/p\nConditions: [Accepted][Conflicted][Detached]\nSupported Features: [Gateway]\nlist Gateway a");
+    assert_eq!(panel("BackendTLSPolicy"), "\
+Targets: Service/web->Service/n/webhttps
+Hostname: h
+Subject Alt Names: [URI: spiffe://a]
+Options: [o: 1]
+# Status
+## Gateway: gw
+Name: gw->Gateway/n/gw
+Namespace: n->Namespace//n
+Controller: x/y
+Conditions: [Accepted][Conflicted][Detached]");
+    assert_eq!(panel("ReferenceGrant"), "# From\ngateway.networking.k8s.io; HTTPRoute; m->Namespace//m\n# To\n; Service; All\n; Secret; s->Secret/n/s");
+    // `Conflicted` is good when it is false, and `Detached` is bad when it is true.
+    let details = of(all.iter().find(|o| o["kind"] == "GatewayClass").unwrap());
+    let badges = details.iter().find_map(|d| if let Detail::Item(name, parts) = d && name == "Conditions" { Some(parts) } else { None }).unwrap();
+    let tones: Vec<_> = badges.iter().map(|b| if let Part::Badge(_, tone, _) = b { *tone } else { Tone::Ok }).collect();
+    assert_eq!(tones, [Tone::Plain, Tone::Plain, Tone::Error]);
 }
 
 #[test]

@@ -149,7 +149,7 @@ pub struct Row {
     pub labels: Box<[Arc<str>]>,
     /// Uids of the owner references.
     pub owners: Box<[Arc<str>]>,
-    /// Names of the persistent volume claims a pod mounts.
+    /// Names of the persistent volume claims a pod mounts, or the parents of a route. See `kinds::gateway::Reference::key`.
     pub claims: Box<[Arc<str>]>,
     /// Lower-case text that search matches besides the name, namespace and labels.
     pub search: Box<str>,

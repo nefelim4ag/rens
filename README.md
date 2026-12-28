@@ -77,9 +77,19 @@ Download a package and `SHA256SUMS` from [GitHub Releases](https://github.com/rv
 
 | Platform | Package | Getting started |
 | --- | --- | --- |
-| macOS on Apple Silicon | DMG | Open the image and drag Rens to Applications. The app has an ad hoc signature and no Apple notarization. |
+| macOS on Apple Silicon | DMG | Use the command below, or open the image and drag Rens to Applications. |
 | Windows x64 | ZIP | Extract the archive and run `rens.exe`. The executable is unsigned. Install `kubectl` and `helm` separately and add them to `PATH`. |
 | Linux x64 | tar.gz | Extract the archive and run `./rens` from its directory. The build targets Ubuntu 24.04 with Wayland or X11. |
+
+On macOS, this command installs Rens in Applications. The same command updates it. Quit Rens first.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rvvg/rens/main/scripts/install-macos.sh | sh
+```
+
+The command checks the checksum and the signature, and macOS opens the app without a question.
+Apple did not notarize Rens. If you download the DMG with a browser, macOS blocks each new version
+until you select **Open Anyway** in System Settings, Privacy & Security.
 
 For a Linux desktop launcher, run these commands from the extracted directory
 with `~/.local/bin` on your `PATH`. Wayland uses the launcher to find the icon.

@@ -178,8 +178,9 @@ impl ListView {
     /// Sets the cells that come from other objects than the one of the row. `fill` runs on each row, now and on each change.
     pub fn set_fill(&mut self, fill: impl Fn(&mut Row) + 'static, cx: &mut Context<Self>) {
         self.fill = Some(Box::new(fill));
-        let rows = self.rows.drain().map(|(_, row)| row).collect();
-        self.insert(rows);
+        if let Some(fill) = &self.fill {
+            fill_all(&mut self.rows, &mut self.visible, fill);
+        }
         self.refresh(cx);
     }
 
@@ -209,9 +210,13 @@ impl ListView {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let by = self.sorted();
-        self.visible = self.rows.values().filter(|r| self.is_found(r)).cloned().collect();
-        self.visible.sort_unstable_by(|a, b| order(a, b, by));
-        self.visible.truncate(self.compact.unwrap_or(usize::MAX));
+        // The memory of the old list is used again.
+        let mut visible = std::mem::take(&mut self.visible);
+        visible.clear();
+        visible.extend(self.rows.values().filter(|r| self.is_found(r)).cloned());
+        visible.sort_unstable_by(|a, b| order(a, b, by));
+        visible.truncate(self.compact.unwrap_or(usize::MAX));
+        self.visible = visible;
         cx.notify();
     }
 
@@ -584,6 +589,12 @@ fn order(a: &Row, b: &Row, (column, ascending): (usize, bool)) -> std::cmp::Orde
     order.then_with(|| a.uid.cmp(&b.uid))
 }
 
+/// Runs `fill` on all rows. `visible` is empty after that, because a row that it shares would be copied.
+fn fill_all(rows: &mut HashMap<Arc<str>, Arc<Row>>, visible: &mut Vec<Arc<Row>>, fill: impl Fn(&mut Row)) {
+    visible.clear();
+    rows.values_mut().for_each(|row| fill(Arc::make_mut(row)));
+}
+
 /// Removes a row from a sorted list. `false` when it is not there.
 fn take(rows: &mut Vec<Arc<Row>>, old: &Row, by: (usize, bool)) -> bool {
     let at = rows.partition_point(|row| order(row, old, by).is_lt());
@@ -659,17 +670,27 @@ impl Render for ListView {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use rens_core::model::{Cell, Row};
 
-    use super::{order, put, take};
+    use super::{fill_all, order, put, take};
 
     fn row(uid: usize, value: usize) -> Arc<Row> {
         let kind = rens_core::kinds::KINDS.iter().find(|k| k.api.kind == "Namespace").unwrap();
         let mut row = kind.row(&serde_json::json!({"metadata": {"name": "n", "uid": uid.to_string()}}));
         row.cells = [Cell::text(format!("pod-{value}")), Cell::int(value as i64 % 3)].into();
         Arc::new(row)
+    }
+
+    #[test]
+    fn a_fill_does_not_copy_the_rows() {
+        let mut rows: HashMap<_, _> = (0..50).map(|i| row(i, i)).map(|r| (r.uid.clone(), r)).collect();
+        let mut visible: Vec<_> = rows.values().cloned().collect();
+        let places: HashMap<_, _> = rows.iter().map(|(uid, r)| (uid.clone(), Arc::as_ptr(r))).collect();
+        fill_all(&mut rows, &mut visible, |row| row.cells[1] = Cell::int(7));
+        assert!(rows.iter().all(|(uid, r)| Arc::as_ptr(r) == places[uid] && r.cells[1] == Cell::int(7)));
     }
 
     #[test]

@@ -42,8 +42,8 @@ pub struct Program {
     pub folder: std::path::PathBuf,
 }
 
-/// Gets the process id that a shell in a container told in its title.
-pub type HangUp = Box<dyn FnOnce(u32) + Send>;
+/// Ends what runs in the cluster. Gets the process id if a shell in a container told it in its title.
+pub type HangUp = Box<dyn FnOnce(Option<u32>) + Send>;
 
 /// What belongs to a program and ends with it.
 #[derive(Default)]
@@ -199,8 +199,9 @@ impl Terminal {
             }
             TermEvent::ChildExit(status) => {
                 self.ended = true;
-                // The shell in the container has ended itself.
-                self.keep = Keep::default();
+                // A shell that told its process id has ended itself. An attached program can also have lost the connection, so `stop` still ends the debug container.
+                let hang_up = self.keep.hang_up.take().filter(|_| self.pid.is_none());
+                self.keep = Keep { hang_up, ..Keep::default() };
                 cx.emit(Exited((!status.success()).then(|| status.to_string())));
                 cx.notify();
             }
@@ -224,8 +225,8 @@ impl Terminal {
         _ = self.sender.send(Msg::Shutdown);
         self.ended = true;
         let keep = std::mem::take(&mut self.keep);
-        if let (Some(hang_up), Some(pid)) = (keep.hang_up, self.pid) {
-            hang_up(pid);
+        if let Some(hang_up) = keep.hang_up {
+            hang_up(self.pid);
         }
     }
 

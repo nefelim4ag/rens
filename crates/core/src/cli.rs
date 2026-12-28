@@ -205,7 +205,7 @@ impl Cli {
         self.run(&crate::menu::debug(namespace, &pod.name, debug, file.as_deref())).await?;
         for _ in 0..240 {
             let object = pod.get().await?;
-            let state = object.list("/status/ephemeralContainerStatuses").iter().find(|s| s.str("/name") == debug.name).map_or(&Value::Null, |s| s.at("/state"));
+            let state = debug_state(&object, &debug.name);
             if state.has("/running") {
                 return Ok(());
             }
@@ -220,9 +220,25 @@ impl Cli {
         Err(Error::Kube("the debug container did not start in 2 minutes".into()))
     }
 
+    /// Ends a debug container and waits until the cluster says so.
+    pub async fn stop_debug(&self, pod: &crate::actions::Target, container: &str) -> Result<()> {
+        self.run(&crate::menu::stop_debug(pod.namespace.as_deref().unwrap_or("default"), &pod.name, container)).await?;
+        for _ in 0..30 {
+            if !debug_state(&pod.get().await?, container).has("/running") {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(Error::Kube(format!("The debug container {container} still runs. Attach to it and type `exit`.")))
+    }
+
     fn not_started(&self, error: &std::io::Error) -> Error {
         Error::Command(format!("cannot start {}: {error}", self.kubectl.display()))
     }
+}
+
+fn debug_state<'a>(pod: &'a Value, container: &str) -> &'a Value {
+    pod.list("/status/ephemeralContainerStatuses").iter().find(|s| s.str("/name") == container).map_or(&Value::Null, |s| s.at("/state"))
 }
 
 impl Drop for Cli {

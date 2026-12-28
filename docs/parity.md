@@ -154,7 +154,7 @@ All actions were tested through the UI on a kind cluster.
 - [x] Edit
 - [x] Delete, force delete and remove finalizers. Rens sends the UID to protect any replacement object with the same name.
 - [x] Bulk deletion
-- [x] Pod: Shell, Attach, Logs, Debug
+- [x] Pod: Shell, Attach, Logs, Debug, Stop Debug Container (Freelens has the stop in the details of the container. In Rens a closed debug tab also stops it.)
 - [x] Workload: Logs, Scale, Restart
 - [-] Deployment rollback. Freelens 2.2.0 only supports rollback for Helm releases (M4).
 - [x] ReplicaSet, ReplicationController: Scale

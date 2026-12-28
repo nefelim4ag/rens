@@ -147,7 +147,7 @@ const FIELDS: &[Field] = &[
         |s| s.preferences.image_pull_secret.clone(),
         |s, v| s.preferences.image_pull_secret = v,
     ),
-    ("Debug container image", "The image that the dialog Debug suggests. Empty: docker.io/library/alpine.", |s| s.preferences.debug_container_image.clone(), |s, v| s.preferences.debug_container_image = v),
+    ("Debug container image", "The image that the dialog Debug suggests. Empty: the one of the preferences.", |s| s.preferences.debug_container_image.clone(), |s, v| s.preferences.debug_container_image = v),
 ];
 
 /// The parts of the page, and the number of fields in each one.

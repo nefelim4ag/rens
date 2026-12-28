@@ -89,8 +89,9 @@ const EDITOR_FONT: usize = 8;
 const SHELL: usize = 9;
 const TERMINAL_SIZE: usize = 10;
 const TERMINAL_FONT: usize = 11;
+const DEBUG_IMAGE: usize = 12;
 
-const FIELDS: [Field; 12] = [
+const FIELDS: [Field; 13] = [
     Field {
         title: "HTTP Proxy",
         placeholder: "Type proxy url (example: http://proxy.acme.org:8080)",
@@ -138,6 +139,13 @@ const FIELDS: [Field; 12] = [
         help: "A font of this computer with characters of one width. Empty: the font of Rens.",
         read: |p| p.terminal_config.font_family.clone(),
         write: |p, v| set(&mut p.terminal_config.font_family, Some(v.into())),
+    },
+    Field {
+        title: "Debug container image",
+        placeholder: "ghcr.io/ibtisam-iq/debugbox",
+        help: "The image that the dialog Debug suggests. Empty: the dialog offers the versions lite, balanced and power of debugbox. Each cluster has a setting of its own, which comes first.",
+        read: |p| p.debug_container_image.clone(),
+        write: |p, v| set(&mut p.debug_container_image, Some(v.into())),
     },
 ];
 
@@ -467,6 +475,8 @@ impl PreferencesPage {
                     .child(div().text_size(px(12.)).text_color(p.text_color_secondary).child("Helm 4 only. \"Force conflicts\" always uses it.")),
             )
             .child(section("Helm Charts", cx).child(self.repositories.clone()))
+            .child(title("Debug"))
+            .child(self.field(DEBUG_IMAGE, false, cx))
             .child(title("Logs"))
             .child(self.field(PODS, false, cx))
     }

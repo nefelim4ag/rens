@@ -180,7 +180,7 @@ pub fn ingress(i: &Value) -> Vec<Detail> {
     }
     out.push(item("Ports", words(ports.join(", "))));
     if spec.has("/tls") {
-        out.push(item("TLS", lines(tls.iter().map(|t| words(t.str("/secretName"))))));
+        out.push(item("TLS", lines(tls.iter().map(|t| linked("v1", "Secret", namespace(i).as_deref(), t.str("/secretName"))))));
     }
     let port = if backend.has("/port/number") { backend.at("/port/number") } else { backend.at("/port/name") };
     if filled(backend.at("/name")) && filled(port) {

@@ -295,6 +295,12 @@ fn pod_panel() {
 }
 
 #[test]
+fn the_certificates_of_an_ingress_are_links() {
+    let ingress = json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "a", "namespace": "n"}, "spec": {"tls": [{"secretName": "s"}, {"hosts": ["a.b"]}]}});
+    assert_eq!(shown(&of(&ingress), "TLS"), "s->Secret/n/s|");
+}
+
+#[test]
 fn certificates_of_a_secret_and_of_a_request() {
     let encode = |text: &str| super::encode(text.as_bytes().to_vec());
     let (certificate, request) = (encode(include_str!("../../tests/data/certificate.pem")), encode(include_str!("../../tests/data/request.pem")));
@@ -303,6 +309,7 @@ fn certificates_of_a_secret_and_of_a_request() {
     assert!(details.contains(&Detail::Subtitle("tls.crt".into(), None)));
     assert_eq!((at("Common Name"), at("Issuer"), at("IP Addresses")), ("example.test".into(), "example.test".into(), "10.0.0.1, fd00::1".into()));
     assert!(at("Expires").starts_with("until @"));
+    assert!(at("Public Key") == "ECDSA P-256" && at("SHA-256 Fingerprint").starts_with("83:E4:"));
     let mut csr = json!({"apiVersion": "certificates.k8s.io/v1", "kind": "CertificateSigningRequest", "metadata": {"name": "a"}, "spec": {"request": request}, "status": {"certificate": certificate}});
     let details = of(&csr);
     assert_eq!((shown(&details, "Subject"), shown(&details, "Public Key")), ("CN=ann, O=dev, L=X".into(), "RSA 2048".into()));

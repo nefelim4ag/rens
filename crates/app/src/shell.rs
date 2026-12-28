@@ -27,7 +27,7 @@ use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
 use crate::overview::OpenSettings;
 use crate::preferences::PreferencesPage;
-use crate::store::{Notice, store};
+use crate::store::{Notice, Update, store};
 use crate::theme::pal;
 use crate::ui::{self, px};
 
@@ -598,6 +598,7 @@ impl Shell {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let dim = p.text_color_dimmed;
+        let newer = if let Update::Newer(version) = &store(cx).read(cx).update { Some(version.clone()) } else { None };
         let (can_back, can_forward) = (!self.back.is_empty(), !self.forward.is_empty());
         div()
             .id("top-bar")
@@ -625,6 +626,10 @@ impl Shell {
             )
             .child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, |event, window, _| {
                 if event.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+            }))
+            .children(newer.map(|version| {
+                let page = rens_core::update::page(&version);
+                div().id("update").flex_none().px(px(10.)).py(px(3.)).rounded(px(3.)).bg(p.primary).text_color(p.sidebar_active_color).text_size(px(12.)).cursor_pointer().role(Role::Link).child(format!("Rens {version} is available")).on_click(move |_, _, cx| cx.open_url(&page)).test_support()
             }))
             .child(ui::icon_button("terminals", "terminal", "Terminal", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Terminal, window, cx))).test_support())
             .child(ui::icon_button("preferences", "settings", "Preferences", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Preferences, window, cx))).test_support())
@@ -765,16 +770,16 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
-    use super::{Page, Shell};
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, px, size, test::TestWindowExt};
+    use super::{Page, Shell, Update};
 
-    #[gpui_kit::test]
-    fn catalog_preferences_and_history(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
+    /// The window of the app with an empty profile in the folder.
+    fn open(profile: &std::path::Path, cx: &mut TestAppContext) -> (Entity<Shell>, WindowHandle<Root>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
-            crate::store::init_test_profile(profile.path(), cx);
+            crate::commands::init(cx);
+            crate::store::init_test_profile(profile, cx);
             crate::theme::load(&crate::store::store(cx).read(cx).state.preferences.clone(), "", cx).unwrap();
         });
         let mut shell = None;
@@ -783,7 +788,50 @@ mod tests {
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let shell = shell.unwrap();
+        (shell.unwrap(), window)
+    }
+
+    #[gpui_kit::test]
+    fn about_names_the_author_and_the_repository(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_shell, window) = open(profile.path(), cx);
+        // With a known version the dialog does not ask GitHub.
+        cx.update(|cx| crate::store::store(cx).update(cx, |store, _| store.update = Update::Newer("9.8.7".into())));
+        cx.update(|cx| cx.dispatch_action(&crate::commands::About));
+        cx.run_until_parked();
+        for (title, url) in [("Author", "https://github.com/rvvg"), ("Repository", "https://github.com/rvvg/rens"), ("new-version", "https://github.com/rvvg/rens/releases/tag/v9.8.7")] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click(title, cx);
+            }).unwrap();
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_new_version_opens_its_page(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_shell, window) = open(profile.path(), cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("update").is_none());
+            crate::store::store(cx).update(cx, |store, cx| {
+                store.update = Update::Newer("9.8.7".into());
+                cx.notify();
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("update", cx);
+        }).unwrap();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://github.com/rvvg/rens/releases/tag/v9.8.7"));
+    }
+
+    #[gpui_kit::test]
+    fn catalog_preferences_and_history(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (shell, window) = open(profile.path(), cx);
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(shell.read(cx).page == Page::Catalog);

@@ -2,7 +2,7 @@ name: Test and release
 
 on:
   push:
-    branches: [main]
+    branches: [develop]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -40,13 +40,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Check release version
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Expected v$version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]] && ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::A release tag must be on main"
+            exit 1
+          fi
+          if [[ "$BASE" == main && "$HEAD" != "release/$version" && "$HEAD" != "hotfix/$version" ]]; then
+            echo "::error::main accepts only release/$version or hotfix/$version, from the version in Cargo.toml"
             exit 1
           fi
           echo "PACKAGE=Rens-$version-${{ matrix.platform }}" >> "$GITHUB_ENV"
@@ -74,7 +86,7 @@ jobs:
         run: cargo test --workspace --locked --profile ci
 
       - name: Build release
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || github.base_ref == 'main'
         run: cargo build --locked --release -p rens
         id: release
 
@@ -92,13 +104,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist
-          Compress-Archive -Path target/release/rens.exe, README.md, NOTICE, assets/LICENSE-freelens -DestinationPath "dist/$env:PACKAGE.zip"
+          Compress-Archive -Path target/release/rens.exe, README.md, LICENSE, NOTICE, assets/LICENSE-freelens -DestinationPath "dist/$env:PACKAGE.zip"
 
       - name: Package Linux
         if: steps.release.outcome == 'success' && runner.os == 'Linux'
         run: |
           mkdir dist "$PACKAGE"
-          cp target/release/rens README.md NOTICE assets/LICENSE-freelens assets/app/rens.png assets/app/rens.desktop "$PACKAGE/"
+          cp target/release/rens README.md LICENSE NOTICE assets/LICENSE-freelens assets/app/rens.png assets/app/rens.desktop "$PACKAGE/"
           tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -111,7 +123,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

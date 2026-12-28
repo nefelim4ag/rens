@@ -5,10 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["engine-gpui"]
+default = ["engine-gpui", "mimalloc"]
 engine-gpui = ["gpui-kit/gpui-pre"]
 engine-fast = ["gpui-kit/gpui-fast"]
 driver = ["gpui-kit/driver"]
+# Only for Linux, where glibc keeps the freed memory of each large list.
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 rens-core = { path = "../core" }
@@ -23,6 +25,10 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 [dev-dependencies]
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Without `no_thp`, large pages take 30 to 66 MB more after a list of 5,000 pods.
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

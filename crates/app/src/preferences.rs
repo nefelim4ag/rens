@@ -282,6 +282,7 @@ impl PreferencesPage {
                     Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
                 }
             })))
+            .child(section("Updates", cx).child(switch("updates", "Tell me about new versions of Rens", now.check_for_updates, |p, on| p.check_for_updates = on)))
             .child(section("Locale Timezone", cx).child(zones))
     }
 

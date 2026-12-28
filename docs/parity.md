@@ -211,7 +211,7 @@ All actions were tested through the UI on a kind cluster.
 - [-] Documentation. Rens has no dedicated website.
 - [x] Licenses
 - [-] Support. Rens has no dedicated website.
-- [-] What's new. Rens has no releases page.
+- [-] What's new. About Rens shows if there is a newer version and links to its release page.
 - [x] Quit
 - [x] Back
 - [x] Forward
@@ -231,6 +231,7 @@ Keyboard shortcuts match Freelens. Selecting items directly from the native menu
 - [x] Menu-bar Settings
 - [x] Sidebar menu order
 - [~] Start-up. Tests cover creating and removing the login item file. Launching at login remains untested.
+- [x] Updates. Rens tells the user about a new version on GitHub and does not install it.
 - [x] Locale Timezone
 - [~] Font family. Rens bundles only RobotoMono for this setting and uses system fonts for other choices. Short names work too. `Liberation` finds Liberation Mono and `FiraCode` finds FiraCode Nerd Font. Unknown names fall back to RobotoMono.
 - [x] Font size

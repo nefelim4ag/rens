@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{SelectableText, TestSupportExt as _};
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::button::{Button, ButtonVariant};
@@ -223,6 +223,11 @@ pub fn choice(title: &'static str, items: Vec<SharedString>, chosen: usize, choo
     })
 }
 
+/// Text that the user can select with the mouse and copy.
+pub fn selectable(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    div().id(id).child(SelectableText::new("text", text).in_paint_order())
+}
+
 /// Asks before something closes that has text of the user in it.
 pub fn ask_discard(text: String, window: &mut Window, cx: &mut App, then: impl Fn(&mut Window, &mut App) + 'static) {
     let (text, then) = (SharedString::from(text), Rc::new(then));
@@ -257,6 +262,33 @@ pub fn yaml_editor(window: &mut Window, cx: &mut Context<EditorState>) -> Editor
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Context, TestAppContext, Window, div, point, px};
+
+    struct Lines;
+
+    impl Render for Lines {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(["team=payments", "tier=backend"].map(|text| super::selectable(text, text).h(px(40.))))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_mouse_selects_text_and_the_keys_copy_it(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_, window) = crate::store::test_window(profile.path(), cx, |_, _| Lines);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.drag(point(px(1.), px(8.)), point(px(400.), px(48.)), cx);
+            window.render_frame(cx);
+            window.press(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" }, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        let copied = cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("team=payments\ntier=backend"));
+    }
+
     #[test]
     fn initials() {
         let cases = [("kind-kind", "kk"), ("prod", "pr"), ("a b c d", "abc"), ("me@host", "mh"), ("", "??"), ("-", "-"), ("ё", "ё")];

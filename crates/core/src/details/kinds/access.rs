@@ -141,6 +141,8 @@ pub fn certificates<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Vec
             out.push(item("Serial Number", plain(one.serial.clone())));
             out.push(item("Not Before", plain(format::local_time(one.not_before))));
             out.push(item("Expires", vec![Part::Expiry(one.not_after)]));
+            out.extend(one.public_key.clone().map(|key| item("Public Key", plain(key))));
+            out.push(item("SHA-256 Fingerprint", plain(one.fingerprint.clone())));
         }
     }
     if !out.is_empty() {

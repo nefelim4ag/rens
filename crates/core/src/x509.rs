@@ -1,6 +1,8 @@
 //! The readable fields of certificates (X.509) and of certificate requests (PKCS#10).
 //! It does not check signatures: the panel only shows what is written.
 
+use sha2::{Digest, Sha256};
+
 use crate::details::decode_bytes;
 
 /// The kinds of names in "Subject Alternative Name".
@@ -24,6 +26,10 @@ pub struct Certificate {
     /// Seconds since the epoch.
     pub not_before: i64,
     pub not_after: i64,
+    /// `RSA 2048` or `ECDSA P-256`.
+    pub public_key: Option<String>,
+    /// SHA-256 of the whole certificate, as openssl writes it.
+    pub fingerprint: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +215,8 @@ fn certificate(der: &[u8]) -> Option<Certificate> {
         not_after: date(1)?,
         subject: name(at(&fields, 4, SEQUENCE)?)?,
         names: extensions.and_then(|(_, body)| alt_names(body)).unwrap_or_default(),
+        public_key: at(&fields, 5, SEQUENCE).and_then(public_key),
+        fingerprint: Sha256::digest(der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"),
     })
 }
 
@@ -264,6 +272,9 @@ mod tests {
         assert_eq!((one.serial.as_str(), one.not_after - one.not_before), ("80AB01", 365 * 86400));
         assert_eq!(one.names.dns, ["example.test", "*.example.test"]);
         assert_eq!(one.names.ips, ["10.0.0.1", "fd00::1"]);
+        assert_eq!(one.public_key.as_deref(), Some("ECDSA P-256"));
+        // From `openssl x509 -fingerprint -sha256`.
+        assert_eq!(one.fingerprint, "83:E4:83:4C:AD:B6:A9:3D:7A:C6:61:30:79:A7:3F:69:50:EB:9F:D4:73:28:87:4E:22:F8:42:5A:6C:48:30:96");
         assert_eq!((time(0x17, b"491231235959Z"), time(0x17, b"500101000000Z")), (Some(2_524_607_999), Some(-631_152_000)));
         assert_eq!((time(0x18, b"20500101000000Z"), time(0x17, b"x")), (Some(2_524_608_000), None));
     }

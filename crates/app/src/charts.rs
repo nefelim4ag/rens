@@ -200,6 +200,12 @@ impl ChartDrawer {
     }
 }
 
+fn readme_view(version: &str, text: SharedString, cx: &App) -> TextView {
+    let p = pal(cx);
+    let code = StyleRefinement::default().bg(p.helm_description_code_background).text_color(p.text_color_accent);
+    TextView::markdown(SharedString::from(format!("readme-{version}")), text).selectable(true).inline_code_style(code).on_link_click(|url, _, _, cx| open_url(url, cx))
+}
+
 impl Render for ChartDrawer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
@@ -249,11 +255,7 @@ impl Render for ChartDrawer {
             None => div().flex().justify_center().p(px(24.)).child(Spinner::new()),
             Some(Ok(text)) if text.trim().is_empty() => div().text_color(p.text_color_secondary).child("The chart has no README."),
             // The id has the version, because the view keeps the text of its first frame.
-            Some(Ok(text)) => {
-                let code = StyleRefinement::default().bg(p.helm_description_code_background).text_color(p.text_color_accent);
-                let view = TextView::markdown(SharedString::from(format!("readme-{}", version.version)), text.clone());
-                div().child(view.selectable(true).inline_code_style(code).on_link_click(|url, _, _, cx| open_url(url, cx)))
-            }
+            Some(Ok(text)) => div().child(readme_view(&version.version, text.clone(), cx)),
             Some(Err(error)) => div().text_color(p.color_error).child(format!("The README cannot be loaded: {error}")),
         };
         let content = vec![intro.into_any_element(), div().mt(px(16.)).child(readme).into_any_element()];
@@ -633,4 +635,28 @@ pub fn upgrade(dock: &mut Dock, release: Arc<Release>, window: &mut Window, cx: 
 /// The charts of an answer, by the uid of their rows.
 pub fn by_uid(charts: Vec<Chart>) -> BTreeMap<Arc<str>, Chart> {
     charts.into_iter().map(|c| (row(&c).uid.clone(), c)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::prelude::*;
+    use gpui_kit::{Context, TestAppContext, Window, test::TestWindowExt};
+
+    struct Readme(String);
+
+    impl Render for Readme {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            super::readme_view("1", self.0.clone().into(), cx)
+        }
+    }
+
+    /// The README comes from the internet, and an overflow of the stack ends the app.
+    #[gpui_kit::test]
+    fn a_readme_with_deep_quotes_does_not_end_the_app(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_, window) = crate::store::test_window(profile.path(), cx, |_, _| Readme(">".repeat(2_000) + " text"));
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx)).unwrap();
+    }
 }

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -653,7 +653,7 @@ fn keep(theme: ThemeSource, text: String, window: &mut Window, cx: &mut App) {
             let (title, write) = (format!("Replace the theme {}?", old.display_name), std::rc::Rc::new(write));
             window.open_alert_dialog(cx, move |dialog, _, _| {
                 let write = write.clone();
-                dialog.title(title.clone()).button_props(DialogButtonProps::default().ok_text("Replace").show_cancel(true)).on_ok(move |_, window, cx| {
+                dialog.title(title.clone()).button_props(DialogButtonProps::default().ok_text("Replace").ok_variant(ButtonVariant::Danger).show_cancel(true)).on_ok(move |_, window, cx| {
                     write(window, cx);
                     true
                 })
@@ -697,7 +697,7 @@ fn remove_dialog(name: String, title: SharedString, file: PathBuf, window: &mut 
         dialog
             .title(format!("Remove the theme {title}?"))
             .description("Its file is deleted from the folder of Rens.")
-            .button_props(DialogButtonProps::default().ok_text("Remove").show_cancel(true))
+            .button_props(DialogButtonProps::default().ok_text("Remove").ok_variant(ButtonVariant::Danger).show_cancel(true))
             .on_ok(move |_, window, cx| {
                 match std::fs::remove_file(&file) {
                     Ok(()) => store(cx).update(cx, |store, cx| {

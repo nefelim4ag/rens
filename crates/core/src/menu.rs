@@ -226,6 +226,14 @@ mod tests {
     }
 
     #[test]
+    fn kubectl_does_not_read_the_cluster() {
+        use crate::cli::is_allowed;
+        let all = [shell("n", "p", "c"), attach("n", "p", "c"), drain("n"), hang_up("n", "p", "c", 1), debug("n", "p", &Debug::default(), None)];
+        assert!(all.iter().all(|args| is_allowed(args)));
+        assert!(!is_allowed(&["get", "pods"]) && !is_allowed(&[""; 0]));
+    }
+
+    #[test]
     fn a_shell_tells_its_pid() {
         assert_eq!(shell_pid("rens-shell-pid=42"), Some(42));
         for title in ["rens-shell-pid=-1", "rens-shell-pid=1; rm", "bash", ""] {

@@ -20,6 +20,16 @@ git push -u origin HEAD
 gh pr create --base develop --fill
 ```
 
+## Access to the cluster
+
+- Read the cluster only through the [`kube`](https://kube.rs) library: lists, details, events,
+  logs, metrics and permissions. A user without `kubectl` must see everything.
+- Use `kubectl` only for `apply`, `attach`, `create`, `debug`, `drain`, `exec` and `port-forward`.
+  The list is `VERBS` in `crates/core/src/cli.rs`. Debug builds and tests stop on any other command.
+- Other changes also go through `kube`, for example a save in the editor, a deletion or a scale.
+  A deletion names the `uid` of the object, and a save in the editor names its version.
+  So Rens does not delete or overwrite the work of somebody else.
+
 ## Release or hotfix
 
 1. Create the branch. For a hotfix, start from `main` and name it `hotfix/0.2.1`.

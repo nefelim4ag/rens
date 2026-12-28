@@ -445,6 +445,7 @@ impl Dock {
 }
 
 fn program(cli: &Cli, args: Vec<String>) -> Program {
+    debug_assert!(cli::is_allowed(&args), "see VERBS: kubectl {args:?}");
     Program { path: cli.kubectl.display().to_string(), args, env: cli.env.clone(), folder: "/".into() }
 }
 

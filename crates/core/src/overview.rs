@@ -9,7 +9,7 @@ use crate::format::{bytes_with, quantity};
 use crate::json::{Json, seconds, text};
 use crate::kinds::cells::{event_count, event_last_seen, event_object, has_issues, node_roles, pod_status};
 use crate::kinds::{Column, col, pod_claims};
-use crate::model::{Cell, Meter, Row, Tone};
+use crate::model::{Cell, Meter, Row, Tone, shared};
 use crate::prometheus::Answer;
 use crate::usage::Usages;
 use crate::watch::{Item, Items};
@@ -529,7 +529,7 @@ pub fn fill_pod(row: &mut Row, cpu: usize, memory: usize, usages: &Usages) {
     let number = |value: Option<f64>, print: fn(f64) -> String| match value {
         Some(value) => Cell::Number(value, print(value).into()),
         // It sorts before the pods that use nothing.
-        None => Cell::Number(-1., "N/A".into()),
+        None => Cell::Number(-1., shared("N/A")),
     };
     for (ix, cell) in [(cpu, number(usage.map(|u| u.cpu), |v| format!("{v:.3}"))), (memory, number(usage.map(|u| u.memory), crate::format::bytes))] {
         if let Some(place) = row.cells.get_mut(ix) {

@@ -124,6 +124,49 @@ fn impossible_schedule() {
 }
 
 #[test]
+fn the_state_of_a_route() {
+    let state = |parents: Value| match cell("HTTPRoute", json!({"status": {"parents": parents}}), "status") {
+        Cell::Status(text, tone) => (text.to_string(), tone),
+        other => (other.plain(), Tone::Plain),
+    };
+    let condition = |kind: &str, status: &str, reason: &str| json!({"type": kind, "status": status, "reason": reason});
+    let good = || json!({"conditions": [condition("Accepted", "True", "Accepted"), condition("ResolvedRefs", "True", "ResolvedRefs"), condition("example.com/Odd", "False", "Odd")]});
+    let waits = || json!({"conditions": [condition("Accepted", "Unknown", "Pending")]});
+    let bad = || json!({"conditions": [condition("Accepted", "True", "Accepted"), condition("ResolvedRefs", "False", "BackendNotFound")]});
+    assert_eq!(state(json!([good()])), ("Accepted".into(), Tone::Ok));
+    assert_eq!(state(json!([good(), waits()])), ("Pending".into(), Tone::Warning));
+    assert_eq!(state(json!([waits(), good(), bad()])), ("BackendNotFound".into(), Tone::Error));
+    assert_eq!(state(json!([{"conditions": [condition("Accepted", "True", ""), condition("PartiallyInvalid", "True", "UnsupportedValue")]}])), ("UnsupportedValue".into(), Tone::Error));
+    assert_eq!(state(json!([{"conditions": [condition("Accepted", "True", ""), condition("PartiallyInvalid", "False", "")]}])), ("Accepted".into(), Tone::Ok));
+    assert_eq!(state(json!([])), (String::new(), Tone::Plain));
+}
+
+#[test]
+fn the_lists_of_the_gateway_api() {
+    let texts = |kind: &str, object: Value| {
+        let (row, kind) = row(kind, object);
+        let shown = kind.columns.iter().zip(&row.cells).filter(|(c, _)| !["name", "namespace", "age"].contains(&&*c.id));
+        (shown.map(|(_, cell)| cell.plain()).collect::<Vec<_>>().join(" | "), row.claims.iter().map(ToString::to_string).collect::<Vec<_>>())
+    };
+    let meta = json!({"name": "a", "namespace": "n"});
+    let rules = json!([{"backendRefs": [{"name": "web", "port": 80, "weight": 1}, {"name": "api", "namespace": "m", "port": 81}]}, {"backendRefs": [{"name": "web", "port": 80}]}]);
+    let (route, claims) = texts("HTTPRoute", json!({"metadata": meta, "spec": {
+        "hostnames": ["a.b", "c.d"], "rules": rules,
+        "parentRefs": [{"name": "gw", "sectionName": "x"}, {"name": "gw", "sectionName": "y"}, {"name": "gw", "kind": "ListenerSet", "namespace": "m"}, {"group": "", "kind": "Service", "name": "web"}],
+    }, "status": {"parents": [{"parentRef": {"name": "old"}}]}}));
+    assert_eq!(route, "a.b, c.d | gw, web | web:80, m/api:81 | ");
+    let gateway = "gateway.networking.k8s.io/Gateway/n/gw";
+    assert_eq!(claims, [gateway, gateway, "gateway.networking.k8s.io/ListenerSet/m/gw", "/Service/n/web"]);
+    // The controller chooses the gateway.
+    assert_eq!(texts("TCPRoute", json!({"metadata": meta, "spec": {"useDefaultGateways": "All"}, "status": {"parents": [{"parentRef": {"name": "gw"}}]}})), ("gw |  | ".into(), vec![gateway.into()]));
+    assert_eq!(texts("ListenerSet", json!({"metadata": meta, "spec": {"parentRef": {"name": "gw"}, "listeners": [{}]}})), ("gw | 1 | ".into(), vec![gateway.into()]));
+    assert_eq!(texts("Gateway", json!({"metadata": meta, "spec": {"gatewayClassName": "c", "listeners": [{}, {}]}, "status": {"addresses": [{"value": "1.2.3.4"}], "conditions": [{"type": "Programmed", "status": "True"}]}})).0, "c | 1.2.3.4 | 2 | Programmed");
+    assert_eq!(texts("GatewayClass", json!({"spec": {"controllerName": "x/y", "description": "d"}})).0, "x/y | d | ");
+    assert_eq!(texts("BackendTLSPolicy", json!({"spec": {"targetRefs": [{"group": "", "kind": "Service", "name": "web"}], "validation": {"hostname": "h"}}, "status": {"ancestors": [{"conditions": [{"type": "Accepted", "status": "True"}]}]}})).0, "Service/web | h | Accepted");
+    assert_eq!(texts("ReferenceGrant", json!({"spec": {"from": [{"kind": "HTTPRoute", "namespace": "m"}], "to": [{"kind": "Service"}, {"kind": "Secret", "name": "s"}]}})).0, "m/HTTPRoute | Service, Secret/s");
+}
+
+#[test]
 fn custom_kind() {
     let crd = json!({"metadata": {"name": "certs.example.io"}, "spec": {
         "group": "example.io", "scope": "Namespaced", "names": {"kind": "Cert", "plural": "certs"},

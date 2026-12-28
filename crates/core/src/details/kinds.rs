@@ -14,6 +14,7 @@ use crate::model::{Cell, Tone};
 mod access;
 mod cluster;
 mod config;
+mod gateway;
 mod network;
 mod storage;
 mod volumes;
@@ -52,6 +53,11 @@ pub(super) fn of(o: &Value) -> Vec<Detail> {
         ("networking.k8s.io", "Ingress") => network::ingress(o),
         ("networking.k8s.io", "IngressClass") => network::ingress_class(o),
         ("networking.k8s.io", "NetworkPolicy") => network::network_policy(o),
+        ("gateway.networking.k8s.io", "Gateway" | "ListenerSet") | ("gateway.networking.x-k8s.io", "XListenerSet") => gateway::gateway(o),
+        ("gateway.networking.k8s.io", "GatewayClass") => gateway::class(o),
+        ("gateway.networking.k8s.io", "HTTPRoute" | "GRPCRoute" | "TLSRoute" | "TCPRoute" | "UDPRoute") => gateway::route(o),
+        ("gateway.networking.k8s.io", "BackendTLSPolicy") => gateway::backend_tls_policy(o),
+        ("gateway.networking.k8s.io", "ReferenceGrant") => gateway::reference_grant(o),
         ("", "PersistentVolumeClaim") => storage::pvc(o),
         ("", "PersistentVolume") => storage::pv(o),
         ("storage.k8s.io", "StorageClass") => storage::storage_class(o),
@@ -246,7 +252,12 @@ fn all_or_badges(selector: &Value) -> Vec<Part> {
 
 /// `normal_when_false` lists the types that are no fault when they are false.
 fn conditions(object: &Value, normal_when_false: &[&str]) -> Option<Detail> {
-    let mut list: Vec<_> = object.list("/status/conditions").iter().collect();
+    let badges = condition_badges(object.list("/status/conditions"), normal_when_false);
+    (!badges.is_empty()).then(|| item("Conditions", badges))
+}
+
+fn condition_badges(conditions: &[Value], normal_when_false: &[&str]) -> Vec<Part> {
+    let mut list: Vec<_> = conditions.iter().collect();
     let priority = |kind: &str| match kind {
         "PodScheduled" => 1,
         "PodReadyToStartContainers" => 2,
@@ -269,7 +280,7 @@ fn conditions(object: &Value, normal_when_false: &[&str]) -> Option<Detail> {
         let fields: Vec<_> = fields.into_iter().map(|(key, value)| format!("{}: {}", upper_first(key), text(value))).collect();
         Part::Badge(kind.into(), tone, fields.join("\n"))
     };
-    (!list.is_empty()).then(|| item("Conditions", list.into_iter().map(badge).collect()))
+    list.into_iter().map(badge).collect()
 }
 
 fn upper_first(word: &str) -> String {

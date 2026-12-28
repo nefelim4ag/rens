@@ -2,6 +2,7 @@
 
 pub(crate) mod cells;
 mod columns;
+pub(crate) mod gateway;
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -52,6 +53,7 @@ pub enum Menu {
     Workloads,
     Config,
     Network,
+    Gateway,
     Storage,
     Helm,
     Access,
@@ -182,6 +184,8 @@ impl Kind {
                     .iter()
                     .filter_map(|v| v.at("/persistentVolumeClaim/claimName").as_str().map(Into::into))
                     .collect()
+            } else if self.api.group == gateway::GROUP {
+                gateway::parents(object).map(|p| gateway::Reference::new(object, p, gateway::PARENT).key().into()).collect()
             } else {
                 Box::default()
             },
@@ -205,8 +209,8 @@ pub fn preferred_version(crd: &Value) -> Option<&Value> {
 
 /// Every kind with its own list, in the order of the sidebar.
 pub static KINDS: LazyLock<Vec<Arc<Kind>>> = LazyLock::new(|| {
-    use Menu::{Access, Config, Custom, Network, Storage, Top, Workloads};
-    use {cells as p, columns as c};
+    use Menu::{Access, Config, Custom, Gateway, Network, Storage, Top, Workloads};
+    use {cells as p, columns as c, gateway as g};
     let kind = |menu,
                 (group, version, kind, plural): (&str, &str, &str, &str),
                 namespaced,
@@ -266,6 +270,16 @@ pub static KINDS: LazyLock<Vec<Arc<Kind>>> = LazyLock::new(|| {
         kind(Network, (net, "v1", "Ingress", "ingresses"), true, "network_ingresses", "Ingresses", c::INGRESSES, p::ingress, &["ingress-class"]),
         kind(Network, (net, "v1", "IngressClass", "ingressclasses"), false, "network_ingress_classess", "Ingress Classes", c::INGRESS_CLASSES, p::ingress_class, &["controller", "apiGroup", "scope", "kind"]),
         kind(Network, (net, "v1", "NetworkPolicy", "networkpolicies"), true, "network_policies", "Network Policies", c::NETWORK_POLICIES, p::network_policy, &[]),
+        kind(Gateway, (g::GROUP, "v1", "Gateway", "gateways"), true, "gateway_gateways", "Gateways", c::GATEWAYS, g::gateway, &["class", "addresses", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "GatewayClass", "gatewayclasses"), false, "gateway_classes", "Gateway Classes", c::GATEWAY_CLASSES, g::class, &["controller", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "ListenerSet", "listenersets"), true, "gateway_listener_sets", "Listener Sets", c::LISTENER_SETS, g::listener_set, &["parents", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "HTTPRoute", "httproutes"), true, "gateway_http_routes", "HTTP Routes", c::ROUTES, g::route, &["hostnames", "parents", "backends", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "GRPCRoute", "grpcroutes"), true, "gateway_grpc_routes", "GRPC Routes", c::ROUTES, g::route, &["hostnames", "parents", "backends", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "TLSRoute", "tlsroutes"), true, "gateway_tls_routes", "TLS Routes", c::ROUTES, g::route, &["hostnames", "parents", "backends", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "TCPRoute", "tcproutes"), true, "gateway_tcp_routes", "TCP Routes", c::PORT_ROUTES, g::port_route, &["parents", "backends", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "UDPRoute", "udproutes"), true, "gateway_udp_routes", "UDP Routes", c::PORT_ROUTES, g::port_route, &["parents", "backends", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "BackendTLSPolicy", "backendtlspolicies"), true, "gateway_backend_tls_policies", "Backend TLS Policies", c::BACKEND_TLS_POLICIES, g::backend_tls_policy, &["targets", "hostname", "status"]),
+        kind(Gateway, (g::GROUP, "v1", "ReferenceGrant", "referencegrants"), true, "gateway_reference_grants", "Reference Grants", c::REFERENCE_GRANTS, g::reference_grant, &["from", "to"]),
         kind(Storage, ("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims"), true, "storage_volume_claims", "Persistent Volume Claims", c::PVCS, p::pvc, &[]),
         kind(Storage, ("", "v1", "PersistentVolume", "persistentvolumes"), false, "storage_volumes", "Persistent Volumes", c::PVS, p::pv, &["claim"]),
         kind(Storage, (storage, "v1", "StorageClass", "storageclasses"), false, "storage_classes", "Storage Classes", c::STORAGE_CLASSES, p::storage_class, &["provision"]),

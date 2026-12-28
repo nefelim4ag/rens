@@ -126,11 +126,11 @@ fn alt_names(names: &x509::AltNames) -> impl Iterator<Item = Detail> {
     all.into_iter().filter(|(_, list)| !list.is_empty()).map(|(title, list)| item(title, plain(list.join(", "))))
 }
 
-/// The section for the certificates in values that are base64.
-pub fn certificates<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<Detail> {
+/// The section for the certificates in PEM texts.
+pub fn certificates<'a>(values: impl Iterator<Item = (&'a str, String)>) -> Vec<Detail> {
     let mut out = Vec::new();
     for (key, value) in values {
-        let chain = decode(value).map(|pem| x509::certificates(&pem)).unwrap_or_default();
+        let chain = x509::certificates(&value);
         for (ix, one) in chain.iter().enumerate() {
             out.push(Detail::Subtitle(if chain.len() > 1 { format!("{key} ({}/{})", ix + 1, chain.len()) } else { key.to_owned() }, None));
             out.extend(name_items(&one.subject));
@@ -141,6 +141,8 @@ pub fn certificates<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Vec
             out.push(item("Serial Number", plain(one.serial.clone())));
             out.push(item("Not Before", plain(format::local_time(one.not_before))));
             out.push(item("Expires", vec![Part::Expiry(one.not_after)]));
+            out.extend(one.public_key.clone().map(|key| item("Public Key", plain(key))));
+            out.push(item("SHA-256 Fingerprint", plain(one.fingerprint.clone())));
         }
     }
     if !out.is_empty() {
@@ -175,6 +177,6 @@ pub fn csr(c: &Value) -> Vec<Detail> {
             out.extend(request.public_key.map(|key| item("Public Key", plain(key))));
         }
     }
-    out.extend(certificates([("Issued certificate", c.str("/status/certificate"))].into_iter()));
+    out.extend(certificates(decode(c.str("/status/certificate")).map(|pem| ("Issued certificate", pem)).into_iter()));
     out
 }

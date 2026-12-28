@@ -165,6 +165,62 @@ pub const INGRESSES: &[Column] = &[
     col("rules", "Rules", 3.).fixed_order(),
     col("age", "Age", 0.3),
 ];
+pub const GATEWAYS: &[Column] = &[
+    col("name", "Name", 1.5),
+    col("namespace", "Namespace", 1.),
+    col("class", "Class", 1.),
+    col("addresses", "Addresses", 1.5),
+    col("listeners", "Listeners", 0.5),
+    col("status", "Status", 1.5),
+    col("age", "Age", 0.4),
+];
+pub const GATEWAY_CLASSES: &[Column] = &[
+    col("name", "Name", 1.5),
+    col("controller", "Controller", 2.),
+    col("description", "Description", 2.),
+    col("status", "Status", 1.5),
+    col("age", "Age", 0.4),
+];
+pub const LISTENER_SETS: &[Column] = &[
+    col("name", "Name", 1.5),
+    col("namespace", "Namespace", 1.),
+    col("parents", "Parent", 1.),
+    col("listeners", "Listeners", 0.5),
+    col("status", "Status", 1.5),
+    col("age", "Age", 0.4),
+];
+pub const ROUTES: &[Column] = &[
+    col("name", "Name", 1.5),
+    col("namespace", "Namespace", 1.),
+    col("hostnames", "Hostnames", 2.),
+    col("parents", "Parents", 1.),
+    col("backends", "Backends", 1.5),
+    col("status", "Status", 1.5),
+    col("age", "Age", 0.4),
+];
+pub const PORT_ROUTES: &[Column] = &[
+    col("name", "Name", 1.5),
+    col("namespace", "Namespace", 1.),
+    col("parents", "Parents", 1.),
+    col("backends", "Backends", 1.5),
+    col("status", "Status", 1.5),
+    col("age", "Age", 0.4),
+];
+pub const BACKEND_TLS_POLICIES: &[Column] = &[
+    col("name", "Name", 1.5),
+    col("namespace", "Namespace", 1.),
+    col("targets", "Targets", 1.5),
+    col("hostname", "Hostname", 1.5),
+    col("status", "Status", 1.5),
+    col("age", "Age", 0.4),
+];
+pub const REFERENCE_GRANTS: &[Column] = &[
+    col("name", "Name", 1.5),
+    col("namespace", "Namespace", 1.),
+    col("from", "From", 2.),
+    col("to", "To", 2.),
+    col("age", "Age", 0.4),
+];
 pub const NETWORK_POLICIES: &[Column] = &[
     col("name", "Name", 1.),
     col("namespace", "Namespace", 1.),

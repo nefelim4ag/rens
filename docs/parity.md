@@ -278,7 +278,7 @@ Keyboard shortcuts match Freelens. Selecting items directly from the native menu
 - [x] Node shell image for Linux
 - [~] Node shell image for Windows. Untested on a Windows node.
 - [x] Image pull secret
-- [x] Debug container image
+- [x] Debug container image (The default is debugbox with a choice of lite, balanced or power. Freelens uses alpine. Rens also has this setting in its preferences, for all clusters.)
 - [x] Prometheus
 - [x] Prometheus service address
 - [x] Prometheus HTTPS requests

@@ -187,6 +187,15 @@ pub fn stop_debug(namespace: &str, pod: &str, container: &str) -> Vec<String> {
     owned(["exec", "-n", namespace, pod, "-c", container, "--", "sh", "-c", STOP_DEBUG])
 }
 
+/// The image of a debug container, with one of the versions as its tag. The smallest version is the first.
+pub const DEBUG_IMAGE: &str = "ghcr.io/ibtisam-iq/debugbox";
+pub const DEBUG_VERSIONS: [&str; 3] = ["lite", "balanced", "power"];
+
+/// The debug image that the user set. The one of the cluster comes before the one of the preferences.
+pub fn own_debug_image<'a>(cluster: &'a str, preferences: &'a str) -> Option<&'a str> {
+    [cluster, preferences].map(str::trim).into_iter().find(|image| !image.is_empty())
+}
+
 pub const PROFILES: [&str; 7] = ["", "general", "baseline", "restricted", "netadmin", "sysadmin", "legacy"];
 
 /// A debug container as the dialog describes it.
@@ -262,6 +271,13 @@ mod tests {
         assert_eq!(stop(["terminated", "terminated"]), None);
         assert_eq!(stop(["terminated", "running"]), Some(vec![of("d2")]));
         assert_eq!(stop(["running", "running"]), Some(vec![of("d1"), of("d2")]));
+    }
+
+    #[test]
+    fn the_debug_image_of_the_cluster_comes_first() {
+        assert_eq!(own_debug_image(" a ", "b"), Some("a"));
+        assert_eq!(own_debug_image(" ", "b"), Some("b"));
+        assert_eq!(own_debug_image("", " "), None);
     }
 
     #[test]

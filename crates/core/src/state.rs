@@ -223,6 +223,8 @@ pub struct Preferences {
     pub kubectl_binaries_path: String,
     pub helm_binaries_path: String,
     pub helm_server_side: bool,
+    /// Empty: the versions of `menu::DEBUG_IMAGE`.
+    pub debug_container_image: String,
     pub open_at_login: bool,
     pub check_for_updates: bool,
     pub show_tray_icon: bool,
@@ -341,6 +343,7 @@ impl Default for Preferences {
             kubectl_binaries_path: String::new(),
             helm_binaries_path: String::new(),
             helm_server_side: true,
+            debug_container_image: String::new(),
             open_at_login: false,
             check_for_updates: true,
             show_tray_icon: true,

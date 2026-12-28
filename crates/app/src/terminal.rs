@@ -30,8 +30,8 @@ use crate::store::store;
 use crate::theme::{self, ActiveTheme};
 use crate::ui::px;
 
-/// The history of xterm.js in Freelens is as long.
-const HISTORY: usize = 50_000;
+/// Freelens has 50,000 lines. Here a line needs up to 24 bytes for each column, so that would be 240 MB for a wide terminal.
+const HISTORY: usize = 10_000;
 const PADDING: f32 = 8.;
 
 /// What runs in the terminal.

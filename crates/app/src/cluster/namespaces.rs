@@ -109,25 +109,13 @@ impl Render for NamespaceMenu {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+    use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
     use super::NamespaceFilter;
 
     #[gpui_kit::test]
     fn the_search_has_the_focus_when_the_list_opens(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_reduce_motion(true);
-            crate::store::init_test_profile(profile.path(), cx);
-            crate::theme::load(&crate::store::store(cx).read(cx).state.preferences.clone(), "", cx).unwrap();
-        });
-        let mut filter = None;
-        let window = cx.open_window(size(px(600.), px(400.)), |window, cx| {
-            let view = cx.new(|cx| NamespaceFilter::new(Vec::new(), window, cx));
-            filter = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let filter = filter.unwrap();
+        let (filter, window) = crate::store::test_window(profile.path(), cx, |window, cx| NamespaceFilter::new(Vec::new(), window, cx));
         for text in ["de", "mo"] {
             for step in 0..3 {
                 cx.update_window(window.into(), |_, window, cx| {

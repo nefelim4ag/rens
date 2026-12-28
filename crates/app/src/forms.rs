@@ -19,7 +19,7 @@ use rens_core::theme::{ACCENTS, Color};
 
 use crate::cluster::display_name;
 use crate::preferences::hex;
-use crate::store::store;
+use crate::store::{settings_of, store};
 use crate::theme::{hsla, pal};
 use crate::ui::{self, px};
 
@@ -53,16 +53,7 @@ impl AddCluster {
         let folder = store(cx).read(cx).kubeconfig_folder();
         match kubeconfig::add_pasted(&text, &folder) {
             Ok(entries) => {
-                store(cx).update(cx, |store, cx| {
-                    // The next check of the files finds them too, but that can take 3 s.
-                    let new: Vec<_> = entries.iter().filter(|e| store.entry(&e.id).is_none()).cloned().collect();
-                    store.entries.extend(new);
-                    store.change(cx, |state| {
-                        for entry in entries.into_iter().filter(|e| !state.clusters.iter().any(|c| c.id == e.id)).collect::<Vec<_>>() {
-                            state.clusters.push(settings_of(&entry));
-                        }
-                    });
-                });
+                store(cx).update(cx, |store, cx| store.add_clusters(entries, cx));
                 cx.emit(Done);
             }
             Err(error) => {
@@ -71,10 +62,6 @@ impl AddCluster {
             }
         }
     }
-}
-
-fn settings_of(entry: &Entry) -> ClusterSettings {
-    ClusterSettings { id: entry.id.clone(), kube_config_path: entry.path.clone(), context_name: entry.context.clone(), ..Default::default() }
 }
 
 fn page(title: impl Into<SharedString>, cx: &App) -> Div {

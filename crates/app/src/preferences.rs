@@ -456,6 +456,28 @@ impl PreferencesPage {
                     .child(remove.on_click(move |_, _, cx| change(cx, |p| p.sync_kubeconfig_entries.retain(|e| e.file_path != path))).test_support())
             })
             .collect();
+        let removed: Vec<_> = store(cx)
+            .read(cx)
+            .state
+            .removed_clusters
+            .iter()
+            .enumerate()
+            .map(|(ix, cluster)| {
+                let id = cluster.id.clone();
+                let restore = Button::new(("restore-cluster", ix)).outline().compact().label("Restore").accessibility_label(format!("Restore {}", cluster.context_name));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(3.))
+                    .bg(p.main_background)
+                    .child(div().flex_none().child(cluster.context_name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_color(p.text_color_secondary).child(cluster.kube_config_path.display().to_string()))
+                    .child(restore.on_click(move |_, _, cx| store(cx).update(cx, |store, cx| store.restore_cluster(&id, cx))))
+            })
+            .collect();
         let sync = Button::new("sync").primary().label("Sync Files and Folders").on_click(|_, window, cx| crate::shell::sync_files(window, cx));
         let title = |text: &'static str| div().pt(px(8.)).text_size(px(18.)).text_color(p.text_color_accent).child(text);
         page("Kubernetes", cx)
@@ -467,6 +489,7 @@ impl PreferencesPage {
             .child(title("Kubeconfig Syncs"))
             .child(div().flex().child(sync))
             .child(section("Synced Items", cx).children(synced).when(now.sync_kubeconfig_entries.is_empty(), |el| el.child(div().text_color(p.text_color_secondary).child("No files and folders have been synced yet"))))
+            .when(!removed.is_empty(), |el| el.child(section("Clusters deleted from the catalog", cx).children(removed)))
             .child(title("Helm"))
             .child(self.field(HELM, false, cx))
             .child(

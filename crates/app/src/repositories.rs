@@ -128,6 +128,7 @@ impl Repositories {
     }
 
     fn with_helm<T: Send + 'static, F: Future<Output = rens_core::Result<T>> + Send + 'static>(&self, work: impl FnOnce(Helm) -> F + Send + 'static, cx: &mut Context<Self>) -> Task<Result<T, String>> {
+        store(cx).update(cx, |store, cx| store.retry_env(cx));
         let store = store(cx).read(cx);
         let (env, preferences) = (store.env(), store.state.preferences.clone());
         let loaded = crate::store::programs(None, String::new(), cx);

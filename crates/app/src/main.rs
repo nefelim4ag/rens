@@ -35,6 +35,8 @@ mod ui;
 
 use std::borrow::Cow;
 
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
 
 #[cfg(all(target_os = "linux", feature = "mimalloc"))]
@@ -101,8 +103,43 @@ fn options(cx: &App) -> WindowOptions {
     }
 }
 
+/// Why the app could not start.
+struct Refused(SharedString);
+
+impl Global for Refused {}
+
+/// Tells why the app could not start. It has no settings and no theme.
+struct Refusal;
+
+impl Render for Refusal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let quit = Button::new("quit").primary().label("Quit").on_click(|_, _, cx| cx.quit());
+        let text = div().id("reason").flex_1().overflow_y_scroll().child(cx.global::<Refused>().0.clone());
+        div().size_full().flex().flex_col().gap(px(16.)).p(px(24.)).pt(px(48.)).bg(cx.theme().background).text_color(cx.theme().foreground).child(text).child(div().flex().justify_end().child(quit))
+    }
+}
+
+fn open_refusal(cx: &mut App) {
+    // A shortcut and a click on the Dock come here again.
+    if !cx.windows().is_empty() {
+        return;
+    }
+    let options = WindowOptions { window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(220.)), cx)), ..options(cx) };
+    let made = |window: &mut Window, cx: &mut App| {
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            true
+        });
+        cx.new(|_| Refusal)
+    };
+    gpui_kit::open_window(options, cx, made).detach_and_log_err(cx);
+}
+
 /// Opens the window of the app.
 fn open_main(cx: &mut App) {
+    if cx.has_global::<Refused>() {
+        return open_refusal(cx);
+    }
     gpui_kit::open_window(options(cx), cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx))).detach_and_log_err(cx);
 }
 
@@ -129,7 +166,8 @@ fn main() {
         let started = store::init(cx).and_then(|()| theme::load(&store::store(cx).read(cx).state.preferences.clone(), "", cx));
         if let Err(error) = started {
             eprintln!("rens: {error}");
-            std::process::exit(1);
+            cx.set_global(Refused(error.to_string().into()));
+            return open_refusal(cx);
         }
         if std::env::args().any(|a| a == "--bench") {
             gpui_kit::open_window(options(cx), cx, |window, cx| cx.new(|cx| bench::Bench::new(window, cx))).detach_and_log_err(cx);

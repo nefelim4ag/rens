@@ -300,41 +300,10 @@ impl ClusterPane {
                 }
             }
             ListEvent::Open(row) => {
-                list.update(cx, |list, cx| list.set_open(Some(row.uid.clone()), cx));
-                match rows {
-                    Rows::Kind(api) => {
-                        let target = ObjectRef {
-                            api_version: api.api_version.as_str().into(),
-                            kind: api.kind.as_str().into(),
-                            namespace: row.namespace.clone(),
-                            name: row.name.clone(),
-                        };
-                        self.follow(&target, window, cx);
-                    }
-                    // A forward has no details of its own, so its object opens.
-                    Rows::Forwards => {
-                        let forward = self.dock.as_ref().and_then(|dock| dock.read(cx).forward(&row.uid, cx));
-                        if let Some((forward, _)) = forward {
-                            self.follow(&forwards::target(&forward), window, cx);
-                        }
-                    }
-                    Rows::Releases => {
-                        let (Status::Ready(cluster), Some(dock), Some(release)) = (&self.status, &self.dock, self.releases.get(&row.uid)) else { return };
-                        let (cluster, dock, release) = (cluster.clone(), dock.clone(), release.clone());
-                        let view = cx.new(|cx| ReleaseDrawer::new(dock, cluster, release, window, cx));
-                        self.show_panel(&view, window, cx);
-                        if let Some(panel) = &mut self.drawer {
-                            panel.release = Some(view);
-                        }
-                    }
-                    Rows::Charts => {
-                        let (Some(dock), Some(chart)) = (self.dock.clone(), self.charts.get(&row.uid)) else { return };
-                        let view = cx.new(|cx| ChartDrawer::new(dock, chart, window, cx));
-                        self.show_panel(&view, window, cx);
-                    }
-                }
+                let (list, rows, row) = (list.clone(), rows.clone(), row.clone());
+                self.leave_drawer(window, cx, move |this, window, cx| this.open_row(&list, &rows, &row, window, cx));
             }
-            ListEvent::Close => self.close_drawer(cx),
+            ListEvent::Close => self.ask_close_drawer(window, cx),
             ListEvent::Follow(target) => self.follow(target, window, cx),
             ListEvent::Namespace(name) => {
                 self.namespaces.update(cx, |filter, cx| filter.select(vec![name.to_string()], cx));
@@ -355,6 +324,43 @@ impl ClusterPane {
                         }
                     });
                 });
+            }
+        }
+    }
+
+    /// Opens the details of a row.
+    fn open_row(&mut self, list: &Entity<ListView>, rows: &Rows, row: &Arc<Row>, window: &mut Window, cx: &mut Context<Self>) {
+        list.update(cx, |list, cx| list.set_open(Some(row.uid.clone()), cx));
+        match rows {
+            Rows::Kind(api) => {
+                let target = ObjectRef {
+                    api_version: api.api_version.as_str().into(),
+                    kind: api.kind.as_str().into(),
+                    namespace: row.namespace.clone(),
+                    name: row.name.clone(),
+                };
+                self.follow(&target, window, cx);
+            }
+            // A forward has no details of its own, so its object opens.
+            Rows::Forwards => {
+                let forward = self.dock.as_ref().and_then(|dock| dock.read(cx).forward(&row.uid, cx));
+                if let Some((forward, _)) = forward {
+                    self.follow(&forwards::target(&forward), window, cx);
+                }
+            }
+            Rows::Releases => {
+                let (Status::Ready(cluster), Some(dock), Some(release)) = (&self.status, &self.dock, self.releases.get(&row.uid)) else { return };
+                let (cluster, dock, release) = (cluster.clone(), dock.clone(), release.clone());
+                let view = cx.new(|cx| ReleaseDrawer::new(dock, cluster, release, window, cx));
+                self.show_panel(&view, window, cx);
+                if let Some(panel) = &mut self.drawer {
+                    panel.release = Some(view);
+                }
+            }
+            Rows::Charts => {
+                let (Some(dock), Some(chart)) = (self.dock.clone(), self.charts.get(&row.uid)) else { return };
+                let view = cx.new(|cx| ChartDrawer::new(dock, chart, window, cx));
+                self.show_panel(&view, window, cx);
             }
         }
     }

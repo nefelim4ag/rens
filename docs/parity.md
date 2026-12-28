@@ -158,7 +158,7 @@ All actions were tested through the UI on a kind cluster.
 - [x] Pod: Shell, Attach, Logs, Debug, Stop Debug Container (Freelens has the stop in the details of the container. In Rens a closed debug tab also stops it.)
 - [x] Workload: Logs, Scale, Restart
 - [-] Deployment rollback. Freelens 2.2.0 only supports rollback for Helm releases (M4).
-- [x] ReplicaSet, ReplicationController: Scale
+- [x] ReplicaSet, ReplicationController: Scale. A number field next to the slider also takes a number above the end of the slider.
 - [x] Job: Logs, Suspend, Resume
 - [x] CronJob: Trigger, Suspend, Resume
 - [x] Node: Shell, Cordon, Uncordon, Drain, Stop draining. A test with a mock `kubectl` confirmed that stopping a drain terminates the process.
@@ -293,6 +293,7 @@ Keyboard shortcuts match Freelens. Selecting items directly from the native menu
 ## Application shell
 
 - [~] Catalog with categories, search, sorting, item menus, details and an option to add items to the hotbar. Columns are always visible. Version and distribution appear only for connected clusters.
+- [x] Delete a cluster from the catalog. Freelens removes the context from the kubeconfig. Rens deletes only a pasted kubeconfig. It hides a cluster from any other file, and you can restore it in Preferences.
 - [x] Weblinks
 - [~] Add clusters from pasted text or files. The native file picker remains untested in the UI.
 - [x] Kubeconfig synchronization
@@ -300,6 +301,8 @@ Keyboard shortcuts match Freelens. Selecting items directly from the native menu
 - [x] Open the Welcome page from the Help menu
 - [x] Favorites and Favorites Overview
 - [x] Search and reorder sidebar items
+- [x] Unsaved text. Rens asks before a tab, a panel or a disconnect discards it. Rens does not ask when you quit the app or close the window.
+- [x] Terminal history has 10,000 lines. Freelens has 50,000.
 - [x] Namespace filter
 - [x] Rens refreshes permissions and discovers new CRDs every 15 minutes. Freelens displays new CRDs immediately.
 - [x] Back and forward navigation
@@ -345,6 +348,7 @@ Tests ran on a kind cluster with Helm 4.3.0 and a separate repository list. They
 
 - The Repositories button on the Charts page opens the repository list. Access from preferences is planned for M5.
 - Rens watches for release changes and updates the list automatically. Freelens polls Helm.
+- Rens sends Helm only the values that differ from the defaults of the chart, and the values that the release had already. So a new version of the chart uses its own image tag.
 - If you close the tab during installation, Helm finishes the operation and Rens sends a notification with the result.
 - Both apps substitute the Helm icon for SVG chart icons.
 - The README viewer omits nested links such as `[[text](url)](url)`.

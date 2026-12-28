@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use futures::channel::oneshot;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -19,6 +20,7 @@ use rens_core::helm::{self, Change, Details, Helm, Release, Revision};
 use rens_core::kinds::{Column, group_of};
 use rens_core::model::{Cell, ObjectRef, Row, Tone};
 use rens_core::{edit, format, json};
+use serde_json::Value;
 
 use crate::charts;
 use crate::dock::Dock;
@@ -167,11 +169,24 @@ impl Dock {
         let names: Vec<_> = releases.iter().map(|r| uid(r)).collect();
         let text = format!("Remove {} {}?\nNote: The volumes of a StatefulSet stay in the cluster.", if names.len() == 1 { "Helm release" } else { "Helm releases" }, names.join(", "));
         self.confirm(text, "Remove", window, cx, move |dock, window, cx| {
-            for release in releases.clone() {
-                let name = release.name.clone();
-                let work = move |helm: Helm| async move { helm.uninstall(&release.name, release.namespace.as_deref().unwrap_or_default(), &release.kind).await };
-                dock.change_release(work, move |()| format!("Release {name} removed."), window, cx).detach();
-            }
+            let (all, count) = (releases.clone(), releases.len());
+            let done = match all.as_slice() {
+                [one] => format!("Release {} removed.", one.name),
+                _ => format!("{count} releases removed."),
+            };
+            let work = move |helm: Helm| async move {
+                let one = |release: Arc<Release>| {
+                    let helm = helm.clone();
+                    async move { helm.uninstall(&release.name, release.namespace.as_deref().unwrap_or_default(), &release.kind).await.err().map(|e| format!("{}: {e}", uid(&release))) }
+                };
+                // Each release needs a process of its own.
+                let failed: Vec<_> = futures::stream::iter(all).map(one).buffer_unordered(8).filter_map(std::future::ready).collect().await;
+                match failed.len() {
+                    0 => Ok(()),
+                    n => Err(rens_core::Error::Command(format!("{n} of {count} releases were not removed.\n{}", failed.join("\n")))),
+                }
+            };
+            dock.change_release(work, move |()| done, window, cx).detach();
         });
     }
 
@@ -273,6 +288,8 @@ pub struct ReleaseDrawer {
     values: Entity<EditorState>,
     /// The text of the editor before the changes of the user.
     saved: String,
+    /// The values of the chart and the ones of the user that `saved` was made of. `None` when the text has only the ones of the user.
+    base: Option<(Value, Value)>,
     saving: bool,
     note: Option<SharedString>,
     scroll: ScrollHandle,
@@ -293,6 +310,7 @@ impl ReleaseDrawer {
             own_only: false,
             values,
             saved: String::new(),
+            base: None,
             saving: false,
             note: None,
             scroll: ScrollHandle::new(),
@@ -301,6 +319,10 @@ impl ReleaseDrawer {
         };
         this.load(window, cx);
         this
+    }
+
+    pub fn is_changed(&self, cx: &App) -> bool {
+        *self.values.read(cx).value() != *self.saved
     }
 
     pub fn release(&self) -> &Release {
@@ -329,10 +351,10 @@ impl ReleaseDrawer {
                     Ok(details) => {
                         this.details = Some(details);
                         this.note = None;
-                        if *this.values.read(cx).value() == *this.saved {
-                            this.show_values(window, cx);
-                        } else {
+                        if this.is_changed(cx) {
                             this.note = Some("The release has changed. The editor keeps your text.".into());
+                        } else {
+                            this.show_values(window, cx);
                         }
                     }
                     Err(error) => this.note = Some(format!("Failed to load release: {error}").into()),
@@ -344,6 +366,7 @@ impl ReleaseDrawer {
 
     fn show_values(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(details) = &self.details else { return };
+        self.base = (!self.own_only).then(|| (details.defaults.clone(), details.own.clone()));
         match text(if self.own_only { &details.own } else { &details.all }) {
             Ok(text) => {
                 self.values.update(cx, |editor, cx| editor.set_value(text, window, cx));
@@ -354,11 +377,24 @@ impl ReleaseDrawer {
         }
     }
 
+    fn set_own_only(&mut self, own_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.own_only = own_only;
+        self.show_values(window, cx);
+        cx.notify();
+    }
+
     /// An upgrade to the same version of the chart, with the values of the editor.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chart) = self.details.as_ref().map(|d| d.chart.clone()).filter(|_| !self.saving) else { return };
         let text = self.values.read(cx).value().to_string();
-        let (release, values) = (self.release.clone(), text.clone());
+        let values = match self.base.as_ref().map_or_else(|| Ok(text.clone()), |(defaults, own)| helm::overrides(defaults, own, &text)) {
+            Ok(values) => values,
+            Err(error) => {
+                self.note = Some(error.to_string().into());
+                return cx.notify();
+            }
+        };
+        let release = self.release.clone();
         let work = move |helm: Helm| async move {
             let versions = helm.versions(None, &chart.name).await?;
             let repository = helm::source(&versions, &chart).map(|(repository, _)| repository.clone());
@@ -449,9 +485,12 @@ impl Render for ReleaseDrawer {
         let release = self.release.clone();
         let act = |act: Act| {
             let (dock, release) = (self.dock.clone(), release.clone());
-            cx.listener(move |_, _: &ClickEvent, window, cx| {
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
                 dock.update(cx, |dock, cx| act(dock, release.clone(), window, cx));
-                cx.emit(ListEvent::Close);
+                // The panel stays when it has text of the user.
+                if !this.is_changed(cx) {
+                    cx.emit(ListEvent::Close);
+                }
             })
         };
         let buttons: Vec<_> = actions(&release).into_iter().map(|(icon, title, f)| action(SharedString::from(format!("act-{title}")), icon, title).on_click(act(f)).test_support().into_any_element()).collect();
@@ -486,9 +525,12 @@ impl Render for ReleaseDrawer {
                         .child(
                             ui::check("own-values", "User-supplied values only", own, cx)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.own_only = !own;
-                                    this.show_values(window, cx);
-                                    cx.notify();
+                                    if !this.is_changed(cx) {
+                                        return this.set_own_only(!own, window, cx);
+                                    }
+                                    let view = cx.entity().downgrade();
+                                    // The panel can be closed while the dialog is open.
+                                    ui::ask_discard("The other view loads the values again.".into(), window, cx, move |window, cx| _ = view.update(cx, |this, cx| this.set_own_only(!own, window, cx)));
                                 }))
                                 .test_support(),
                         )

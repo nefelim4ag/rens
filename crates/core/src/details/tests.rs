@@ -301,6 +301,37 @@ fn the_certificates_of_an_ingress_are_links() {
 }
 
 #[test]
+fn the_certificates_of_the_gateway_api_are_links() {
+    let of_kind = |kind: &str, spec: Value| of(&json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": kind, "metadata": {"name": "a", "namespace": "n"}, "spec": spec}));
+    let certificates = |details: &[Detail]| -> Vec<String> {
+        details.iter().find_map(|d| if let Detail::Table { rows, .. } = d { Some(rows.iter().map(|r| r[2..].iter().map(|c| print(c)).collect::<Vec<_>>().join(" ")).collect()) } else { None }).unwrap_or_default()
+    };
+    let listeners = json!([
+        {"name": "a", "port": 443, "protocol": "HTTPS", "tls": {"mode": "Terminate", "certificateRefs": [{"name": "s"}, {"kind": "Secret", "group": "", "name": "t", "namespace": "m"}, {"group": "x.io", "kind": "Vault", "name": "v"}]}},
+        {"name": "b", "port": 8443, "protocol": "TLS", "tls": {"mode": "Passthrough"}},
+        "?",
+    ]);
+    let gateway = of_kind("Gateway", json!({"listeners": listeners, "tls": {
+        "backend": {"clientCertificateRef": {"name": "c"}},
+        "frontend": {"default": {"validation": {"caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "ca"}]}}, "perPort": [{"port": 8443, "tls": {"validation": {"caCertificateRefs": [{"kind": "ConfigMap", "name": "own"}]}}}]},
+    }}));
+    assert_eq!(certificates(&gateway), ["443/HTTPS Terminate s->Secret/n/s|t->Secret/m/t|v", "8443/TLS Passthrough ", "0/  "]);
+    assert_eq!((shown(&gateway, "Client Certificate"), shown(&gateway, "Client CA")), ("c->Secret/n/c".into(), "ca->ConfigMap/n/ca|8443: own->ConfigMap/n/own".into()));
+    let set = of_kind("ListenerSet", json!({"listeners": [{"port": 443, "protocol": "HTTPS", "tls": {"certificateRefs": [{"name": "s"}]}}]}));
+    assert_eq!((certificates(&set), shown(&set, "Client CA")), (vec!["443/HTTPS  s->Secret/n/s".to_owned()], "<none>".into()));
+    let policy = of_kind("BackendTLSPolicy", json!({"validation": {"hostname": "h", "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "ca"}]}}));
+    assert_eq!((shown(&policy, "Hostname"), shown(&policy, "CA Certificates"), shown(&policy, "Well-Known CA")), ("h".into(), "ca->ConfigMap/n/ca".into(), "<none>".into()));
+    assert!(certificates(&of_kind("Gateway", json!({"listeners": "?", "tls": []}))).is_empty());
+}
+
+#[test]
+fn certificates_of_a_config_map() {
+    let details = |text: &str| of(&json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}, "data": {"ca.crt": text}}));
+    assert_eq!(shown(&details(include_str!("../../tests/data/certificate.pem")), "Common Name"), "example.test");
+    assert!(!details("text").contains(&Detail::Title("Certificates".into())));
+}
+
+#[test]
 fn certificates_of_a_secret_and_of_a_request() {
     let encode = |text: &str| super::encode(text.as_bytes().to_vec());
     let (certificate, request) = (encode(include_str!("../../tests/data/certificate.pem")), encode(include_str!("../../tests/data/request.pem")));

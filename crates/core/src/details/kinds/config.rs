@@ -4,7 +4,7 @@ use super::{
     all_or_badges, badge_list, cells, conditions, field, filled, if_filled, if_present, lines, linked_with_kind, pair, requirements, selector_badges,
     start_case, table, time_field, tolerations, words,
 };
-use crate::details::{Detail, Part, badges, item, plain};
+use crate::details::{Detail, Part, badges, decode, item, plain};
 use crate::format;
 use crate::json::{Json, text};
 use crate::kinds::cells::{condition_tone, hpa_metrics, metric_source};
@@ -16,13 +16,14 @@ fn number(name: &'static str, object: &Value, path: &str) -> Detail {
 pub fn config_map(c: &Value) -> Vec<Detail> {
     let mut data = c.pairs("/data").map(|(key, value)| Detail::ConfigValue { key: key.clone(), value: text(value) }).peekable();
     let title = data.peek().map(|_| Detail::Title("Data".into()));
-    title.into_iter().chain(data).collect()
+    let certificates = super::access::certificates(c.pairs("/data").map(|(key, value)| (key.as_str(), text(value))));
+    certificates.into_iter().chain(title).chain(data).collect()
 }
 
 pub fn secret(s: &Value) -> Vec<Detail> {
     let mut data = s.pairs("/data").map(|(key, value)| Detail::SecretValue { key: key.clone(), base64: text(value) }).peekable();
     let title = data.peek().map(|_| Detail::Title("Data".into()));
-    let certificates = super::access::certificates(s.pairs("/data").map(|(key, value)| (key.as_str(), value.str(""))));
+    let certificates = super::access::certificates(s.pairs("/data").filter_map(|(key, value)| Some((key.as_str(), decode(value.str(""))?))));
     [field("Type", s, "/type")].into_iter().chain(certificates).chain(title).chain(data).collect()
 }
 

@@ -42,8 +42,8 @@ pub struct Program {
     pub folder: std::path::PathBuf,
 }
 
-/// Gets the process id that a shell in a container told in its title.
-pub type HangUp = Box<dyn FnOnce(u32) + Send>;
+/// Ends what runs in the cluster. Gets the process id if a shell in a container told it in its title.
+pub type HangUp = Box<dyn FnOnce(Option<u32>) + Send>;
 
 /// What belongs to a program and ends with it.
 #[derive(Default)]
@@ -224,8 +224,8 @@ impl Terminal {
         _ = self.sender.send(Msg::Shutdown);
         self.ended = true;
         let keep = std::mem::take(&mut self.keep);
-        if let (Some(hang_up), Some(pid)) = (keep.hang_up, self.pid) {
-            hang_up(pid);
+        if let Some(hang_up) = keep.hang_up {
+            hang_up(self.pid);
         }
     }
 

@@ -22,7 +22,7 @@ use rens_core::cli::{self, Cli};
 use rens_core::json::Json;
 use rens_core::menu::{self, Action, Debug};
 use rens_core::kubeconfig::Entry;
-use rens_core::{Result, edit, files};
+use rens_core::{Error, Result, edit, files};
 use serde_json::Value;
 
 use crate::dock::Dock;
@@ -181,6 +181,13 @@ impl Dock {
             }
             Action::NodeShell => self.node_shell(target, window, cx),
             Action::Debug => self.debug_dialog(object, target, window, cx),
+            Action::StopDebug(container) => {
+                let text = format!("Stop the debug container {container}? Its terminals end. The pod lists the stopped container until the pod is deleted.");
+                self.confirm(text, "Stop", window, cx, move |dock, window, cx| {
+                    let (cli, target, container) = (dock.cli(cx), target.clone(), container.clone());
+                    dock.change(async move { cli.await.map_err(Error::Command)?.stop_debug(&target, &container).await }, window, cx);
+                });
+            }
             Action::Cordon(on) => self.change(async move { target.cordon(on).await }, window, cx),
             Action::Drain => {
                 self.confirm(format!("Are you sure you want to drain {name}?"), "Drain Node", window, cx, move |dock, window, cx| {
@@ -269,6 +276,7 @@ impl Dock {
             if let Some((namespace, pod, container)) = shell {
                 let cli = cli.clone();
                 keep.hang_up = Some(Box::new(move |pid| {
+                    let Some(pid) = pid else { return };
                     let args = menu::hang_up(&namespace, &pod, &container, pid);
                     // It fails when the shell or its container has ended already.
                     cli::before_quit(async move { _ = cli.run(&args).await });
@@ -436,9 +444,12 @@ impl Dock {
         let start = cx.spawn(async move |_, _| {
             let cli = cli.await?;
             let args = menu::attach(&namespace, &pod.name, &debug.name);
-            let own = cli.clone();
+            let (own, stop) = (cli.clone(), menu::stop_debug(&namespace, &pod.name, &debug.name));
             run(async move { own.debug(&pod, &debug).await }).await.map_err(|e| e.to_string())?;
-            Ok((program(&cli, args), Keep { _files: Some(Box::new(cli)), hang_up: None }))
+            let own = cli.clone();
+            // It fails when the container has ended already.
+            let hang_up = Box::new(move |_| cli::before_quit(async move { _ = own.run(&stop).await }));
+            Ok((program(&cli, args), Keep { _files: Some(Box::new(cli)), hang_up: Some(hang_up) }))
         });
         self.open_terminal(title, "Starting the debug container ...", false, start, window, cx);
     }

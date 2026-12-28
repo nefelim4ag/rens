@@ -59,6 +59,18 @@ pub async fn load(_shell: Option<&str>) -> Result<Env> {
     Ok(env)
 }
 
+/// The environment of the login shell, or the one of Rens when the shell does not give it.
+/// The error is only a warning: a cluster without a credential plugin needs nothing from the shell.
+pub async fn load_or_own(shell: Option<&str>) -> (Env, Option<crate::Error>) {
+    match load(shell).await {
+        Ok(env) => (env, None),
+        Err(error) => {
+            let own = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+            (own.collect(), Some(error))
+        }
+    }
+}
+
 /// Runs the shell of the user once and reads what its start-up files export.
 #[cfg(unix)]
 pub async fn load(shell: Option<&str>) -> Result<Env> {
@@ -138,6 +150,8 @@ mod tests {
         assert!(load(None).await.unwrap().contains_key("PATH"));
         assert!(load(Some("/bin/sh")).await.unwrap().contains_key("PATH"));
         assert!(load(Some("/no/such/shell")).await.is_err());
+        let (env, error) = load_or_own(Some("/no/such/shell")).await;
+        assert!(env.contains_key("PATH") && error.is_some());
     }
 
     #[cfg(windows)]

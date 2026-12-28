@@ -32,6 +32,8 @@ pub struct Store {
     pub entries: Vec<Entry>,
     /// What went wrong at start or in a kubeconfig file. The catalog shows it.
     pub notes: Vec<String>,
+    /// Why the login shell gave no environment. The catalog shows it too, and a scan of the files does not remove it.
+    pub shell_note: Option<String>,
     env: ShellEnv,
     themes: Rc<Themes>,
     /// There are changes that the file does not have.
@@ -78,6 +80,7 @@ pub fn init_test_profile(folder: &Path, cx: &mut App) {
         found: Vec::new(),
         entries: Vec::new(),
         notes: Vec::new(),
+        shell_note: None,
         env: Task::ready(Ok(Arc::new(Env::new()))).shared(),
         save: None,
         _lock: None,
@@ -184,16 +187,34 @@ pub fn programs(version: Option<String>, own: String, cx: &App) -> Task<std::res
     })
 }
 
-/// The environment of the login shell. `own` is the shell from the settings.
-fn load_env(own: &str, cx: &App) -> ShellEnv {
+/// The environment of the login shell, or the one of Rens with a note in the store. `own` is the shell from the settings.
+fn load_env(own: &str, cx: &mut Context<Store>) -> ShellEnv {
     let shell = Some(own.to_owned()).filter(|s| !s.is_empty());
+    let (say, said) = futures::channel::oneshot::channel();
     let work = cx.background_spawn(async move {
-        let load = RUNTIME.spawn(async move { shell_env::load(shell.as_deref()).await });
+        let load = RUNTIME.spawn(async move { shell_env::load_or_own(shell.as_deref()).await });
         match load.await {
-            Ok(env) => env.map(Arc::new).map_err(|e| e.to_string().into()),
+            Ok((env, error)) => {
+                if let Some(error) = error {
+                    let note = format!("The login shell gave no environment, so Rens uses its own and may not find programs such as aws. {error}");
+                    eprintln!("rens: {note}");
+                    // Without the store the app has ended.
+                    _ = say.send(note);
+                }
+                Ok(Arc::new(env))
+            }
             Err(e) => Err(e.to_string().into()),
         }
     });
+    cx.spawn(async move |this, cx| {
+        // A shell that works says nothing.
+        let Ok(note) = said.await else { return };
+        _ = this.update(cx, |this, cx| {
+            this.shell_note = Some(note);
+            cx.notify();
+        });
+    })
+    .detach();
     work.shared()
 }
 
@@ -249,7 +270,7 @@ impl Store {
             eprintln!("rens: import: {note}");
         }
         let themes = Rc::new(Themes::read(&themes_beside(&path)));
-        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, env, themes, save: None, _lock: lock, update: Update::Unknown, _sync }
+        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, shell_note: None, env, themes, save: None, _lock: lock, update: Update::Unknown, _sync }
     }
 
     fn set_found(&mut self, found: Vec<Entry>, cx: &mut Context<Self>) {
@@ -375,8 +396,9 @@ impl Store {
 
     /// Asks the login shell again if it failed. The reason can be gone now.
     pub fn retry_env(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.env.peek(), Some(Err(_))) {
-            self.env = load_env(&self.state.preferences.shell, cx);
+        if self.shell_note.take().is_some() || matches!(self.env.peek(), Some(Err(_))) {
+            self.env = load_env(&self.state.preferences.shell.clone(), cx);
+            cx.notify();
         }
     }
 

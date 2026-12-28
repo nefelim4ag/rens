@@ -15,6 +15,8 @@ pub enum Action {
     /// Of one container, or of all pods of a workload.
     Logs(Option<String>),
     Debug,
+    /// Ends this debug container.
+    StopDebug(String),
     NodeShell,
     Cordon(bool),
     Drain,
@@ -44,6 +46,7 @@ pub struct Container<'a> {
     pub name: &'a str,
     pub init: bool,
     pub brick: Brick,
+    debug: bool,
     running: bool,
 }
 
@@ -54,7 +57,7 @@ pub fn containers(pod: &Value) -> Vec<Container<'_>> {
         let statuses = pod.list(&format!("/status/{status}"));
         pod.list(&format!("/spec/{spec}")).iter().map(move |container| {
             let status = statuses.iter().find(|s| s.str("/name") == container.str("/name")).unwrap_or(&Value::Null);
-            Container { name: container.str("/name"), init: group == 1, brick: brick(container, status, group), running: status.has("/state/running") }
+            Container { name: container.str("/name"), init: group == 1, debug: group == 2, brick: brick(container, status, group), running: status.has("/state/running") }
         }).collect::<Vec<_>>()
     };
     groups.into_iter().flat_map(of).collect()
@@ -66,18 +69,20 @@ pub fn items(object: &Value) -> Vec<Item> {
     let mut items = match object.str("/kind") {
         "Pod" => {
             let all = containers(object);
-            let of = |icon, title, running: bool, action: fn(String) -> Action| {
-                let list: Vec<_> = all.iter().filter(|c| c.running || !running).collect();
+            let of = |icon, title, is_shown: fn(&Container) -> bool, action: fn(String) -> Action| {
+                let list: Vec<_> = all.iter().filter(|c| is_shown(c)).collect();
                 let names: Vec<_> = list.iter().map(|c| c.name).collect();
                 let default = default_container(object, &names)?;
                 let containers = list.iter().map(|c| {
-                    let title = if c.name == default { format!("{} (default)", c.name) } else { c.name.to_owned() };
+                    let title = if c.name == default && !c.debug { format!("{} (default)", c.name) } else { c.name.to_owned() };
                     (title, c.brick.clone(), action(c.name.to_owned()))
                 });
                 Some(Item { icon, title, action: action(default.to_owned()), containers: containers.collect() })
             };
-            let lists = [of("pageview", "Attach to Pod", true, Action::Attach), of("ssh", "Shell", true, Action::Shell), of("subject", "Logs", false, |c| Action::Logs(Some(c)))];
-            lists.into_iter().flatten().chain([item("bug_report", "Debug", Action::Debug)]).collect()
+            let running = |c: &Container| c.running;
+            let lists = [of("pageview", "Attach to Pod", running, Action::Attach), of("ssh", "Shell", running, Action::Shell), of("subject", "Logs", |_| true, |c| Action::Logs(Some(c)))];
+            let stop = of("stop", "Stop Debug Container", |c| c.debug && c.running, Action::StopDebug);
+            lists.into_iter().flatten().chain([item("bug_report", "Debug", Action::Debug)]).chain(stop).collect()
         }
         "Node" => {
             let cordon = if object.flag("/spec/unschedulable") {
@@ -162,6 +167,35 @@ pub fn hang_up(namespace: &str, pod: &str, container: &str, pid: u32) -> Vec<Str
     owned(["exec", "-n", namespace, pod, "-c", container, "--", "sh", "-c", "kill -HUP \"$1\"", "sh", &pid])
 }
 
+/// Ends the main process of a debug container, because Kubernetes has no request for this.
+/// The container can share the processes of the pod, so process 1 can be the one of the app. The main process is the first one with the same files.
+/// Without `self` every process that cannot be read would look like the same, so the script stops before that.
+/// An interactive shell ignores TERM, but not HUP. The rest runs in the background, because this command ends with the container.
+/// Without a target the main process is process 1 of the container. The kernel drops these signals for it, so a plain `sh` goes on.
+/// Rens always gives a target, and `Cli::stop_debug` reports the others.
+/// shortcut: takes the lowest process id, compare the start times when ids that begin again are a problem
+const STOP_DEBUG: &str = r#"self=$(readlink /proc/self/ns/mnt) && [ -n "$self" ] || { echo "Cannot read the processes of the container." >&2; exit 1; }
+main=
+for p in /proc/[0-9]*; do
+  p=${p#/proc/}
+  [ "$p" != "$$" ] && [ "$(readlink "/proc/$p/ns/mnt" 2>/dev/null)" = "$self" ] && { [ -z "$main" ] || [ "$p" -lt "$main" ]; } && main=$p
+done
+[ -n "$main" ] || { echo "Cannot find the main process of the container." >&2; exit 1; }
+{ kill -HUP "$main"; sleep 2; kill -KILL "$main"; } </dev/null >/dev/null 2>&1 &"#;
+
+pub fn stop_debug(namespace: &str, pod: &str, container: &str) -> Vec<String> {
+    owned(["exec", "-n", namespace, pod, "-c", container, "--", "sh", "-c", STOP_DEBUG])
+}
+
+/// The image of a debug container, with one of the versions as its tag. The smallest version is the first.
+pub const DEBUG_IMAGE: &str = "ghcr.io/ibtisam-iq/debugbox";
+pub const DEBUG_VERSIONS: [&str; 3] = ["lite", "balanced", "power"];
+
+/// The debug image that the user set. The one of the cluster comes before the one of the preferences.
+pub fn own_debug_image<'a>(cluster: &'a str, preferences: &'a str) -> Option<&'a str> {
+    [cluster, preferences].map(str::trim).into_iter().find(|image| !image.is_empty())
+}
+
 pub const PROFILES: [&str; 7] = ["", "general", "baseline", "restricted", "netadmin", "sysadmin", "legacy"];
 
 /// A debug container as the dialog describes it.
@@ -223,6 +257,35 @@ mod tests {
         // Only a running container has a shell.
         assert_eq!(of("Shell"), (Action::Shell("a".into()), vec!["a (default)"]));
         assert_eq!(of("Logs"), (Action::Logs(Some("b".into())), vec!["a", "b (default)", "i"]));
+    }
+
+    #[test]
+    fn only_a_running_debug_container_can_be_stopped() {
+        let pod = |states: [&str; 2]| {
+            let status: Vec<_> = ["d1", "d2"].iter().zip(states).map(|(name, state)| json!({"name": name, "state": {state: {}}})).collect();
+            json!({"kind": "Pod", "spec": {"containers": [{"name": "a"}], "ephemeralContainers": [{"name": "d1"}, {"name": "d2"}]},
+                "status": {"phase": "Running", "containerStatuses": [{"name": "a", "state": {"running": {}}}], "ephemeralContainerStatuses": status}})
+        };
+        let stop = |states| items(&pod(states)).into_iter().find(|i| i.title == "Stop Debug Container").map(|i| i.containers.into_iter().map(|c| (c.0, c.2)).collect::<Vec<_>>());
+        let of = |name: &str| (name.to_owned(), Action::StopDebug(name.into()));
+        assert_eq!(stop(["terminated", "terminated"]), None);
+        assert_eq!(stop(["terminated", "running"]), Some(vec![of("d2")]));
+        assert_eq!(stop(["running", "running"]), Some(vec![of("d1"), of("d2")]));
+    }
+
+    #[test]
+    fn the_debug_image_of_the_cluster_comes_first() {
+        assert_eq!(own_debug_image(" a ", "b"), Some("a"));
+        assert_eq!(own_debug_image(" ", "b"), Some("b"));
+        assert_eq!(own_debug_image("", " "), None);
+    }
+
+    #[test]
+    fn kubectl_does_not_read_the_cluster() {
+        use crate::cli::is_allowed;
+        let all = [shell("n", "p", "c"), attach("n", "p", "c"), drain("n"), hang_up("n", "p", "c", 1), debug("n", "p", &Debug::default(), None), stop_debug("n", "p", "c")];
+        assert!(all.iter().all(|args| is_allowed(args)));
+        assert!(!is_allowed(&["get", "pods"]) && !is_allowed(&[""; 0]));
     }
 
     #[test]

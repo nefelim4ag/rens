@@ -191,7 +191,7 @@ impl Dock {
         let mut items = menu::items(object);
         if object.str("/kind") == "Node" && self.drain(object.str("/metadata/name")).is_some() {
             let drain = items.iter_mut().filter(|i| i.action == menu::Action::Drain);
-            drain.for_each(|i| (i.icon, i.title, i.action) = ("stop_circle", "Stop draining", menu::Action::StopDrain));
+            drain.for_each(|i| (i.icon, i.title, i.action) = ("stop", "Stop draining", menu::Action::StopDrain));
         }
         items
     }

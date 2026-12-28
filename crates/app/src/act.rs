@@ -8,21 +8,21 @@ use futures::StreamExt;
 use futures::future::Either;
 
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Editor, Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{Selectable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{DEFAULT_IMAGE, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, run, unique_name};
+use rens_core::actions::{Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, run, unique_name};
 use rens_core::cli::{self, Cli};
 use rens_core::json::Json;
 use rens_core::menu::{self, Action, Debug};
 use rens_core::kubeconfig::Entry;
-use rens_core::{Result, edit, files};
+use rens_core::{Error, Result, edit, files};
 use serde_json::Value;
 
 use crate::dock::Dock;
@@ -181,6 +181,13 @@ impl Dock {
             }
             Action::NodeShell => self.node_shell(target, window, cx),
             Action::Debug => self.debug_dialog(object, target, window, cx),
+            Action::StopDebug(container) => {
+                let text = format!("Stop the debug container {container}? Its terminals end. The pod lists the stopped container until the pod is deleted.");
+                self.confirm(text, "Stop", window, cx, move |dock, window, cx| {
+                    let (cli, target, container) = (dock.cli(cx), target.clone(), container.clone());
+                    dock.change(async move { cli.await.map_err(Error::Command)?.stop_debug(&target, &container).await }, window, cx);
+                });
+            }
             Action::Cordon(on) => self.change(async move { target.cordon(on).await }, window, cx),
             Action::Drain => {
                 self.confirm(format!("Are you sure you want to drain {name}?"), "Drain Node", window, cx, move |dock, window, cx| {
@@ -269,6 +276,7 @@ impl Dock {
             if let Some((namespace, pod, container)) = shell {
                 let cli = cli.clone();
                 keep.hang_up = Some(Box::new(move |pid| {
+                    let Some(pid) = pid else { return };
                     let args = menu::hang_up(&namespace, &pod, &container, pid);
                     // It fails when the shell or its container has ended already.
                     cli::before_quit(async move { _ = cli.run(&args).await });
@@ -392,8 +400,10 @@ impl Dock {
             return window.push_notification(Notification::warning(problem), cx);
         }
         let Some(link) = &self.link else { return };
-        let image = store(cx).read(cx).settings(&link.entry.id).preferences.debug_container_image;
-        let image = if image.trim().is_empty() { DEFAULT_IMAGE.to_owned() } else { image };
+        let store = store(cx).read(cx);
+        let cluster = store.settings(&link.entry.id).preferences.debug_container_image;
+        let own = menu::own_debug_image(&cluster, &store.state.preferences.debug_container_image);
+        let (has_versions, image) = (own.is_none(), own.map_or_else(|| debug_image("balanced"), ToOwned::to_owned));
         let containers: Vec<_> = pod.list("/spec/containers").iter().map(|c| c.str("/name").to_owned()).collect();
         let names: Vec<_> = containers.iter().map(String::as_str).collect();
         let chosen = rens_core::logs::default_container(pod, &names).unwrap_or_default().to_owned();
@@ -401,6 +411,7 @@ impl Dock {
             containers: containers.clone(),
             target: chosen,
             image: cx.new(|cx| InputState::new(window, cx).default_value(image)),
+            has_versions,
             profile: "",
             env: cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("NAME: value")),
             custom: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("securityContext:\n  runAsUser: 0")),
@@ -436,15 +447,19 @@ impl Dock {
         let start = cx.spawn(async move |_, _| {
             let cli = cli.await?;
             let args = menu::attach(&namespace, &pod.name, &debug.name);
-            let own = cli.clone();
+            let (own, stop) = (cli.clone(), menu::stop_debug(&namespace, &pod.name, &debug.name));
             run(async move { own.debug(&pod, &debug).await }).await.map_err(|e| e.to_string())?;
-            Ok((program(&cli, args), Keep { _files: Some(Box::new(cli)), hang_up: None }))
+            let own = cli.clone();
+            // It fails when the container has ended already.
+            let hang_up = Box::new(move |_| cli::before_quit(async move { _ = own.run(&stop).await }));
+            Ok((program(&cli, args), Keep { _files: Some(Box::new(cli)), hang_up: Some(hang_up) }))
         });
         self.open_terminal(title, "Starting the debug container ...", false, start, window, cx);
     }
 }
 
 fn program(cli: &Cli, args: Vec<String>) -> Program {
+    debug_assert!(cli::is_allowed(&args), "see VERBS: kubectl {args:?}");
     Program { path: cli.kubectl.display().to_string(), args, env: cli.env.clone(), folder: "/".into() }
 }
 
@@ -507,10 +522,16 @@ impl Render for ScaleForm {
     }
 }
 
+fn debug_image(version: &str) -> String {
+    format!("{}:{version}", menu::DEBUG_IMAGE)
+}
+
 struct DebugForm {
     containers: Vec<String>,
     target: String,
     image: Entity<InputState>,
+    /// The user did not set an image of their own.
+    has_versions: bool,
     /// Empty: the default of kubectl.
     profile: &'static str,
     env: Entity<TextareaState>,
@@ -587,11 +608,23 @@ impl Render for DebugForm {
             }
             menu
         });
+        let (image, now) = (self.image.clone(), self.image.read(cx).value());
+        let versions = self.has_versions.then(|| {
+            ButtonGroup::new("debug-version")
+                .outline()
+                .children(menu::DEBUG_VERSIONS.map(|version| Button::new(version).label(version).selected(now.trim() == debug_image(version))))
+                .on_click(move |chosen, window, cx| {
+                    if let Some(version) = chosen.first().and_then(|ix| menu::DEBUG_VERSIONS.get(*ix)) {
+                        image.update(cx, |image, cx| image.set_value(debug_image(version), window, cx));
+                    }
+                })
+        });
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
             .child(field("Target container", target.into_any_element()))
+            .children(versions.map(|versions| field("Version", versions.into_any_element())))
             .child(field("Image", Input::new(&self.image).into_any_element()))
             .child(field("Profile", profiles.into_any_element()))
             .child(field("Environment variables (YAML)", Textarea::new(&self.env).into_any_element()))

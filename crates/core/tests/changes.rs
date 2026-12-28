@@ -12,6 +12,7 @@ use rens_core::edit;
 use rens_core::helm::{self, Change, Helm, NewRepository, Release};
 use rens_core::logs::{self, Source};
 use rens_core::shell_env::Env;
+use rens_core::menu::Debug;
 use rens_core::state::{ClusterSettings, Preferences};
 use rens_core::watch::{self, Items, Query};
 use serde_json::{Value, json};
@@ -175,6 +176,29 @@ fn a_pod_with_logs_resize_and_forward() {
         assert_eq!(Delete::modes(&held), [Delete::Finalize]);
         pod.delete(Delete::Finalize).await.unwrap();
         until("force", &pod, Value::is_null).await;
+    });
+}
+
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn a_debug_container_stops_and_the_app_goes_on() {
+    RUNTIME.block_on(async {
+        let (cluster, cli) = test_cluster().await;
+        let name = unique_name("live");
+        cli.apply(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo"},
+            "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("trap 'exit 1' HUP; while true; do sleep 1; done")}})).await.unwrap();
+        let pod = target(&cluster, "", "Pod", Some("demo"), &name);
+        until("start", &pod, |p| p["status"]["containerStatuses"][0]["ready"] == true).await;
+        let debug = Debug { name: unique_name("debugger"), image: "docker.io/library/busybox:1.37".into(), target: "main".into(), ..Debug::default() };
+        cli.debug(&pod, &debug).await.unwrap();
+        cli.stop_debug(&pod, &debug.name).await.unwrap();
+        // The script sends its last signal after 2 seconds.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let status = pod.get().await.unwrap()["status"].clone();
+        assert!(status["ephemeralContainerStatuses"][0]["state"]["terminated"].is_object(), "{status}");
+        assert!(status["containerStatuses"][0]["state"]["running"].is_object() && status["containerStatuses"][0]["restartCount"] == 0, "{status}");
+        pod.delete(Delete::Force).await.unwrap();
+        until("end", &pod, Value::is_null).await;
     });
 }
 

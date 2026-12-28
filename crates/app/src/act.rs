@@ -240,7 +240,8 @@ impl Dock {
     pub fn confirm(&self, text: String, ok: &'static str, window: &mut Window, cx: &mut Context<Self>, then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
         let (dock, then) = (cx.entity().downgrade(), std::rc::Rc::<Confirmed>::new(Box::new(then)));
         let text = SharedString::from(text);
-        let danger = ["Delete", "Force Delete", "Force Finalize", "Remove", "Drain Node"].contains(&ok);
+        // Enter confirms a dialog without the danger variant.
+        let danger = ok != "Resume";
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let (dock, then) = (dock.clone(), then.clone());
             let props = DialogButtonProps::default().ok_text(ok).show_cancel(true);

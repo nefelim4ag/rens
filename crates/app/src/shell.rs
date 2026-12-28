@@ -565,7 +565,7 @@ impl Shell {
             dialog
                 .title(format!("Remove the hotbar {}?", hotbar.name))
                 .description("The clusters stay in the catalog.")
-                .button_props(DialogButtonProps::default().ok_text("Remove").show_cancel(true))
+                .button_props(DialogButtonProps::default().ok_text("Remove").ok_variant(ButtonVariant::Danger).show_cancel(true))
                 .on_ok(move |_, _, cx| {
                     store(cx).update(cx, |store, cx| {
                         store.change(cx, |state| {
@@ -892,6 +892,11 @@ mod tests {
             cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
                 shell.update(cx, |shell, cx| shell.delete_cluster(id, window, cx));
+                window.render_frame(cx);
+            }).unwrap();
+            // A dialog takes no answer before its first frame is done.
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
                 window.click(answer, cx);
             }).unwrap();

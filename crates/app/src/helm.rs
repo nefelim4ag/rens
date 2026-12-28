@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use futures::channel::oneshot;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -217,7 +217,7 @@ impl Dock {
                 .title(format!("Rollback {}", release.name))
                 .width(px(560.))
                 .child(form.clone())
-                .button_props(DialogButtonProps::default().ok_text("Rollback").show_cancel(true))
+                .button_props(DialogButtonProps::default().ok_text("Rollback").ok_variant(ButtonVariant::Danger).show_cancel(true))
                 .on_ok(move |_, window, cx| {
                     let Some(revision) = fields.read(cx).chosen().map(|r| r.revision) else { return false };
                     let release = release.clone();

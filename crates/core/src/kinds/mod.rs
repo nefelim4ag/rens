@@ -179,11 +179,7 @@ impl Kind {
             labels: object.labels("/metadata/labels").into_iter().map(Into::into).collect(),
             owners: object.list("/metadata/ownerReferences").iter().map(|o| o.str("/uid").into()).collect(),
             claims: if self.api.kind == "Pod" {
-                object
-                    .list("/spec/volumes")
-                    .iter()
-                    .filter_map(|v| v.at("/persistentVolumeClaim/claimName").as_str().map(Into::into))
-                    .collect()
+                pod_claims(object)
             } else if self.api.group == gateway::GROUP {
                 gateway::parents(object).map(|p| gateway::Reference::new(object, p, gateway::PARENT).key().into()).collect()
             } else {
@@ -196,6 +192,11 @@ impl Kind {
     pub fn column(&self, id: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.id == id)
     }
+}
+
+/// Names of the persistent volume claims that a pod mounts.
+pub(crate) fn pod_claims(pod: &Value) -> Box<[Arc<str>]> {
+    pod.list("/spec/volumes").iter().filter_map(|v| v.at("/persistentVolumeClaim/claimName").as_str().map(Into::into)).collect()
 }
 
 /// The served storage version, or the served version of the highest priority.

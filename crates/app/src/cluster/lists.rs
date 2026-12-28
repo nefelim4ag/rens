@@ -227,7 +227,7 @@ impl ClusterPane {
     pub(super) fn follow_claims(&self, cluster: &Cluster, query: Query, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
         let (Some(pods), Some(claims)) = (cluster.kind("", "Pod").cloned(), cluster.kind("", "PersistentVolumeClaim")) else { return Task::ready(()) };
         let Some(column) = claims.column("pods") else { return Task::ready(()) };
-        let mut updates = watch::list(cluster.client.clone(), pods, query);
+        let mut updates = watch::follow(cluster.client.clone(), pods, query, PodName::read);
         let list = list.downgrade();
         cx.spawn(async move |_, cx| {
             let mut pods = Items::default();

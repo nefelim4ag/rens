@@ -18,8 +18,9 @@ use rens_core::actions::run;
 use rens_core::json::Json;
 use rens_core::logs::{self, Line, PAGE, Source, Update};
 use rens_core::model::natural;
+use rens_core::overview::PodName;
 use rens_core::theme::TerminalPalette;
-use rens_core::watch::{self, Query};
+use rens_core::watch::{self, Item as _, Query};
 use rens_core::{details, files, format, menu};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
@@ -222,7 +223,7 @@ impl LogView {
         };
         let by_owner = labels.is_empty();
         let query = Query { namespaces: vec![self.namespace.clone()], labels, ..Default::default() };
-        let mut updates = watch::list(self.link.cluster.client.clone(), kind, query);
+        let mut updates = watch::follow(self.link.cluster.client.clone(), kind, query, PodName::read);
         self._pods = cx.spawn(async move |this, cx| {
             let mut found: HashMap<_, String> = HashMap::new();
             while let Some(update) = updates.updates.next().await {
@@ -245,7 +246,7 @@ impl LogView {
                     found.remove(&uid);
                 }
                 let own = rows.into_iter().filter(|r| !by_owner || r.owners.iter().any(|o| **o == *owner));
-                found.extend(own.map(|r| (r.uid.clone(), r.name.to_string())));
+                found.extend(own.map(|r| (r.uid().clone(), r.name.to_string())));
                 let mut names: Vec<_> = found.values().cloned().collect();
                 names.sort_by(|a, b| natural(a, b));
                 if this.update(cx, |this, cx| this.set_pods(names, cx)).is_err() {

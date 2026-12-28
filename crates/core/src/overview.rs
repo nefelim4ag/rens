@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::format::{bytes_with, quantity};
 use crate::json::{Json, seconds, text};
 use crate::kinds::cells::{event_count, event_last_seen, event_object, has_issues, node_roles, pod_status};
-use crate::kinds::{Column, col};
+use crate::kinds::{Column, col, pod_claims};
 use crate::model::{Cell, Meter, Row, Tone};
 use crate::prometheus::Answer;
 use crate::usage::Usages;
@@ -27,6 +27,17 @@ pub struct Pod {
     memory: f64,
     owners: Box<[Box<str>]>,
     labels: Box<[Box<str>]>,
+}
+
+/// What finds the pods of a claim or of an owner.
+pub struct PodName {
+    uid: Arc<str>,
+    pub namespace: Option<Arc<str>>,
+    pub name: Arc<str>,
+    /// Uids of the owner references.
+    pub owners: Box<[Box<str>]>,
+    /// Names of the persistent volume claims.
+    pub claims: Box<[Arc<str>]>,
 }
 
 /// The reason, the message and the time.
@@ -84,6 +95,7 @@ macro_rules! item {
     };
 }
 item!(Pod, |p| p.namespace.as_ref());
+item!(PodName, |p| p.namespace.as_ref());
 item!(Node, |_| None);
 item!(Warning, |w| w.namespace.as_ref());
 item!(Workload, |w| w.namespace.as_ref());
@@ -100,6 +112,16 @@ fn boxed(texts: Vec<String>) -> Box<[Box<str>]> {
     texts.into_iter().map(Into::into).collect()
 }
 
+fn owners(object: &Value) -> Box<[Box<str>]> {
+    object.list("/metadata/ownerReferences").iter().map(|o| o.str("/uid").into()).collect()
+}
+
+impl PodName {
+    pub fn read(pod: &Value) -> Self {
+        Self { uid: uid(pod), namespace: namespace(pod), name: pod.str("/metadata/name").into(), owners: owners(pod), claims: pod_claims(pod) }
+    }
+}
+
 impl Pod {
     pub fn read(pod: &Value) -> Self {
         let request = |name| pod.list("/spec/containers").iter().filter_map(|c| quantity(&text(c.at("/resources/requests").get(name)?))).sum();
@@ -113,7 +135,7 @@ impl Pod {
             priority: pod.int("/spec/priority"),
             cpu: request("cpu"),
             memory: request("memory"),
-            owners: pod.list("/metadata/ownerReferences").iter().map(|o| o.str("/uid").into()).collect(),
+            owners: owners(pod),
             labels: boxed(pod.labels("/metadata/labels")),
         }
     }
@@ -547,6 +569,17 @@ mod tests {
                 "conditions": [{"type": "Ready", "status": "True"}, {"type": "DiskPressure", "status": "True", "reason": "Full", "message": "m"}, {"type": "EtcdIsVoter", "status": "True"}],
             },
         })
+    }
+
+    #[test]
+    fn the_name_of_a_pod() {
+        let mut object = pod("p1", "Running", "rs1", "web");
+        object["spec"]["volumes"] = json!([{"persistentVolumeClaim": {"claimName": "data"}}, {"emptyDir": {}}]);
+        let pod = PodName::read(&object);
+        assert_eq!((&**pod.uid(), pod.namespace().map(|n| &**n), &*pod.name), ("p1", Some("a"), "p1"));
+        assert_eq!((&*pod.owners, &*pod.claims), (&["rs1".into()][..], &["data".into()][..]));
+        let pod = PodName::read(&json!({"metadata": 5, "spec": "x"}));
+        assert!(pod.name.is_empty() && pod.namespace.is_none() && pod.owners.is_empty() && pod.claims.is_empty());
     }
 
     #[test]

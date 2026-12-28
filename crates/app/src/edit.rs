@@ -30,8 +30,17 @@ const TEMPLATES: &[(&str, &str)] = templates!(
     "PersistentVolumeClaim", "Pod", "PriorityClass", "ReplicaSet", "ReplicationController", "Role", "RoleBinding", "RuntimeClass", "Secret", "Service", "StatefulSet",
 );
 
-/// The tab has done its work and can close.
-pub struct Saved;
+/// Why a tab with an editor wants to close.
+pub enum TabEvent {
+    /// It has done its work.
+    Saved,
+    Cancelled,
+}
+
+/// A view that knows whether it has text of the user that nothing keeps.
+pub trait Unsaved {
+    fn is_changed(&self, cx: &App) -> bool;
+}
 
 struct Loaded {
     target: Target,
@@ -45,6 +54,8 @@ pub struct EditView {
     /// `None` for new objects, and while an object loads.
     loaded: Option<Loaded>,
     creates: bool,
+    /// The text of new objects that the user did not write, or that the cluster has already.
+    kept: String,
     sorted: bool,
     managed: bool,
     busy: bool,
@@ -54,7 +65,18 @@ pub struct EditView {
     _work: Task<()>,
 }
 
-impl EventEmitter<Saved> for EditView {}
+impl EventEmitter<TabEvent> for EditView {}
+
+impl Unsaved for EditView {
+    fn is_changed(&self, cx: &App) -> bool {
+        let text = self.editor.read(cx).value();
+        if self.creates {
+            return *text != *self.kept && !text.trim().is_empty();
+        }
+        // The order of the text and the managed fields are not changes of the user.
+        self.first().is_some_and(|first| edit::parse(&text).ok() != Some(first))
+    }
+}
 
 impl Focusable for EditView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -75,7 +97,7 @@ impl EditView {
 
     fn new(dock: WeakEntity<Dock>, creates: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| ui::yaml_editor(window, cx));
-        Self { editor, dock, loaded: None, creates, sorted: false, managed: false, busy: false, error: None, conflict: None, _work: Task::ready(()) }
+        Self { editor, dock, loaded: None, creates, kept: String::new(), sorted: false, managed: false, busy: false, error: None, conflict: None, _work: Task::ready(()) }
     }
 
     /// Reads the object once. A later change in the cluster does not touch the text of the user.
@@ -163,7 +185,7 @@ impl EditView {
         let current = edit::parse(text).map_err(|e| e.to_string())?;
         let Some(save): Option<Save> = edit::changes(&first, &current).map_err(|e| e.to_string())? else {
             if close {
-                cx.emit(Saved);
+                cx.emit(TabEvent::Saved);
             }
             window.push_notification(Notification::info("There are no changes to save."), cx);
             return Ok(());
@@ -193,7 +215,7 @@ impl EditView {
                 }) {
                     Ok(()) => {
                         window.push_notification(Notification::success(name), cx);
-                        if close { cx.emit(Saved) } else { this.load(target, window, cx) }
+                        if close { cx.emit(TabEvent::Saved) } else { this.load(target, window, cx) }
                     }
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
@@ -217,6 +239,7 @@ impl EditView {
     fn send(&mut self, objects: Vec<Value>, change: bool, cli: Task<Result<Arc<Cli>, String>>, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
         cx.notify();
+        let sent = self.editor.read(cx).value().to_string();
         self._work = cx.spawn_in(window, async move |this, cx| {
             let (mut problems, mut existing) = (Vec::new(), Vec::new());
             let cli = cli.await;
@@ -244,8 +267,11 @@ impl EditView {
                     problems.push(format!("These objects exist already, and nothing changed them: {}", names.join(", ")));
                 }
                 this.error = (!problems.is_empty()).then(|| problems.join("\n").into());
-                if problems.is_empty() && close {
-                    cx.emit(Saved);
+                if problems.is_empty() {
+                    this.kept = sent;
+                    if close {
+                        cx.emit(TabEvent::Saved);
+                    }
                 }
                 if let (Ok(cli), false) = (cli, existing.is_empty()) {
                     let view = cx.entity().downgrade();
@@ -316,6 +342,14 @@ impl EditView {
         });
     }
 
+    fn set_template(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| editor.set_value(text.to_owned(), window, cx));
+        // The editor can change the ends of lines.
+        self.kept = self.editor.read(cx).value().to_string();
+        self.error = None;
+        cx.notify();
+    }
+
     fn render_templates(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity().downgrade();
         Button::new("templates").outline().compact().label("Select Template ...").dropdown_caret(true).disabled(self.busy).dropdown_menu(move |mut menu, _, _| {
@@ -324,9 +358,11 @@ impl EditView {
                 menu = menu.item(PopupMenuItem::new(*name).on_click(move |_, window, cx| {
                     // The tab can be closed while its menu is open.
                     _ = this.update(cx, |this, cx| {
-                        this.editor.update(cx, |editor, cx| editor.set_value(*text, window, cx));
-                        this.error = None;
-                        cx.notify();
+                        if !this.is_changed(cx) {
+                            return this.set_template(text, window, cx);
+                        }
+                        let view = cx.entity().downgrade();
+                        ui::ask_discard("The template takes the place of your text.".into(), window, cx, move |window, cx| _ = view.update(cx, |this, cx| this.set_template(text, window, cx)));
                     });
                 }));
             }
@@ -397,7 +433,7 @@ impl Render for EditView {
                     .bg(p.dock_info_background)
                     .child(div().flex_1().min_w_0().overflow_hidden().child(info))
                     .when(waiting, |el| el.child(div().text_color(p.text_color_secondary).child("Applying...")))
-                    .child(Button::new("edit-cancel").ghost().compact().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(Saved))))
+                    .child(Button::new("edit-cancel").ghost().compact().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Cancelled))))
                     .child(Button::new("edit-save").outline().compact().disabled(!ready).label(verb).on_click(cx.listener(|this, _, window, cx| this.save(false, window, cx))))
                     .child(
                         Button::new("edit-save-close")

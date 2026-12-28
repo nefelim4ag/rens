@@ -64,6 +64,11 @@ fn pod() {
     assert_eq!((&*row.owners[0], &*row.claims[0], &*row.labels[0]), ("r1", "data", "app=web"));
     assert!(row.matches("web-1") && row.matches("app=web") && row.matches("n1") && !row.matches("nope"));
 
+    let mut meshed = running.clone();
+    meshed["spec"]["initContainers"] = json!([{"name": "proxy", "restartPolicy": "Always"}, {"name": "setup"}]);
+    meshed["status"]["initContainerStatuses"] = json!([{"name": "proxy", "restartCount": 4}, {"name": "setup", "restartCount": 100}]);
+    assert_eq!(cell("Pod", meshed, "restarts"), Cell::int(7));
+
     let crash = pod("Running", false, json!({"waiting": {"reason": "CrashLoopBackOff"}}));
     assert_eq!(cell("Pod", crash, "warning"), Cell::Bool(true));
     let done = pod("Succeeded", false, json!({"terminated": {"exitCode": 0}}));

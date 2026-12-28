@@ -18,7 +18,7 @@ use rens_core::kubeconfig::Entry;
 use rens_core::shell_env::{Env, shell_path};
 use rens_core::state::{ClusterSettings, Preferences};
 
-use crate::edit::{EditView, Saved};
+use crate::edit::{EditView, TabEvent, Unsaved};
 use crate::forwards::Forwards;
 use crate::logs::{LogView, Renamed};
 use crate::store::store;
@@ -38,6 +38,8 @@ pub struct Link {
     pub entry: Entry,
 }
 
+type IsChanged = Box<dyn Fn(&App) -> bool>;
+
 enum Body {
     Waiting(SharedString),
     Failed(SharedString),
@@ -54,6 +56,8 @@ struct Tab {
     body: Body,
     /// What the ended program of a terminal leaves.
     note: Option<SharedString>,
+    /// Whether the user would lose text. `None` for a tab without an editor.
+    is_changed: Option<IsChanged>,
     _start: Task<()>,
     _events: Option<Subscription>,
 }
@@ -109,6 +113,25 @@ enum Close {
     Others,
     Left,
     Right,
+}
+
+impl Close {
+    /// Whether the tab at `ix` closes when the user clicked the one at `at`.
+    fn has(self, ix: usize, at: usize) -> bool {
+        match self {
+            Self::One => ix == at,
+            Self::All => true,
+            Self::Others => ix != at,
+            Self::Left => ix < at,
+            Self::Right => ix > at,
+        }
+    }
+}
+
+impl Tab {
+    fn has_changes(&self, cx: &App) -> bool {
+        self.is_changed.as_ref().is_some_and(|is_changed| is_changed(cx))
+    }
 }
 
 impl Dock {
@@ -168,7 +191,7 @@ impl Dock {
         self.next += 1;
         (self.active, self.open) = (id, true);
         cx.notify();
-        self.tabs.push(Tab { id, key, title: title.into(), icon, body, note: None, _start: Task::ready(()), _events: None });
+        self.tabs.push(Tab { id, key, title: title.into(), icon, body, note: None, is_changed: None, _start: Task::ready(()), _events: None });
         id
     }
 
@@ -239,6 +262,7 @@ impl Dock {
 
     /// The shell of the user, for the cluster of this dock or without one.
     pub fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        store(cx).update(cx, |store, cx| store.retry_env(cx));
         let store = store(cx).read(cx);
         let (own, env, proxy) = (store.state.preferences.shell.clone(), store.env(), store.state.preferences.https_proxy.clone());
         let folder = self.link.as_ref().map(|l| store.settings(&l.entry.id).preferences.terminal_cwd).unwrap_or_default();
@@ -274,12 +298,17 @@ impl Dock {
         }
     }
 
-    /// Adds a tab with a view of another module. The view closes it with `Saved`.
-    pub fn open_view<V: Render + Focusable + EventEmitter<Saved>>(&mut self, key: Option<String>, title: String, icon: &'static str, view: Entity<V>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds a tab with an editor of another module. The view closes it with a `TabEvent`.
+    pub fn open_view<V: Render + Focusable + Unsaved + EventEmitter<TabEvent>>(&mut self, key: Option<String>, title: String, icon: &'static str, view: Entity<V>, window: &mut Window, cx: &mut Context<Self>) {
         let body = Body::View(view.clone().into(), view.focus_handle(cx));
         let id = self.add(key, title, icon, body, cx);
-        let events = cx.subscribe_in(&view, window, move |this, _, Saved, window, cx| this.close(id, Close::One, window, cx));
+        let events = cx.subscribe_in(&view, window, move |this, _, event, window, cx| match event {
+            TabEvent::Saved => this.close(id, Close::One, window, cx),
+            TabEvent::Cancelled => this.ask_close(id, Close::One, window, cx),
+        });
         if let Some(tab) = self.tabs.last_mut() {
+            // The tab keeps the view, so it is there as long as this.
+            tab.is_changed = Some(Box::new(move |cx| view.read(cx).is_changed(cx)));
             tab._events = Some(events);
         }
     }
@@ -298,21 +327,31 @@ impl Dock {
         }
     }
 
+    /// The titles of the tabs with text that is not saved.
+    pub fn unsaved(&self, cx: &App) -> Vec<String> {
+        self.tabs.iter().filter(|t| t.has_changes(cx)).map(|t| t.title.to_string()).collect()
+    }
+
+    /// Closes tabs because the user wants it. Text that is not saved needs a question first.
+    fn ask_close(&mut self, id: u64, which: Close, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let lost: Vec<_> = self.tabs.iter().enumerate().filter(|(ix, tab)| which.has(*ix, at) && tab.has_changes(cx)).map(|(_, tab)| tab.title.to_string()).collect();
+        if lost.is_empty() {
+            return self.close(id, which, window, cx);
+        }
+        let this = cx.entity().downgrade();
+        // The cluster can be disconnected while the dialog is open.
+        ui::ask_discard(format!("The text is not saved: {}", lost.join(", ")), window, cx, move |window, cx| _ = this.update(cx, |this, cx| this.close(id, which, window, cx)));
+    }
+
     fn close(&mut self, id: u64, which: Close, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.tabs.iter().position(|t| t.id == id) else { return };
         let active = self.tabs.iter().position(|t| t.id == self.active).unwrap_or(at);
         let mut ix = 0;
         // A terminal stops its program when the tab drops it.
         self.tabs.retain(|_| {
-            let close = match which {
-                Close::One => ix == at,
-                Close::All => true,
-                Close::Others => ix != at,
-                Close::Left => ix < at,
-                Close::Right => ix > at,
-            };
             ix += 1;
-            !close
+            !which.has(ix - 1, at)
         });
         if !self.tabs.iter().any(|t| t.id == self.active) {
             // The tab that takes the place of the closed one, or the last one.
@@ -398,7 +437,7 @@ impl Dock {
                 (this.active, this.open, this.focused) = (id, true, 0);
                 cx.notify();
             }))
-            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close(id, Close::One, window, cx)))
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.ask_close(id, Close::One, window, cx)))
             .relative()
             .when(active, |el| el.child(div().absolute().left_0().bottom_0().w_full().h(px(1.)).bg(p.primary)))
             .child(ui::glyph(tab.icon, ui::ICON_SMALLEST))
@@ -407,7 +446,7 @@ impl Dock {
                 ui::icon_button(("close-dock-tab", id), "close", "Close tab", ui::ICON_SMALLEST, cx)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.close(id, Close::One, window, cx);
+                        this.ask_close(id, Close::One, window, cx);
                     }))
                     .test_support(),
             )
@@ -424,7 +463,7 @@ impl Dock {
                     let this = this.clone();
                     menu = menu.item(PopupMenuItem::new(title).disabled(disabled).on_click(move |_, window, cx| {
                         // The cluster can be disconnected while the menu is open.
-                        _ = this.update(cx, |dock, cx| dock.close(id, which, window, cx));
+                        _ = this.update(cx, |dock, cx| dock.ask_close(id, which, window, cx));
                     }));
                 }
                 menu
@@ -526,7 +565,7 @@ impl Render for Dock {
                     this.toggle(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, Close::One, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.ask_close(this.active, Close::One, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.step(false, cx)))
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDock>, _, cx| {
@@ -563,5 +602,37 @@ impl Render for Dock {
                         .on_drag(ResizeDock, |_, _, _, cx| cx.new(|_| Empty)),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+    use super::Dock;
+
+    #[gpui_kit::test]
+    fn a_tab_with_new_text_asks_before_it_closes(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (dock, window) = crate::store::test_window(profile.path(), cx, |_, cx| Dock::new(None, cx));
+        let mut step = |act: &mut dyn FnMut(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| dock.read(cx).tabs.len())
+        };
+        // Nothing is lost here, so there is no question.
+        step(&mut |window, cx| dock.update(cx, |dock, cx| dock.create(window, cx)));
+        assert_eq!(step(&mut |window, cx| window.click("edit-cancel", cx)), 0);
+
+        step(&mut |window, cx| dock.update(cx, |dock, cx| dock.create(window, cx)));
+        step(&mut |_, _| ());
+        step(&mut |window, cx| window.input("kind: Pod", cx));
+        assert_eq!(step(&mut |window, cx| window.click("edit-cancel", cx)), 1);
+        assert_eq!(step(&mut |window, cx| window.click("cancel", cx)), 1);
+        // The button of the tab asks the same.
+        assert_eq!(step(&mut |window, cx| dock.update(cx, |dock, cx| dock.ask_close(dock.active, super::Close::All, window, cx))), 1);
+        assert_eq!(step(&mut |window, cx| window.click("ok", cx)), 0);
     }
 }

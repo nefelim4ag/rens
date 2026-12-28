@@ -17,10 +17,11 @@ use gpui_kit::*;
 use rens_core::helm::{self, Change, Chart, Helm, Release, Version};
 use rens_core::kinds::Column;
 use rens_core::model::{Cell, Row};
+use serde_json::Value;
 
 use crate::dock::{Dock, ShowRelease};
 use crate::drawer::{frame, item, link};
-use crate::edit::Saved;
+use crate::edit::{TabEvent, Unsaved};
 use crate::helm::{column, text, uid};
 use crate::icons::Icons;
 use crate::list::ListEvent;
@@ -298,6 +299,8 @@ pub struct ChartTab {
     values: Entity<EditorState>,
     /// The text of the editor before the changes of the user. `None` while it loads.
     saved: Option<String>,
+    /// The values of the chart and the ones of the user that `saved` was made of. The version of the chart can be another one now.
+    base: (Value, Value),
     busy: bool,
     error: Option<SharedString>,
     _versions: Task<()>,
@@ -305,7 +308,14 @@ pub struct ChartTab {
     _work: Task<()>,
 }
 
-impl EventEmitter<Saved> for ChartTab {}
+impl EventEmitter<TabEvent> for ChartTab {}
+
+impl Unsaved for ChartTab {
+    fn is_changed(&self, cx: &App) -> bool {
+        let is_done = matches!(self.mode, Mode::Install { done: Some(_), .. });
+        !is_done && self.saved.as_ref().is_some_and(|saved| *saved != *self.values.read(cx).value())
+    }
+}
 
 impl Focusable for ChartTab {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -325,6 +335,7 @@ impl ChartTab {
             force: false,
             values,
             saved: None,
+            base: (Value::Null, Value::Null),
             busy: false,
             error: None,
             _versions: Task::ready(()),
@@ -364,9 +375,10 @@ impl ChartTab {
         self.versions.iter().find(|(repository, v)| *title == *v.version || *title == *format!("{repository}/{}-{}", v.name, v.version))
     }
 
-    fn show_values(&mut self, result: Result<String, String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_values(&mut self, result: Result<(String, (Value, Value)), String>, window: &mut Window, cx: &mut Context<Self>) {
         match result {
-            Ok(text) => {
+            Ok((text, base)) => {
+                self.base = base;
                 self.values.update(cx, |editor, cx| editor.set_value(text, window, cx));
                 // The editor can change the ends of lines.
                 self.saved = Some(self.values.read(cx).value().to_string());
@@ -378,7 +390,7 @@ impl ChartTab {
 
     /// Loads the values of a version of the chart. The text of the user stays.
     fn load_chart_values(&mut self, chart: String, version: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saved.as_ref().is_some_and(|saved| *saved != *self.values.read(cx).value()) {
+        if self.is_changed(cx) {
             return;
         }
         self.saved = None;
@@ -387,15 +399,28 @@ impl ChartTab {
         self._values = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             // The tab can be closed before the answer comes.
-            _ = this.update_in(cx, |this, window, cx| this.show_values(result, window, cx));
+            _ = this.update_in(cx, |this, window, cx| {
+                // Helm can read a file that Rens cannot. Then all of the text goes to Helm.
+                let result = result.map(|text| { let defaults = helm::read_values(&text).unwrap_or_default(); (text, (defaults, Value::Null)) });
+                this.show_values(result, window, cx);
+            });
         });
         cx.notify();
     }
 
     fn run(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((repository, version)) = self.chosen(cx).filter(|_| !self.busy && self.saved.is_some()) else { return };
-        let (chart, version, values) = (format!("{repository}/{}", version.name), version.version.clone(), self.values.read(cx).value().to_string());
+        let (chart, version, text) = (format!("{repository}/{}", version.name), version.version.clone(), self.values.read(cx).value().to_string());
         let force = self.force;
+        // A text without changes needs no reading.
+        let values = if self.base.1.is_null() && !self.is_changed(cx) { Ok(String::new()) } else { helm::overrides(&self.base.0, &self.base.1, &text) };
+        let values = match values {
+            Ok(values) => values,
+            Err(error) => {
+                self.error = Some(error.to_string().into());
+                return cx.notify();
+            }
+        };
         match &self.mode {
             Mode::Upgrade(release) => {
                 let release = release.clone();
@@ -407,8 +432,8 @@ impl ChartTab {
                     _ = this.update(cx, |this, cx| {
                         this.busy = false;
                         match result {
-                            Ok(()) if close => cx.emit(Saved),
-                            Ok(()) => {}
+                            Ok(()) if close => cx.emit(TabEvent::Saved),
+                            Ok(()) => this.saved = Some(text),
                             Err(error) => this.error = Some(error.into()),
                         }
                         cx.notify();
@@ -455,7 +480,7 @@ impl ChartTab {
                     .gap(px(12.))
                     .child(Button::new("view-release").primary().label("View Helm Release").on_click(cx.listener(move |this, _, _, cx| {
                         this.dock.update(cx, |_, cx| cx.emit(ShowRelease { namespace: namespace.clone(), name: name.clone() }));
-                        cx.emit(Saved);
+                        cx.emit(TabEvent::Saved);
                     })))
                     .child(Button::new("show-notes").outline().label("Show Notes").on_click(move |_, window, cx| {
                         let log = log.clone();
@@ -525,7 +550,7 @@ impl Render for ChartTab {
                     .bg(p.dock_info_background)
                     .child(info.flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.)).child(check.test_support()))
                     .when(self.busy, |el| el.child(div().text_color(p.text_color_secondary).child(waiting)))
-                    .child(Button::new("chart-cancel").ghost().compact().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(Saved))))
+                    .child(Button::new("chart-cancel").ghost().compact().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Cancelled))))
                     .child(if both { main.outline() } else { main.primary() })
                     .when(both, |el| {
                         el.child(Button::new("chart-run-close").primary().compact().disabled(!ready).label("Upgrade & Close").on_click(cx.listener(|this, _, window, cx| this.run(true, window, cx))))
@@ -597,7 +622,7 @@ pub fn upgrade(dock: &mut Dock, release: Arc<Release>, window: &mut Window, cx: 
                     };
                     this.load_versions(None, first, window, cx);
                 }
-                this.show_values(details.and_then(|d| text(&d.all)), window, cx);
+                this.show_values(details.and_then(|d| Ok((text(&d.all)?, (d.defaults, d.own)))), window, cx);
             });
         });
         tab

@@ -110,6 +110,7 @@ impl ClusterPane {
         self.drawer = None;
         self.menu = None;
         self.dock = None;
+        store(cx).update(cx, |store, cx| store.retry_env(cx));
         let store = store(cx).read(cx);
         // The address in the kubeconfig can be another one now.
         if let Some(entry) = store.entries.iter().find(|e| e.id == self.entry.id) {

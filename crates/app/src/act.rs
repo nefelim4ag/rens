@@ -10,7 +10,7 @@ use futures::future::Either;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::input::{Editor, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -190,7 +190,8 @@ impl Dock {
             }
             Action::Cordon(on) => self.change(async move { target.cordon(on).await }, window, cx),
             Action::Drain => {
-                self.confirm(format!("Are you sure you want to drain {name}?"), "Drain Node", window, cx, move |dock, window, cx| {
+                let text = format!("Are you sure you want to drain {name}?\nA pod without a controller is deleted for ever. The data in emptyDir volumes is deleted too.");
+                self.confirm(text, "Drain Node", window, cx, move |dock, window, cx| {
                     let start = dock.kubectl(menu::drain(&name), None, cx);
                     dock.open_terminal(crate::dock::drain_title(&name), "Starting ...", true, start, window, cx);
                 });
@@ -375,7 +376,7 @@ impl Dock {
                     Ok(current) => current,
                     Err(error) => return window.push_notification(Notification::error(error.to_string()), cx),
                 };
-                let (form, dock) = (cx.new(|cx| ScaleForm::new(current, cx)), cx.entity().downgrade());
+                let (form, dock) = (cx.new(|cx| ScaleForm::new(current, window, cx)), cx.entity().downgrade());
                 window.open_alert_dialog(cx, move |dialog, _, _| {
                     let (dock, fields, target) = (dock.clone(), form.clone(), target.clone());
                     dialog
@@ -384,7 +385,7 @@ impl Dock {
                         .child(form.clone())
                         .button_props(DialogButtonProps::default().ok_text("Scale").show_cancel(true))
                         .on_ok(move |_, window, cx| {
-                            let (wanted, target) = (fields.read(cx).desired(cx), target.clone());
+                            let (Some(wanted), target) = (fields.read(cx).desired(cx), target.clone()) else { return false };
                             // The cluster can be disconnected while the dialog is open.
                             _ = dock.update(cx, |dock, cx| dock.change(async move { target.scale(wanted).await }, window, cx));
                             true
@@ -471,29 +472,55 @@ fn is_name(name: &str) -> bool {
 
 struct ScaleForm {
     current: i32,
+    /// The number that counts. The slider only helps to set it.
+    number: Entity<InputState>,
     slider: Entity<SliderState>,
-    _slider: Subscription,
+    _events: [Subscription; 2],
+}
+
+/// A text that is a number of replicas.
+fn replicas(text: &str) -> Option<i32> {
+    text.trim().parse().ok().filter(|n| *n >= 0)
 }
 
 impl ScaleForm {
-    fn new(current: i32, cx: &mut Context<Self>) -> Self {
+    fn new(current: i32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let max = if current <= 50 { 100 } else { current.saturating_mul(2) };
         let slider = cx.new(|_| SliderState::new().min(0.).max(max as f32).step(1.).default_value(current as f32));
-        let _slider = cx.subscribe(&slider, |_, _, _: &SliderEvent, cx| cx.notify());
-        Self { current, slider, _slider }
+        let number = cx.new(|cx| InputState::new(window, cx).default_value(current.to_string()));
+        // `set_value` sends no event, so the two do not answer each other.
+        let _events = [
+            cx.subscribe_in(&slider, window, |this, slider, _: &SliderEvent, window, cx| {
+                let wanted = slider.read(cx).value().end().round() as i32;
+                this.number.update(cx, |number, cx| number.set_value(wanted.to_string(), window, cx));
+                cx.notify();
+            }),
+            cx.subscribe_in(&number, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.move_slider(window, cx);
+                }
+            }),
+        ];
+        Self { current, number, slider, _events }
     }
 
-    fn desired(&self, cx: &App) -> i32 {
-        self.slider.read(cx).value().end().round() as i32
+    /// `None` when the text is not a number of replicas.
+    fn desired(&self, cx: &App) -> Option<i32> {
+        replicas(&self.number.read(cx).value())
+    }
+
+    /// A number after the end of the slider is good too.
+    fn move_slider(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(wanted) = self.desired(cx) {
+            self.slider.update(cx, |slider, cx| slider.set_value((wanted as f32).min(slider.max_value()), window, cx));
+        }
+        cx.notify();
     }
 
     fn step(&self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let wanted = self.desired(cx).saturating_add(by).max(0);
-        self.slider.update(cx, |slider, cx| {
-            let wanted = (wanted as f32).min(slider.max_value());
-            slider.set_value(wanted, window, cx);
-        });
-        cx.notify();
+        let wanted = self.desired(cx).unwrap_or(self.current).saturating_add(by).max(0);
+        self.number.update(cx, |number, cx| number.set_value(wanted.to_string(), window, cx));
+        self.move_slider(window, cx);
     }
 }
 
@@ -505,7 +532,8 @@ impl Render for ScaleForm {
             .flex_col()
             .gap(px(12.))
             .child(format!("Current replica scale: {}", self.current))
-            .child(format!("Desired number of replicas: {desired}"))
+            .child(div().flex().items_center().gap(px(12.)).child("Desired number of replicas:").child(div().w(px(110.)).child(Input::new(&self.number).aria_label("Desired number of replicas"))))
+            .when(desired.is_none(), |el| el.child(div().text_color(pal(cx).color_error).child("Enter a whole number, 0 or more.")))
             .child(
                 div()
                     .flex()
@@ -515,7 +543,7 @@ impl Render for ScaleForm {
                     .child(ui::icon_button("fewer", "remove", "One less", ui::ICON_SMALL, cx).on_click(cx.listener(|this, _, window, cx| this.step(-1, window, cx))).test_support())
                     .child(ui::icon_button("more", "add", "One more", ui::ICON_SMALL, cx).on_click(cx.listener(|this, _, window, cx| this.step(1, window, cx))).test_support()),
             )
-            .when(self.current < 10 && desired > 90, |el| {
+            .when(self.current < 10 && desired.is_some_and(|n| n > 90), |el| {
                 let warning = "High number of replicas may cause cluster performance issues";
                 el.child(div().flex().gap(px(8.)).text_color(pal(cx).color_warning).child(ui::material("warning", ui::ICON_SMALL)).child(warning))
             })
@@ -635,6 +663,7 @@ impl Render for DebugForm {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AppContext, test::TestWindowExt};
     use serde_json::{Value, json};
 
     use super::{custom_spec, is_name};
@@ -648,6 +677,35 @@ mod tests {
         for (env, custom) in [("- a", ""), ("A: {b: c}", ""), ("A: 1", "env: text"), ("", "just text"), ("a: [", "")] {
             assert!(custom_spec(env, custom).is_err(), "{env:?} {custom:?}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_scale_takes_a_number_after_the_end_of_the_slider(cx: &mut gpui_kit::TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (form, window) = crate::store::test_window(profile.path(), cx, |window, cx| super::ScaleForm::new(3, window, cx));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("more", cx);
+            assert_eq!(form.read(cx).desired(cx), Some(4));
+            let field = form.read(cx).number.clone();
+            field.update(cx, |field, cx| {
+                field.set_value("50", window, cx);
+                field.focus(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("end", cx);
+            window.input("0", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let form = form.read(cx);
+            assert_eq!((form.desired(cx), form.slider.read(cx).value().end()), (Some(500), 100.));
+        });
+    }
+
+    #[test]
+    fn a_number_of_replicas() {
+        assert_eq!([" 500 ", "0", "", "-1", "1.5", "99999999999", "x"].map(super::replicas), [Some(500), Some(0), None, None, None, None, None]);
     }
 
     #[test]

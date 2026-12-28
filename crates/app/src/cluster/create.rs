@@ -61,6 +61,7 @@ struct Form {
     quotas: Vec<(&'static str, String)>,
     /// The kind, the namespace and the name.
     roles: Vec<(&'static str, Option<String>, String)>,
+    is_loading: bool,
     role: Option<(String, String)>,
     accounts: Vec<(String, String)>,
     subjects: Vec<Value>,
@@ -87,6 +88,14 @@ fn account(namespace: &str, name: &str) -> Value {
 
 fn is_account(subject: &Value, namespace: &str, name: &str) -> bool {
     subject.str("/kind") == "ServiceAccount" && subject.str("/name") == name && subject.str("/namespace") == namespace
+}
+
+/// An empty value removes the quota.
+fn put_quota(quotas: &mut Vec<(&'static str, String)>, name: &'static str, value: String) {
+    quotas.retain(|(n, _)| *n != name);
+    if !value.is_empty() {
+        quotas.push((name, value));
+    }
 }
 
 fn add(subjects: &mut Vec<Value>, kind: &str, text: &str) {
@@ -138,6 +147,7 @@ impl Form {
             amount,
             quotas: Vec::new(),
             roles: Vec::new(),
+            is_loading: false,
             role,
             accounts: Vec::new(),
             subjects,
@@ -172,10 +182,12 @@ impl Form {
             }
             Ok(out)
         });
+        self.is_loading = true;
         self._load = cx.spawn(async move |this, cx| {
             let found = work.await;
             // The window can be closed before the answer comes.
             _ = this.update(cx, |this, cx| {
+                this.is_loading = false;
                 for (kind, names) in found.unwrap_or_default() {
                     match names {
                         Ok(names) if kind == "ServiceAccount" => this.accounts = names.into_iter().map(|(ns, name)| (ns.unwrap_or_default(), name)).collect(),
@@ -190,10 +202,7 @@ impl Form {
 
     fn set_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(quota), value) = (QUOTAS.get(self.quota), self.amount.read(cx).value().trim().to_owned()) else { return };
-        self.quotas.retain(|(name, _)| name != quota);
-        if !value.is_empty() {
-            self.quotas.push((quota, value));
-        }
+        put_quota(&mut self.quotas, quota, value);
         self.amount.update(cx, |amount, cx| amount.set_value("", window, cx));
         cx.notify();
     }
@@ -234,7 +243,13 @@ impl Form {
                 Ok(json!({"type": if self.is_token { TOKEN } else { "Opaque" }, "metadata": {"annotations": annotations, "labels": labels}, "data": data}))
             }
             "ResourceQuota" => {
-                let hard: serde_json::Map<_, _> = self.quotas.iter().map(|(name, value)| ((*name).to_owned(), value.as_str().into())).collect();
+                // With the value that is still in the field.
+                let mut quotas = self.quotas.clone();
+                let typed = self.amount.read(cx).value().trim().to_owned();
+                if let Some(quota) = QUOTAS.get(self.quota).filter(|_| !typed.is_empty()) {
+                    put_quota(&mut quotas, quota, typed);
+                }
+                let hard: serde_json::Map<_, _> = quotas.into_iter().map(|(name, value)| (name.to_owned(), value.into())).collect();
                 Ok(json!({"spec": {"hard": hard}}))
             }
             _ if self.is_binding() => {
@@ -305,7 +320,7 @@ impl Form {
             _ => {
                 let roles: Vec<_> = self.roles.iter().filter(|(_, ns, _)| ns.is_none() || *ns == self.namespace).map(|(kind, _, name)| (*kind, name.clone())).collect();
                 let chosen = roles.iter().position(|(k, n)| self.role.as_ref().is_some_and(|(kind, name)| kind == k && name == n));
-                let first = if self.roles.is_empty() { "Loading ..." } else { "Select a role ..." };
+                let first = if self.is_loading { "Loading ..." } else if roles.is_empty() { "No roles found" } else { "Select a role ..." };
                 let titles = [first.into()].into_iter().chain(roles.iter().map(|(kind, name)| if self.namespace.is_some() { format!("{kind}: {name}") } else { name.clone() }.into())).collect();
                 let this = this.clone();
                 let choose = move |ix: usize, window: &mut Window, cx: &mut App| {
@@ -486,6 +501,14 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_quota_has_one_value() {
+        let mut quotas = vec![("pods", "5".to_owned()), ("services", "1".to_owned())];
+        super::put_quota(&mut quotas, "pods", "7".into());
+        super::put_quota(&mut quotas, "services", String::new());
+        assert_eq!(quotas, [("pods", "7".to_owned())]);
+    }
 
     #[test]
     fn names_become_subjects_once() {

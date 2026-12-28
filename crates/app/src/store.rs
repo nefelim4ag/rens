@@ -1,6 +1,7 @@
 //! What all windows share: the saved state, the clusters of the kubeconfig files and the environment of the shell.
 
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,12 +27,17 @@ pub struct Store {
     pub state: State,
     path: PathBuf,
     /// The contexts of all kubeconfig files, in the order of the files.
+    found: Vec<Entry>,
+    /// The same without the clusters that the user deleted from the catalog.
     pub entries: Vec<Entry>,
     /// What went wrong at start or in a kubeconfig file. The catalog shows it.
     pub notes: Vec<String>,
     env: ShellEnv,
     themes: Rc<Themes>,
+    /// There are changes that the file does not have.
     save: Option<Task<()>>,
+    /// Keeps a second copy of the app away from the file.
+    _lock: Option<File>,
     pub update: Update,
     _sync: Task<()>,
 }
@@ -69,22 +75,62 @@ pub fn init_test_profile(folder: &Path, cx: &mut App) {
         state,
         themes: Rc::new(Themes::read(&themes_beside(&path))),
         path,
+        found: Vec::new(),
         entries: Vec::new(),
         notes: Vec::new(),
         env: Task::ready(Ok(Arc::new(Env::new()))).shared(),
         save: None,
+        _lock: None,
         update: Update::Unknown,
         _sync: Task::ready(()),
     });
     cx.set_global(Handle(handle));
 }
 
-/// Reads the saved state. An error means that the file is damaged, and the app must not write over it.
+/// A window with one view and an empty profile in the folder.
+#[cfg(test)]
+pub fn test_window<V: Render>(profile: &Path, cx: &mut TestAppContext, build: impl FnOnce(&mut Window, &mut Context<V>) -> V) -> (Entity<V>, WindowHandle<gpui_kit::base::Root>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        init_test_profile(profile, cx);
+        crate::theme::load(&store(cx).read(cx).state.preferences.clone(), "", cx).unwrap();
+    });
+    let mut made = None;
+    let window = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+        let view = cx.new(|cx| build(window, cx));
+        made = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    (made.unwrap(), window)
+}
+
+/// The state of the user. On Linux the folder of Rens was `Rens` until 0.1.6, and it moves to the new one here.
+fn own_state() -> PathBuf {
+    let new = state::own_folder();
+    if cfg!(target_os = "linux") {
+        let old = state::app_folder("Rens");
+        if let Err(error) = state::move_folder(&old, &new) {
+            // The settings of the user are more important than the name of the folder.
+            eprintln!("rens: cannot move {} to {}: {error}", old.display(), new.display());
+            return old.join("state.json");
+        }
+    }
+    new.join("state.json")
+}
+
+/// Reads the saved state. An error means that the file is damaged or that another copy uses it, and the app must not write over it.
 pub fn init(cx: &mut App) -> Result<()> {
-    let path = std::env::var_os("RENS_STATE").map_or_else(|| state::app_folder("Rens").join("state.json"), PathBuf::from);
-    let (state, notes) = State::load(&path, &state::app_folder("Freelens"))?;
+    let path = std::env::var_os("RENS_STATE").map_or_else(own_state, PathBuf::from);
+    let lock = files::lock(&path.with_extension("lock"))?;
+    let (mut state, notes) = State::load(&path, &state::app_folder("Freelens"))?;
+    if cfg!(target_os = "linux") && path.starts_with(state::own_folder()) {
+        state = state.moved(&state::app_folder("Rens"), &state::own_folder())?;
+    }
+    #[cfg(target_os = "linux")]
+    rens_core::cli::clean();
     set_zone(&state.preferences.locale_timezone);
-    let store = cx.new(|cx| Store::new(state, path, notes, cx));
+    let store = cx.new(|cx| Store::new(state, path, lock, notes, cx));
     let asked = store.downgrade();
     cx.spawn(async move |cx| {
         // The start of the app has more important work.
@@ -107,7 +153,10 @@ pub fn init(cx: &mut App) -> Result<()> {
         move |cx| {
             store.update(cx, |store, _| {
                 if store.save.take().is_some() {
-                    report(store.state.save(&store.path));
+                    // Nobody can see a message now.
+                    if let Err(error) = store.state.save(&store.path) {
+                        eprintln!("rens: {error}");
+                    }
                 }
             });
             async {}
@@ -135,29 +184,28 @@ pub fn programs(version: Option<String>, own: String, cx: &App) -> Task<std::res
     })
 }
 
-fn report(result: Result<()>) {
-    if let Err(error) = result {
-        eprintln!("rens: {error}");
-    }
+/// The environment of the login shell. `own` is the shell from the settings.
+fn load_env(own: &str, cx: &App) -> ShellEnv {
+    let shell = Some(own.to_owned()).filter(|s| !s.is_empty());
+    let work = cx.background_spawn(async move {
+        let load = RUNTIME.spawn(async move { shell_env::load(shell.as_deref()).await });
+        match load.await {
+            Ok(env) => env.map(Arc::new).map_err(|e| e.to_string().into()),
+            Err(e) => Err(e.to_string().into()),
+        }
+    });
+    work.shared()
 }
 
 impl Store {
-    fn new(state: State, path: PathBuf, notes: Vec<String>, cx: &mut Context<Self>) -> Self {
-        let shell = Some(state.preferences.shell.clone()).filter(|s| !s.is_empty());
-        let env = cx
-            .background_spawn(async move {
-                let load = RUNTIME.spawn(async move { shell_env::load(shell.as_deref()).await });
-                match load.await {
-                    Ok(env) => env.map(Arc::new).map_err(|e| e.to_string().into()),
-                    Err(e) => Err(e.to_string().into()),
-                }
-            })
-            .shared();
+    fn new(state: State, path: PathBuf, lock: Option<File>, notes: Vec<String>, cx: &mut Context<Self>) -> Self {
+        let env = load_env(&state.preferences.shell, cx);
         // shortcut: the files are checked every 3 s, use FSEvents if this shows up in a power report.
         let _sync = cx.spawn(async move |this, cx| {
             let (mut last, mut last_themes) = (Vec::new(), Vec::new());
             loop {
-                let Ok((sources, old, themes)) = this.read_with(cx, |this, _| (this.sources(), this.entries.clone(), this.theme_folder())) else { return };
+                let Ok((sources, old, themes)) = this.read_with(cx, |this, _| (this.sources(), this.found.clone(), this.theme_folder())) else { return };
+                let asked = sources.clone();
                 let (stamps, found, theme_stamps) = cx
                     .background_spawn(async move {
                         let stamps: Vec<_> = sources.iter().flat_map(|s| kubeconfig::stamp(s)).collect();
@@ -178,14 +226,20 @@ impl Store {
                 }
                 if let Some((entries, problems)) = found {
                     let updated = this.update(cx, |this, cx| {
-                        if this.entries != entries || this.notes != problems {
-                            this.entries = entries;
-                            this.notes = problems;
-                            cx.notify();
+                        // The user added or deleted a cluster in the meantime, so this answer is too old.
+                        if this.sources() != asked {
+                            return false;
                         }
+                        if this.found != entries || this.notes != problems {
+                            this.notes = problems;
+                            this.set_found(entries, cx);
+                        }
+                        true
                     });
-                    if updated.is_err() {
-                        return;
+                    match updated {
+                        Ok(true) => {}
+                        Ok(false) => last.clear(),
+                        Err(_) => return,
                     }
                 }
                 cx.background_executor().timer(Duration::from_secs(3)).await;
@@ -195,7 +249,53 @@ impl Store {
             eprintln!("rens: import: {note}");
         }
         let themes = Rc::new(Themes::read(&themes_beside(&path)));
-        Self { state, path, entries: Vec::new(), notes, env, themes, save: None, update: Update::Unknown, _sync }
+        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, env, themes, save: None, _lock: lock, update: Update::Unknown, _sync }
+    }
+
+    fn set_found(&mut self, found: Vec<Entry>, cx: &mut Context<Self>) {
+        self.entries = found.iter().filter(|e| !self.state.is_removed(&e.id)).cloned().collect();
+        self.found = found;
+        cx.notify();
+    }
+
+    /// Puts the clusters of a pasted kubeconfig into the catalog. The next check of the files finds them too, but that can take 3 s.
+    pub fn add_clusters(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        self.change(cx, |state| {
+            for entry in &entries {
+                state.removed_clusters.retain(|r| r.id != entry.id);
+                if state.settings(&entry.id).is_none() {
+                    state.clusters.push(settings_of(entry));
+                }
+            }
+        });
+        let mut found = std::mem::take(&mut self.found);
+        found.extend(entries.into_iter().filter(|e| !found.iter().any(|f| f.id == e.id)).collect::<Vec<_>>());
+        self.set_found(found, cx);
+    }
+
+    /// Whether Rens made the file of this cluster, and no other cluster of the catalog uses it.
+    pub fn owns_file_of(&self, entry: &Entry) -> bool {
+        self.state.owns_file_of(entry, &self.entries, &self.kubeconfig_folder())
+    }
+
+    /// Deletes a cluster from the catalog. The file goes too when it is a pasted one that nothing else uses.
+    pub fn remove_cluster(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let (all, own) = (self.entries.clone(), self.kubeconfig_folder());
+        let mut file = None;
+        self.change(cx, |state| file = state.remove_cluster(entry, &all, &own));
+        let mut found = std::mem::take(&mut self.found);
+        if let Some(file) = file {
+            found.retain(|e| e.path != file);
+            if let Err(error) = std::fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+                cx.emit(Notice(format!("The cluster is not in the catalog now, but its kubeconfig stays. Cannot delete {}: {error}", file.display()), true));
+            }
+        }
+        self.set_found(found, cx);
+    }
+
+    pub fn restore_cluster(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.change(cx, |state| state.restore_cluster(id));
+        self.set_found(self.found.clone(), cx);
     }
 
     pub fn theme_folder(&self) -> PathBuf {
@@ -273,6 +373,13 @@ impl Store {
         self.env.clone()
     }
 
+    /// Asks the login shell again if it failed. The reason can be gone now.
+    pub fn retry_env(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.env.peek(), Some(Err(_))) {
+            self.env = load_env(&self.state.preferences.shell, cx);
+        }
+    }
+
     pub fn entry(&self, id: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -292,14 +399,23 @@ impl Store {
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
             let Ok((state, path)) = this.read_with(cx, |this, _| (this.state.clone(), this.path.clone())) else { return };
-            report(cx.background_spawn(async move { state.save(&path) }).await);
-            _ = this.update(cx, |this, _| this.save = None);
+            let saved = cx.background_spawn(async move { state.save(&path) }).await;
+            // Without the store the app has ended.
+            _ = this.update(cx, |this, cx| match saved {
+                Ok(()) => this.save = None,
+                // `save` stays, so the end of the app tries again.
+                Err(error) => cx.emit(Notice(format!("Your settings are not saved: {error}"), true)),
+            });
         }));
     }
 
     pub fn change_view(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterView)) {
         self.change(cx, |state| change(state.views.entry(id.to_owned()).or_default()));
     }
+}
+
+pub fn settings_of(entry: &Entry) -> ClusterSettings {
+    ClusterSettings { id: entry.id.clone(), kube_config_path: entry.path.clone(), context_name: entry.context.clone(), ..Default::default() }
 }
 
 fn themes_beside(state: &Path) -> PathBuf {
@@ -324,4 +440,36 @@ fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
         }
     }
     (entries, problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::time::Duration;
+    use gpui_kit::TestAppContext;
+    use super::{Notice, init_test_profile, store};
+
+    #[gpui_kit::test]
+    fn a_failed_save_is_told_and_tried_again(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_profile(profile.path(), cx));
+        let store = cx.update(|cx| store(cx));
+        // A folder in the place of the file.
+        let path = profile.path().join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        let told = Rc::new(std::cell::Cell::new(0));
+        let count = told.clone();
+        cx.update(|cx| cx.subscribe(&store, move |_, Notice(_, is_problem), _| count.set(count.get() + i32::from(*is_problem))).detach());
+        let save = |zoom| {
+            cx.update(|cx| store.update(cx, |store, cx| store.change(cx, |state| state.preferences.zoom = zoom)));
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update(|cx| store.read(cx).save.is_some())
+        };
+        assert!(save(110));
+        assert_eq!(told.get(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(!save(125));
+        assert_eq!((told.get(), path.is_file()), (1, true));
+    }
 }

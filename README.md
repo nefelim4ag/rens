@@ -115,11 +115,20 @@ Rens stores its settings in `state.json`:
 | --- | --- |
 | macOS | `~/Library/Application Support/Rens` |
 | Windows | `%APPDATA%\Rens` |
-| Linux | `$XDG_CONFIG_HOME/Rens`, or `~/.config/Rens` |
+| Linux | `~/.config/rens`, or `$XDG_CONFIG_HOME/rens` |
+
+Until version 0.1.6 the folder on Linux was `~/.config/Rens`. The next version moves
+its content to the new folder at the first start. The kubeconfigs of running terminals
+and of Helm are in `~/.config/rens/run`, and only you can read them.
 
 To use another profile, set `RENS_STATE` to the full path of its `state.json` before
 you start Rens. Rens reads and writes that file in place. It looks for the `themes`
-and `kubeconfigs` directories alongside it.
+and `kubeconfigs` directories alongside it. Only one copy of Rens can use a profile
+at the same time.
+
+To delete a cluster from the catalog, right-click it and select **Delete**. If you pasted
+its kubeconfig, Rens deletes that file. Rens does not change your other kubeconfig files.
+You can restore a cluster from such a file in Preferences, **Kubernetes**.
 
 Local terminals use the shell selected in Preferences. With that field empty,
 Rens uses `$SHELL` on macOS and Linux. If the executable is missing, Rens
@@ -146,9 +155,14 @@ The GPUI test renders the main window with a temporary profile, clicks the
 toolbar buttons and checks navigation between the catalog and preferences.
 It uses a headless window and does not check the GPU or native window manager.
 
-The default test run skips live cluster tests. The kind tests expect the
-`kind-rens-test` context in `~/.cache/rens-test/kubeconfig`. The tests in
-[`changes.rs`](crates/core/tests/changes.rs) modify that cluster.
+The default test run skips live cluster tests. The workflow runs them in a job of its own.
+To run them on your computer, make the kind cluster `rens-test` first. The script
+does not change your kubeconfig. The tests refuse all other clusters.
+
+```sh
+scripts/test-cluster.sh
+cargo test -p rens-core --locked --test kind --test changes -- --ignored
+```
 
 ### Package for macOS
 

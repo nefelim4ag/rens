@@ -131,6 +131,11 @@ pub(crate) fn bricks(pod: &Value) -> Vec<Brick> {
         .collect()
 }
 
+/// The init containers that run as long as the pod.
+pub(crate) fn sidecars(pod: &Value) -> impl Iterator<Item = &Value> {
+    pod.list("/spec/initContainers").iter().filter(|c| c.str("/restartPolicy") == "Always")
+}
+
 /// Whether a pod needs attention, by the rules of Freelens.
 pub(crate) fn has_issues(pod: &Value) -> bool {
     match pod.str("/status/phase") {
@@ -154,15 +159,15 @@ pub(crate) fn has_issues(pod: &Value) -> bool {
             Some(s) => !s.flag("/ready") && s.at("/state/terminated/exitCode").as_i64() != Some(0),
         }
     };
-    let sidecars = pod.list("/spec/initContainers").iter().filter(|c| c.str("/restartPolicy") == "Always");
-    sidecars.chain(pod.list("/spec/containers")).any(unready)
+    sidecars(pod).chain(pod.list("/spec/containers")).any(unready)
         || pod.list("/spec/readinessGates").iter().any(|g| !is_true(g.str("/conditionType")))
 }
 
 pub fn pod(pod: &Value) -> Cells {
     let ports: Vec<_> =
         pod.list("/spec/containers").iter().flat_map(|c| c.list("/ports")).map(|p| p.int("/containerPort")).collect();
-    let restarts = pod.list("/status/containerStatuses").iter().map(|s| s.int("/restartCount")).sum();
+    let of_sidecars = pod.list("/status/initContainerStatuses").iter().filter(|s| sidecars(pod).any(|c| c.str("/name") == s.str("/name")));
+    let restarts = pod.list("/status/containerStatuses").iter().chain(of_sidecars).map(|s| s.int("/restartCount")).sum();
     let owner = pod.list("/metadata/ownerReferences").first();
     vec![
         Cell::Bool(has_issues(pod)),

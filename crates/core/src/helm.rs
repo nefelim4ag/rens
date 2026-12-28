@@ -89,7 +89,9 @@ pub struct Details {
     pub chart: Version,
     /// The values that the user gave.
     pub own: Value,
-    /// The same with the ones of the chart.
+    /// The ones of the chart.
+    pub defaults: Value,
+    /// Both together.
     pub all: Value,
     pub notes: String,
     pub description: String,
@@ -151,9 +153,10 @@ pub fn latest<'a>(all: impl Iterator<Item = &'a Arc<Release>>) -> Vec<Arc<Releas
 pub async fn details(target: Target) -> Result<Details> {
     let object = target.get().await?;
     let stored = stored(&target.api.kind, &object).ok_or_else(|| Error::Invalid(format!("{} {} has no release that can be read", target.api.kind, target.name)))?;
-    let mut all = stored.chart.values;
+    let defaults = stored.chart.values;
+    let mut all = defaults.clone();
     merge(&mut all, &stored.config);
-    Ok(Details { chart: stored.chart.metadata, own: stored.config, all, notes: stored.info.notes, description: stored.info.description, resources: resources(&stored.manifest) })
+    Ok(Details { chart: stored.chart.metadata, own: stored.config, defaults, all, notes: stored.info.notes, description: stored.info.description, resources: resources(&stored.manifest) })
 }
 
 /// Puts the values of the user over the ones of the chart. A `null` removes a value, as in Helm.
@@ -171,6 +174,48 @@ fn merge(base: &mut Value, over: &Value) {
         }
         (base, over) => *base = over.clone(),
     }
+}
+
+/// Reads a text of values as Helm does: `yes` is a boolean, and the last one of equal keys counts.
+pub fn read_values(text: &str) -> Result<Value> {
+    let options = serde_saphyr::options! {
+        legacy_octal_numbers: true,
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+        budget: serde_saphyr::budget! { max_nodes: MAX_NODES, max_events: 2 * MAX_NODES }
+    };
+    let documents: Vec<Value> = serde_saphyr::from_multiple_with_options(text, options).map_err(|e| Error::Invalid(format!("The values are not correct YAML: {}", first_line(&e.to_string()))))?;
+    let mut documents: Vec<_> = documents.into_iter().filter(|d| !d.is_null()).collect();
+    match (documents.pop(), documents.is_empty()) {
+        (None, _) => Ok(Value::Null),
+        (Some(values), true) if values.is_object() => Ok(values),
+        _ => Err(Error::Invalid("The values must be one YAML document with a map.".into())),
+    }
+}
+
+/// The values that Helm must get for the edited `text`. Before the changes of the user it had the `defaults` of the chart with `own` over them.
+///
+/// Helm keeps all that it gets as values of the user, and they win over the defaults of each later version of the chart.
+/// So this is only what differs from the defaults, and what the user set before. A default that is not in the text becomes `null`,
+/// which removes it. An empty text means the defaults.
+pub fn overrides(defaults: &Value, own: &Value, text: &str) -> Result<String> {
+    let new = read_values(text)?;
+    match difference(defaults, own, &new).filter(|_| new.as_object().is_some_and(|n| !n.is_empty())) {
+        Some(values) => crate::edit::text(&values, true),
+        None => Ok(String::new()),
+    }
+}
+
+fn difference(defaults: &Value, own: &Value, new: &Value) -> Option<Value> {
+    let (Value::Object(old), Value::Object(all)) = (defaults, new) else {
+        return (defaults != new || !own.is_null()).then(|| new.clone());
+    };
+    let changed = all.iter().filter_map(|(key, value)| match old.get(key) {
+        Some(default) => Some((key.clone(), difference(default, own.get(key).unwrap_or(&Value::Null), value)?)),
+        None => Some((key.clone(), value.clone())),
+    });
+    let removed = old.iter().filter(|(key, default)| !default.is_null() && !all.contains_key(*key)).map(|(key, _)| (key.clone(), Value::Null));
+    let out: serde_json::Map<_, _> = changed.chain(removed).collect();
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 /// Only what names an object. The rest of a manifest can be large.
@@ -708,6 +753,54 @@ mod tests {
         assert_eq!(all, json!({"a": {"b": 5}, "d": [3], "e": "text", "g": {"h": null}}));
         merge(&mut all, &Value::Null);
         assert_eq!(all["d"], json!([3]));
+    }
+
+    #[test]
+    fn only_changed_values_go_to_helm() {
+        let defaults = json!({"image": {"repository": "demo", "tag": "1.0"}, "replicas": 1, "on": true, "list": [1, 2], "none": null, "pinned": "x", "gone": 1, "probe": {"path": "/", "port": 80}});
+        let own = json!({"replicas": 3, "pinned": "x", "probe": {"port": 80}, "extra": {"a": 1}});
+        let given = |edit: &dyn Fn(&mut Value)| {
+            let mut all = defaults.clone();
+            merge(&mut all, &own);
+            edit(&mut all);
+            read_values(&overrides(&defaults, &own, &crate::edit::text(&all, true).unwrap()).unwrap()).unwrap()
+        };
+        // The tag of the chart stays free, and a value that the user set stays also when it is the same as the default.
+        assert_eq!(given(&|_| ()), own);
+        let changed = given(&|all| {
+            all["image"]["tag"] = "2.0".into();
+            all["replicas"] = 1.into();
+            all.as_object_mut().unwrap().remove("gone");
+            all["probe"].as_object_mut().unwrap().remove("path");
+            all["list"] = json!([]);
+        });
+        assert_eq!(changed, json!({"image": {"tag": "2.0"}, "replicas": 1, "pinned": "x", "probe": {"port": 80, "path": null}, "extra": {"a": 1}, "list": [], "gone": null}));
+        // What Helm makes of the answer is what the user sees.
+        let mut all = defaults.clone();
+        merge(&mut all, &changed);
+        assert_eq!((&all["image"], all.get("gone"), &all["probe"]), (&json!({"repository": "demo", "tag": "2.0"}), None, &json!({"port": 80})));
+        for empty in ["", "# only a comment\n", "{}"] {
+            assert_eq!(overrides(&defaults, &own, empty).unwrap(), "", "{empty}");
+        }
+        // Without known defaults all of the text counts.
+        assert_eq!(overrides(&Value::Null, &Value::Null, "a: 1").unwrap(), "a: 1\n");
+        for bad in ["a: [", "just text", "- 1", "a: 1\n---\nb: 2"] {
+            assert!(overrides(&defaults, &own, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn values_have_the_types_of_helm() {
+        // The answer of `helm template` with `{{ .Values | toJson }}` for this text.
+        let text = "a: yes\nb: No\nc: on\ne: 0644\nf: 0o14\ng: 1_000\nh: 12:30:45\ni: 2020-01-01\nj: 1e3\nk: ~\nm: .5\no: 0x1F\np: 0b11\nbase: &b {x: 1, z: 2}\nmerged: {<<: *b, z: 3}\n5: num\nd: 1\nd: 2\n";
+        let mut read = read_values(text).unwrap();
+        assert_eq!(read["j"].as_f64(), Some(1000.));
+        read.as_object_mut().unwrap().remove("j");
+        assert_eq!(read, json!({"a": true, "b": false, "c": true, "e": 420, "f": 12, "g": 1000, "h": "12:30:45", "i": "2020-01-01", "k": null, "m": 0.5, "o": 31, "p": 3,
+            "base": {"x": 1, "z": 2}, "merged": {"x": 1, "z": 3}, "5": "num", "d": 2}));
+        // A text that looks like another type stays a text on the way to the editor and back.
+        let texts = json!({"a": ["yes", "on", "n", "012", "1e3", "null", "~", "1.10", "0x1F", "0o14", "1_000", "2020-01-01", "=", "<<", ".inf", "true", "", " x ", "a: b", "# c", "+1"]});
+        assert_eq!(read_values(&crate::edit::text(&texts, true).unwrap()).unwrap(), texts);
     }
 
     #[test]

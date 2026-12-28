@@ -1,6 +1,6 @@
 //! Reads with a size limit and atomic private writes.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -55,6 +55,22 @@ pub fn write_private(path: &Path, content: &[u8]) -> Result<()> {
     Ok(written?)
 }
 
+/// Keeps other copies of Rens away from the state beside this file, as long as the answer lives.
+pub fn lock(path: &Path) -> Result<Option<File>> {
+    let open = || {
+        path.parent().map_or(Ok(()), fs::create_dir_all)?;
+        OpenOptions::new().write(true).create(true).truncate(false).open(path)
+    };
+    let error = match open().map(|file| (file.try_lock(), file)) {
+        Ok((Ok(()), file)) => return Ok(Some(file)),
+        Ok((Err(TryLockError::WouldBlock), _)) => return Err(Error::Invalid("Rens is already open. Two copies would write over the settings of each other.".into())),
+        Ok((Err(TryLockError::Error(e)), _)) | Err(e) => e,
+    };
+    // Some network disks have no locks. That is no reason to stay closed.
+    eprintln!("rens: cannot lock {}: {error}", path.display());
+    Ok(None)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -74,6 +90,19 @@ pub mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_second_copy_gets_no_lock() {
+        let dir = TempDir::new("lock");
+        let path = dir.0.join("deep/state.lock");
+        let first = lock(&path).unwrap();
+        assert!(first.is_some());
+        assert!(lock(&path).unwrap_err().to_string().contains("already open"));
+        drop(first);
+        assert!(lock(&path).unwrap().is_some());
+        // A place without locks does not stop the app.
+        assert!(lock(&dir.0).unwrap().is_none());
     }
 
     #[test]

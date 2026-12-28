@@ -199,8 +199,9 @@ impl Terminal {
             }
             TermEvent::ChildExit(status) => {
                 self.ended = true;
-                // The shell in the container has ended itself.
-                self.keep = Keep::default();
+                // A shell that told its process id has ended itself. An attached program can also have lost the connection, so `stop` still ends the debug container.
+                let hang_up = self.keep.hang_up.take().filter(|_| self.pid.is_none());
+                self.keep = Keep { hang_up, ..Keep::default() };
                 cx.emit(Exited((!status.success()).then(|| status.to_string())));
                 cx.notify();
             }

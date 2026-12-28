@@ -7,7 +7,7 @@ Windows and Linux. Merge with a merge commit.
 | Branch | Starts from | Merges into |
 | --- | --- | --- |
 | `feature/<name>` | `develop` | `develop` |
-| `release/<version>` | `develop` | `main`, then `main` into `develop` |
+| `release/<version>` | `develop`, without commits of its own | `main` |
 | `hotfix/<version>` | `main` | `main`, then `main` into `develop` |
 
 ## Feature
@@ -30,25 +30,25 @@ gh pr create --base develop --fill
   A deletion names the `uid` of the object, and a save in the editor names its version.
   So Rens does not delete or overwrite the work of somebody else.
 
-## Release or hotfix
+## Release
 
-1. Create the branch. For a hotfix, start from `main` and name it `hotfix/0.2.1`.
+The release branch has no commits of its own. `main` then gets no change that `develop` does
+not have, so nothing goes back into `develop`.
+
+1. Set the new workspace version in `Cargo.toml` in the last feature branch of the release.
+   Run `cargo check` to update `Cargo.lock`. Commit both files and merge the branch into `develop`.
+2. Wait until the checks of `develop` pass. Then make the release branch from it and open a pull
+   request to `main`. Its checks also build the three packages.
 
    ```sh
    git switch develop && git pull
-   git switch -c release/0.2.0
+   git push origin develop:refs/heads/release/0.2.0
+   gh pr create --base main --head release/0.2.0 --title "Release 0.2.0" --body "<what changed>"
    ```
 
-2. Set the workspace version in `Cargo.toml` to the version in the branch name.
-   Run `cargo check` to update `Cargo.lock`. Commit both files.
-3. Open a pull request to `main`. Its checks also build the three packages.
+   If the release needs a fix, merge the fix into `develop` and push `develop` to the release branch again.
 
-   ```sh
-   git push -u origin HEAD
-   gh pr create --base main --fill
-   ```
-
-4. Merge the pull request. Then push the tag from `main`.
+3. Merge the pull request. Then push the tag from `main`.
 
    ```sh
    git switch main && git pull
@@ -60,10 +60,14 @@ gh pr create --base develop --fill
    SHA-256 checksums. If you create the release on the GitHub website instead, select
    `main` as the target. The default target is `develop`, and the workflow rejects it.
 
-5. Bring the release back into `develop`.
+## Hotfix
+
+1. Create the branch from `main`, for example `hotfix/0.2.1`. Commit the fix and the new version.
+2. Open a pull request to `main`, merge it and push the tag, as for a release.
+3. Bring the hotfix into `develop`.
 
    ```sh
-   gh pr create --base develop --head main --title "Merge 0.2.0 into develop" --body ""
+   gh pr create --base develop --head main --title "Merge 0.2.1 into develop" --body ""
    ```
 
    If this pull request has conflicts, create a branch from `develop`, merge `main` into

@@ -9,7 +9,6 @@ use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
@@ -252,7 +251,7 @@ impl Render for ChartDrawer {
                     .when(!keywords.is_empty(), |el| el.child(item("Keywords", div().flex().flex_wrap().gap(px(4.)).children(keywords), cx))),
             );
         let readme = match &self.readme {
-            None => div().flex().justify_center().p(px(24.)).child(Spinner::new()),
+            None => div().flex().justify_center().p(px(24.)).child(ui::spinner(cx)),
             Some(Ok(text)) if text.trim().is_empty() => div().text_color(p.text_color_secondary).child("The chart has no README."),
             // The id has the version, because the view keeps the text of its first frame.
             Some(Ok(text)) => div().child(readme_view(&version.version, text.clone(), cx)),
@@ -533,7 +532,7 @@ impl Render for ChartTab {
         };
         let main = Button::new("chart-run").compact().disabled(!ready).label(verb).on_click(cx.listener(|this, _, window, cx| this.run(false, window, cx)));
         let body = match (&self.saved, &self.error) {
-            (None, None) => div().flex().items_center().justify_center().child(Spinner::new()),
+            (None, None) => div().flex().items_center().justify_center().child(ui::spinner(cx)),
             (None, Some(_)) => div(),
             (Some(_), _) => div().bg(cx.global::<ActiveTheme>().editor_background).child(Editor::new(&self.values).appearance(false).h(relative(1.))),
         };

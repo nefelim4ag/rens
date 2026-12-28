@@ -865,6 +865,26 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_catalog_says_that_the_login_shell_failed(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_shell, window) = open(profile.path(), cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("note-0").is_none());
+            crate::store::store(cx).update(cx, |store, cx| {
+                store.shell_note = Some("zsh did not finish".into());
+                store.notes = vec!["a kubeconfig is damaged".into()];
+                cx.notify();
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("note-0").visible() && window.find("note-1").visible());
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn catalog_preferences_and_history(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let (shell, window) = open(profile.path(), cx);

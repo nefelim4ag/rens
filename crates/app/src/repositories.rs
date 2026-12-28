@@ -7,7 +7,6 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{Select, SelectEvent};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -310,7 +309,7 @@ impl Render for Repositories {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let error = self.error.clone().map(|e| div().text_color(p.color_error).child(e));
-        let busy = self.busy.then(|| div().flex().items_center().gap(px(8.)).text_color(p.text_color_secondary).child(Spinner::new()).child("Helm is working ..."));
+        let busy = self.busy.then(|| div().flex().items_center().gap(px(8.)).text_color(p.text_color_secondary).child(ui::spinner(cx).text_color(p.text_color_secondary)).child("Helm is working ..."));
         let content = if let Some(form) = &self.form {
             self.render_form(form, cx)
         } else {
@@ -322,7 +321,7 @@ impl Render for Repositories {
                 .child(div().flex_1().min_w_0().child(select))
                 .child(Button::new("custom-repository").primary().label("Add Custom Helm Repo").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))));
             let list = match &self.active {
-                None => div().flex().justify_center().p(px(16.)).child(Spinner::new()),
+                None => div().flex().justify_center().p(px(16.)).child(ui::spinner(cx)),
                 Some(all) if all.is_empty() && self.error.is_none() => div().text_color(p.text_color_secondary).child("Helm has no repositories yet."),
                 Some(all) => div().flex().flex_col().gap(px(8.)).children(all.iter().map(|repository| {
                     let name = repository.name.clone();

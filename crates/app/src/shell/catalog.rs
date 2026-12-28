@@ -320,7 +320,8 @@ impl Shell {
         let head = div().flex().flex_none().gap(px(12.)).px(px(16.)).py(px(8.)).bg(p.table_header_background).text_color(p.table_header_color).children(head.collect::<Vec<_>>());
         let count = shown.len();
         let rows: Vec<_> = shown.into_iter().map(|thing| self.render_thing(&thing, &columns, wide, pinned.contains(&thing.id), cx)).collect();
-        let notes: Vec<_> = store(cx).read(cx).notes.iter().map(|n| div().flex_none().px(px(16.)).pb(px(8.)).text_color(p.color_error).child(n.clone())).collect();
+        let known = store(cx).read(cx);
+        let notes: Vec<_> = known.shell_note.iter().chain(&known.notes).enumerate().map(|(i, n)| div().id(format!("note-{i}")).flex_none().px(px(16.)).pb(px(8.)).text_color(p.color_error).child(n.clone()).test_support()).collect();
         let details = details.map(|thing| div().absolute().top_0().right_0().h_full().w(px(725.)).max_w(relative(0.95)).child(self.render_details(&thing, cx)));
         let list = div()
             .size_full()

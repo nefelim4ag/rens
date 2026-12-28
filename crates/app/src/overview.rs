@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -329,7 +328,7 @@ impl ClusterOverview {
             store(cx).update(cx, |store, cx| store.change_view(&set_resource, cx, |view| view.overview_memory = value));
         });
         let body = if self.is_waiting(part, cx) {
-            div().size_full().flex().items_center().justify_center().child(Spinner::new()).into_any_element()
+            div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
         } else if self.answer(part, cx).and_then(|a| last(a, PARTS[part][3])).is_none_or(|v| v == 0.) {
             self.render_no_metrics("chart-settings", cx)
         } else {
@@ -355,7 +354,7 @@ impl ClusterOverview {
             return center(div().flex().flex_col().items_center().child(ui::material("info", ui::ICON)).child("No Nodes Available.").into_any_element());
         }
         if waiting == [true; 3] {
-            return center(Spinner::new().into_any_element());
+            return center(ui::spinner(cx).into_any_element());
         }
         let number = |part: usize, name: &str| self.answer(part, cx).and_then(|a| last(a, name));
         let is_zero = |v: Option<f64>| v.is_none_or(|v| v == 0.);
@@ -381,7 +380,7 @@ impl ClusterOverview {
             let block = div().min_w_0().min_h_0().bg(p.content_color).flex().flex_col();
             let block = if as_cards { block.flex_grow(1.).flex_basis(px(200.)) } else { block.flex_1().items_center().px(px(8.)).py(px(16.)) };
             if waiting {
-                return block.items_center().justify_center().child(Spinner::new()).into_any_element();
+                return block.items_center().justify_center().child(ui::spinner(cx)).into_any_element();
             }
             if as_cards { cards::capacity(title, &numbers, cx).map_or_else(|| Empty.into_any_element(), |card| block.child(card).into_any_element()) } else { block.children(pie(title, &numbers, cx)).into_any_element() }
         });
@@ -393,7 +392,7 @@ impl ClusterOverview {
         let count = self.issues.read(cx).counts().1;
         let error = [&self.nodes.error, &self.pods.error, &self.warnings.error].into_iter().flatten().next().cloned();
         let body = if !(self.nodes.loaded && self.pods.loaded && self.warnings.loaded) {
-            div().size_full().flex().items_center().justify_center().child(Spinner::new()).into_any_element()
+            div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
         } else if let (0, None) = (count, &error) {
             div()
                 .size_full()
@@ -495,7 +494,7 @@ impl Render for ClusterOverview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = div().id("cluster-overview").size_full().overflow_y_scroll().p(px(16.)).flex().flex_col().gap(px(16.));
         if !(self.nodes.loaded && self.warnings.loaded) {
-            return page.items_center().justify_center().child(Spinner::new());
+            return page.items_center().justify_center().child(ui::spinner(cx));
         }
         let page = page.child(self.render_facts(cx));
         if self.is_hidden(cx) {

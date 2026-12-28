@@ -10,7 +10,6 @@ use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -251,7 +250,7 @@ impl Render for Rollback {
             SharedString::from(format!("{} - {} - {}, updated: {updated}", r.revision, r.chart, r.app_version))
         };
         match &self.revisions {
-            None => div().flex().justify_center().child(Spinner::new()),
+            None => div().flex().justify_center().child(ui::spinner(cx)),
             Some(Err(error)) => div().text_color(pal(cx).color_error).child(error.clone()),
             Some(Ok(all)) if all.is_empty() => div().child("No revisions to rollback."),
             Some(Ok(all)) => {
@@ -507,7 +506,7 @@ impl Render for ReleaseDrawer {
             item("Status", badge, cx).into_any_element(),
         ];
         match &self.details {
-            None if self.note.is_none() => content.push(div().flex().justify_center().p(px(24.)).child(Spinner::new()).into_any_element()),
+            None if self.note.is_none() => content.push(div().flex().justify_center().p(px(24.)).child(ui::spinner(cx)).into_any_element()),
             None => {}
             Some(details) => {
                 // Helm says here why a release failed.

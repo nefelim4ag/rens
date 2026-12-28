@@ -9,7 +9,6 @@ use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rens_core::actions::run;
@@ -238,7 +237,7 @@ impl Render for Charts {
             });
         };
         let graph = if self.feed.read(cx).waiting {
-            div().size_full().flex().items_center().justify_center().child(Spinner::new()).into_any_element()
+            div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
         } else if self.chart.read(cx).is_empty() {
             no_metrics().into_any_element()
         } else {

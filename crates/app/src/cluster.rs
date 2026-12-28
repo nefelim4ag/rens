@@ -23,7 +23,6 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
@@ -442,7 +441,7 @@ impl ClusterPane {
             .gap(px(16.))
             .child(match error {
                 Some(_) => div().text_color(p.color_error).child(ui::material("cloud_off", 70.)).into_any_element(),
-                None => Spinner::new().into_any_element(),
+                None => ui::spinner(cx).into_any_element(),
             })
             .child(div().text_size(px(16.)).text_color(p.text_color_accent).child(SharedString::from(self.entry.context.clone())))
             .child(div().flex().flex_col().items_center().text_color(p.text_color_secondary).children(self.log.iter().cloned()))

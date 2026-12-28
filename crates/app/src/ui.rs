@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use gpui_kit::base::{SelectableText, TestSupportExt as _};
 use gpui_kit::component::Icon;
@@ -63,6 +64,12 @@ pub fn material(name: &'static str, size: f32) -> Div {
 /// One of the SVG icons of Freelens, from `assets/icons`.
 pub fn svg_icon(name: &'static str, size: f32) -> Svg {
     svg().flex_none().size(px(size)).path(SharedString::from(format!("icons/{name}.svg")))
+}
+
+/// Shows that something loads. The spinner of gpui-component builds the whole view again in each frame, so a scroll stutters. This one only turns.
+pub fn spinner(cx: &App) -> Svg {
+    let turn = TimedTransformation::rotation(Duration::from_millis(800), Transformation::default()).with_easing(Easing::EaseInOut).with_max_fps(30.);
+    svg().flex_none().size_4().path("icons/loader.svg").text_color(crate::theme::pal(cx).text_color_primary).with_timed_transformation(turn)
 }
 
 /// The square checkbox of the Freelens lists.
@@ -287,6 +294,26 @@ mod tests {
         cx.run_until_parked();
         let copied = cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("team=payments\ntier=backend"));
+    }
+
+    struct Loading;
+
+    impl Render for Loading {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            super::spinner(cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_spinner_does_not_build_its_view_again(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_, window) = crate::store::test_window(profile.path(), cx, |_, _| Loading);
+        let asked = cx.update_window(window.into(), |_, window, cx| {
+            cx.set_reduce_motion(false);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        });
+        assert_eq!(asked.unwrap(), 0);
     }
 
     #[test]

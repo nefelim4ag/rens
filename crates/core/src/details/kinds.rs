@@ -52,6 +52,8 @@ pub(super) fn of(o: &Value) -> Vec<Detail> {
         ("networking.k8s.io", "Ingress") => network::ingress(o),
         ("networking.k8s.io", "IngressClass") => network::ingress_class(o),
         ("networking.k8s.io", "NetworkPolicy") => network::network_policy(o),
+        ("gateway.networking.k8s.io", "Gateway" | "ListenerSet") | ("gateway.networking.x-k8s.io", "XListenerSet") => network::gateway(o),
+        ("gateway.networking.k8s.io", "BackendTLSPolicy") => network::backend_tls_policy(o),
         ("", "PersistentVolumeClaim") => storage::pvc(o),
         ("", "PersistentVolume") => storage::pv(o),
         ("storage.k8s.io", "StorageClass") => storage::storage_class(o),

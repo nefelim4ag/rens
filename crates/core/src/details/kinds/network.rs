@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use super::workloads::port;
 use super::{
-    badge_list, cells, duration, field, filled, if_filled, lines, linked, linked_by_group, named, namespace, pair, table, time_field, words,
+    badge_list, cells, conditions, duration, field, filled, if_filled, lines, linked, linked_by_group, named, namespace, pair, table, time_field, words,
 };
 use crate::details::{Detail, Part, Related, badges, item, plain};
 use crate::json::{Json, text};
@@ -221,6 +221,53 @@ pub fn ingress_class(i: &Value) -> Vec<Detail> {
         out.extend(if_filled("Namespace", to, "/namespace"));
         out.extend([field("Scope", to, "/scope"), field("Kind", to, "/kind"), field("API Group", to, "/apiGroup")]);
     }
+    out
+}
+
+/// A reference of the Gateway API to a certificate. Without a kind it is a secret, and without a namespace it is in the one of `object`.
+fn certificate(object: &Value, reference: &Value) -> Vec<Part> {
+    let or = |path: &str, other: String| Some(reference.str(path)).filter(|v| !v.is_empty()).map_or(other, Into::into);
+    let own = namespace(object).unwrap_or_default();
+    linked_by_group(reference.str("/group"), &or("/kind", "Secret".into()), Some(&or("/namespace", own)), reference.str("/name"))
+}
+
+/// A gateway, or a set of listeners for one.
+pub fn gateway(g: &Value) -> Vec<Detail> {
+    let spec = g.at("/spec");
+    let mut out = Vec::new();
+    let client = certificate(g, spec.at("/tls/backend/clientCertificateRef"));
+    if !client.is_empty() {
+        out.push(item("Client Certificate", client));
+    }
+    let mut authorities: Vec<_> = spec.list("/tls/frontend/default/validation/caCertificateRefs").iter().map(|r| certificate(g, r)).collect();
+    for port in spec.list("/tls/frontend/perPort") {
+        let number = || Part::Text(format!("{}: ", port.int("/port")));
+        authorities.extend(port.list("/tls/validation/caCertificateRefs").iter().map(|r| [vec![number()], certificate(g, r)].concat()));
+    }
+    if !authorities.is_empty() {
+        out.push(item("Client CA", lines(authorities)));
+    }
+    out.extend(conditions(g, &[]));
+    let listeners = spec.list("/listeners");
+    if !listeners.is_empty() {
+        out.push(Detail::Title("Listeners".into()));
+        out.push(table(["Name", "Host", "Port", "TLS", "Certificates"], listeners.iter().map(|l| {
+            let [name, host, mode] = cells(l, ["/name", "/hostname", "/tls/mode"]);
+            let port = plain(format!("{}/{}", l.int("/port"), l.str("/protocol")));
+            [name, host, port, mode, lines(l.list("/tls/certificateRefs").iter().map(|r| certificate(g, r)))]
+        })));
+    }
+    out
+}
+
+pub fn backend_tls_policy(p: &Value) -> Vec<Detail> {
+    let validation = p.at("/spec/validation");
+    let mut out = vec![field("Hostname", validation, "/hostname")];
+    let authorities = validation.list("/caCertificateRefs");
+    if !authorities.is_empty() {
+        out.push(item("CA Certificates", lines(authorities.iter().map(|r| certificate(p, r)))));
+    }
+    out.extend(if_filled("Well-Known CA", validation, "/wellKnownCACertificates"));
     out
 }
 

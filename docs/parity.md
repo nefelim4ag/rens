@@ -86,6 +86,7 @@ This checklist is based on the Freelens source at tag `v2.2.0`.
 - [-] extension-details
 - [x] helm-chart-details
 - [~] ingress-class-details
+- [x] Gateway, ListenerSet and BackendTLSPolicy: links to their certificates. Freelens does not have these details. A ConfigMap also shows its certificates.
 - [~] ingress-details (The names in TLS open the secret with the certificate. In Freelens they are plain text.)
 - [~] job-details
 - [x] kube-event-details

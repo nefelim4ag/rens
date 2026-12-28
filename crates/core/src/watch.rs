@@ -338,6 +338,11 @@ struct KeptList {
     rows: Vec<Arc<Row>>,
 }
 
+/// `all` has each of the namespaces `some`. Empty means the whole cluster.
+fn covers(all: &[String], some: &[String]) -> bool {
+    all.is_empty() || !some.is_empty() && some.iter().all(|n| all.contains(n))
+}
+
 /// The rows of closed lists, the last one at the end. A list shows them when it opens again, until the cluster answers.
 #[derive(Default)]
 pub struct Kept(Vec<KeptList>);
@@ -355,12 +360,16 @@ impl Kept {
         self.0.iter().any(|list| list.table == table)
     }
 
+    /// The open list has all rows of `namespaces` now, so older rows of the same ones only take memory.
+    pub fn release(&mut self, table: &str, namespaces: &[String]) {
+        self.0.retain(|list| list.table != table || !covers(namespaces, &list.namespaces));
+    }
+
     /// `None` when the kept list does not have all of `namespaces`.
     pub fn get(&self, table: &str, namespaces: &[String]) -> Option<Vec<Arc<Row>>> {
         let list = self.0.iter().find(|list| list.table == table)?;
-        let complete = list.namespaces.is_empty() || !namespaces.is_empty() && namespaces.iter().all(|n| list.namespaces.contains(n));
         let wanted = |row: &&Arc<Row>| namespaces.is_empty() || row.namespace.as_deref().is_some_and(|own| namespaces.iter().any(|n| n == own));
-        complete.then(|| list.rows.iter().filter(wanted).cloned().collect())
+        covers(&list.namespaces, namespaces).then(|| list.rows.iter().filter(wanted).cloned().collect())
     }
 }
 
@@ -554,6 +563,18 @@ mod tests {
         assert!(kept.get("pods", &[]).is_none());
         assert!(kept.get("pods", &names(&["a", "b"])).is_none());
         assert_eq!(kept.get("pods", &names(&["a"])).unwrap().len(), 2);
+        // Newer rows of another namespace or of another table do not stand for these.
+        kept.release("pods", &names(&["b"]));
+        kept.release("nodes", &[]);
+        assert!(kept.has("pods"));
+        kept.release("pods", &names(&["a", "b"]));
+        assert!(!kept.has("pods"));
+        kept.put("pods".into(), Vec::new(), rows(2, "a"));
+        kept.release("pods", &names(&["a"]));
+        assert!(kept.has("pods"));
+        kept.release("pods", &[]);
+        assert!(!kept.has("pods"));
+        kept.put("pods".into(), Vec::new(), rows(2, "a"));
         // The oldest list goes first, and the newest one stays at any size.
         kept.put("jobs".into(), Vec::new(), rows(KEPT_ROWS - 1, "a"));
         assert!(!kept.has("pods") && kept.has("jobs"));

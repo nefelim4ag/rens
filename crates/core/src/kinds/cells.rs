@@ -1,12 +1,14 @@
 //! Makes the cells of a row. Each function returns the cells of its columns in order,
 //! without the name, namespace and age, which are the same in all kinds.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::{Kind, preferred_version};
 use crate::format;
 use crate::json::{Json, seconds, text};
-use crate::model::{Brick, Cell, Meter, ObjectRef, Tone};
+use crate::model::{Brick, Cell, Meter, ObjectRef, Tone, shared};
 
 type Cells = Vec<Cell>;
 
@@ -16,7 +18,7 @@ fn num(value: i64) -> Cell {
 
 pub(crate) fn status(text: &str, tones: &[(&str, Tone)]) -> Cell {
     let tone = tones.iter().find(|(name, _)| *name == text).map_or(Tone::Plain, |(_, tone)| *tone);
-    Cell::Status(text.into(), tone)
+    Cell::Status(shared(text), tone)
 }
 
 pub(crate) fn link(api_version: &str, kind: &str, namespace: Option<&str>, name: &str) -> Cell {
@@ -24,7 +26,8 @@ pub(crate) fn link(api_version: &str, kind: &str, namespace: Option<&str>, name:
         return Cell::Empty;
     }
     let namespace = namespace.filter(|n| !n.is_empty()).map(Into::into);
-    Cell::Link(name.into(), Box::new(ObjectRef { api_version: api_version.into(), kind: kind.into(), namespace, name: name.into() }))
+    let name: Arc<str> = name.into();
+    Cell::Link(name.clone(), Box::new(ObjectRef { api_version: shared(api_version), kind: shared(kind), namespace, name }))
 }
 
 pub fn none(_: &Value) -> Cells {
@@ -165,7 +168,7 @@ pub fn pod(pod: &Value) -> Cells {
         Cell::Bool(has_issues(pod)),
         Cell::Bricks(bricks(pod).into()),
         match ports.first() {
-            None => Cell::text("-"),
+            None => Cell::text(shared("-")),
             Some(first) => {
                 Cell::Number(*first as f64, ports.iter().map(i64::to_string).collect::<Vec<_>>().join(", ").into())
             }
@@ -182,7 +185,7 @@ pub fn pod(pod: &Value) -> Cells {
         }),
         Cell::text(pod.str("/status/podIP")),
         link("v1", "Node", None, pod.str("/spec/nodeName")),
-        Cell::text(pod.str("/status/qosClass")),
+        Cell::text(shared(pod.str("/status/qosClass"))),
         status(pod_status(pod), POD_STATUS),
         Cell::Empty,
     ]
@@ -221,7 +224,7 @@ fn conditions(object: &Value) -> Cell {
         list.iter()
             .map(|c| {
                 let kind = c.str("/type");
-                if c.str("/status") == "True" { (kind.into(), condition_tone(kind)) } else { (format!("Not{kind}").into(), Tone::Error) }
+                if c.str("/status") == "True" { (shared(kind), condition_tone(kind)) } else { (format!("Not{kind}").into(), Tone::Error) }
             })
             .collect(),
     )
@@ -574,9 +577,9 @@ pub fn service(s: &Value) -> Cells {
     let ports: Vec<_> = s.list("/spec/ports").iter().map(service_port).collect();
     let state = if kind != "LoadBalancer" || !external.is_empty() { "Active" } else { "Pending" };
     vec![
-        Cell::text(if kind.is_empty() { "-" } else { kind }),
+        Cell::text(shared(if kind.is_empty() { "-" } else { kind })),
         Cell::text(s.str("/spec/clusterIP")),
-        Cell::text(if external.is_empty() { "-".into() } else { external.join(", ") }),
+        Cell::text(if external.is_empty() { shared("-") } else { external.join(", ").into() }),
         Cell::text(ports.join(", ")),
         status(state, &[("Active", Tone::Ok), ("Pending", Tone::Warning)]),
     ]
@@ -760,8 +763,8 @@ pub(crate) fn event_count(event: &Value) -> i64 {
 pub(crate) fn event_object(event: &Value) -> ObjectRef {
     let object = event.at("/involvedObject");
     ObjectRef {
-        api_version: object.str("/apiVersion").into(),
-        kind: object.str("/kind").into(),
+        api_version: shared(object.str("/apiVersion")),
+        kind: shared(object.str("/kind")),
         namespace: object.at("/namespace").as_str().map(Into::into),
         name: object.str("/name").into(),
     }
@@ -778,7 +781,7 @@ pub fn event(e: &Value) -> Cells {
         format!("{} {}", e.str("/reportingComponent"), e.str("/reportingInstance"))
     };
     vec![
-        Cell::text(e.str("/type")),
+        Cell::text(shared(e.str("/type"))),
         Cell::Status(e.str("/reason").into(), if warning { Tone::Error } else { Tone::Plain }),
         Cell::text(e.str("/message").trim()),
         Cell::Link(format!("{}: {}", target.kind, target.name).into(), Box::new(target)),

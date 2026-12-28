@@ -1,7 +1,22 @@
 //! What a list keeps of an object. The object itself is dropped after projection.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+
+/// Texts that many rows of a list have.
+static COMMON: LazyLock<HashSet<Arc<str>>> = LazyLock::new(|| {
+    let texts = "0 1 2 3 4 5 6 7 8 9 - N/A Yes No v1 apps/v1 batch/v1 storage.k8s.io/v1 rbac.authorization.k8s.io/v1 \
+        Pod Node Deployment ReplicaSet StatefulSet DaemonSet Job CronJob StorageClass PersistentVolume PersistentVolumeClaim Role ClusterRole \
+        Running Pending Waiting Evicted Succeeded Failed Terminating Finalizing Complete Suspended Active Bound Available Released Lost \
+        Ready Progressing Initialized ContainersReady PodScheduled Burstable BestEffort Guaranteed Normal Warning ClusterIP";
+    texts.split_whitespace().map(Into::into).collect()
+});
+
+/// The text, without a copy of its own when it is a common one. The set never changes, so nothing here waits.
+pub fn shared(text: &str) -> Arc<str> {
+    COMMON.get(text).cloned().unwrap_or_else(|| text.into())
+}
 
 /// Meaning of a status, mapped to a theme colour by the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -76,7 +91,7 @@ impl Cell {
     }
 
     pub fn int(value: i64) -> Self {
-        Self::Number(value as f64, value.to_string().into())
+        Self::Number(value as f64, shared(&value.to_string()))
     }
 
     /// The text search and copy use.
@@ -173,6 +188,12 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_texts_are_shared() {
+        assert!(Arc::ptr_eq(&shared("Running"), &shared("Running")));
+        assert_eq!((&*shared("Running"), &*shared("some-pod"), &*shared("")), ("Running", "some-pod", ""));
+    }
 
     #[test]
     fn natural_order() {

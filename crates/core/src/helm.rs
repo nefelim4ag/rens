@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -239,8 +239,41 @@ pub struct Maintainer {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Index {
-    entries: BTreeMap<String, Option<Vec<Version>>>,
+struct Index<T> {
+    entries: Entries<T>,
+}
+
+/// What is kept of the versions of each chart.
+type Entries<T> = BTreeMap<String, Option<T>>;
+
+/// The newest version of a chart. The others go away while the index is read, because a large one has thousands of them.
+/// `None` when all versions are deprecated.
+#[derive(Default)]
+struct Newest(Option<Version>);
+
+impl<'de> Deserialize<'de> for Newest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_seq(Self::default())
+    }
+}
+
+impl<'de> Visitor<'de> for Newest {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of versions")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut versions: A) -> std::result::Result<Self, A::Error> {
+        let (mut newest, mut is_alive) = (None::<Version>, false);
+        while let Some(version) = versions.next_element::<Version>()? {
+            is_alive |= !version.is_deprecated();
+            if newest.as_ref().is_none_or(|n| order(&version.version, &n.version).is_ge()) {
+                newest = Some(version);
+            }
+        }
+        Ok(Self(newest.filter(|_| is_alive)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -282,9 +315,9 @@ pub struct Revision {
     pub description: String,
 }
 
-fn entries(yaml: &str) -> Result<BTreeMap<String, Option<Vec<Version>>>> {
+fn entries<T: DeserializeOwned + Default>(yaml: &str) -> Result<Entries<T>> {
     let options = serde_saphyr::options! { budget: serde_saphyr::budget! { max_nodes: MAX_NODES, max_events: 2 * MAX_NODES } };
-    let index: Index = serde_saphyr::from_str_with_options(yaml, options).map_err(|e| Error::Invalid(first_line(&e.to_string())))?;
+    let index: Index<T> = serde_saphyr::from_str_with_options(yaml, options).map_err(|e| Error::Invalid(first_line(&e.to_string())))?;
     Ok(index.entries)
 }
 
@@ -510,7 +543,7 @@ impl Helm {
     }
 
     /// Runs `read` on the index of each repository. A bad one gives a problem and does not hide the others.
-    async fn indexes<T: Send + 'static>(&self, only: Option<&str>, read: impl Fn(&Arc<str>, BTreeMap<String, Option<Vec<Version>>>) -> T + Clone + Send + 'static) -> Result<(Vec<T>, Vec<String>)> {
+    async fn indexes<E: DeserializeOwned + Default, T: Send + 'static>(&self, only: Option<&str>, read: impl Fn(&Arc<str>, Entries<E>) -> T + Clone + Send + 'static) -> Result<(Vec<T>, Vec<String>)> {
         let (repositories, cache) = tokio::try_join!(self.repositories(), self.cache())?;
         let work = repositories.into_iter().filter(|r| only.is_none_or(|o| o == r.name)).map(|repository| {
             let (path, read) = (cache.join(format!("{}-index.yaml", repository.name)), read.clone());
@@ -521,7 +554,7 @@ impl Helm {
             })
         });
         let (mut good, mut bad) = (Vec::new(), Vec::new());
-        // One large index takes 40 MB while it is read, so only a few are read at the same time.
+        // One large index takes 30 to 50 MB while it is read, so only a few are read at the same time.
         let mut work = futures::stream::iter(work).buffered(3);
         while let Some(result) = work.next().await {
             match result.unwrap_or_else(|e| Err(e.to_string())) {
@@ -536,13 +569,7 @@ impl Helm {
     pub async fn charts(&self) -> Result<(Vec<Chart>, Vec<String>)> {
         let (lists, problems) = self
             .indexes(None, |repository, index| {
-                let newest = |versions: Vec<Version>| {
-                    if versions.iter().all(Version::is_deprecated) {
-                        return None;
-                    }
-                    versions.into_iter().max_by(|a, b| order(&a.version, &b.version))
-                };
-                index.into_values().flatten().filter_map(newest).map(|newest| Chart { repository: repository.clone(), newest }).collect::<Vec<_>>()
+                index.into_values().flatten().filter_map(|Newest(version)| version).map(|newest| Chart { repository: repository.clone(), newest }).collect::<Vec<_>>()
             })
             .await?;
         Ok((lists.into_iter().flatten().collect(), problems))
@@ -551,7 +578,7 @@ impl Helm {
     /// The versions of a chart in one repository or in all, the newest first.
     pub async fn versions(&self, repository: Option<&str>, chart: &str) -> Result<Vec<(Arc<str>, Version)>> {
         let chart = chart.to_owned();
-        let read = move |repository: &Arc<str>, mut index: BTreeMap<String, Option<Vec<Version>>>| {
+        let read = move |repository: &Arc<str>, mut index: Entries<Vec<Version>>| {
             let versions = index.remove(&chart).flatten().unwrap_or_default();
             versions.into_iter().map(|v| (repository.clone(), v)).collect::<Vec<_>>()
         };
@@ -695,11 +722,21 @@ mod tests {
     #[test]
     fn an_index_with_gaps() {
         let text = "apiVersion: v1\nentries:\n  a:\n  - {name: a, version: 1.10, appVersion: 1.10, keywords: null, maintainers: [{name: m}], urls: [x]}\n  - {name: a, version: 1.9.0, deprecated: true, keywords: [k, ~]}\n  b: ~\n";
-        let index = entries(text).unwrap();
+        let index = entries::<Vec<Version>>(text).unwrap();
         let first = &index["a"].as_ref().unwrap()[0];
         assert_eq!((&*first.version, first.app_version.as_deref()), ("1.10", Some("1.10")));
         assert!(index["b"].is_none());
-        assert!(entries("entries: 5").is_err() && entries("- a").is_err());
+        assert!(entries::<Newest>("entries: 5").is_err() && entries::<Newest>("- a").is_err() && entries::<Newest>("entries: {a: 5}").is_err());
+    }
+
+    #[test]
+    fn the_newest_version_of_each_chart() {
+        let text = "entries:\n  a: [{version: 1.9.0}, {version: 1.10.0, home: x}, {version: v1.10.0, home: y}, {version: 1.2.0}]\n  \
+            b: [{version: 1.0.0}, {version: 2.0.0, deprecated: true}]\n  c: [{version: 1.0.0, deprecated: true}]\n  d: []\n  e: ~\n";
+        let index = entries::<Newest>(text).unwrap();
+        let newest: Vec<_> = index.iter().map(|(name, n)| (&**name, n.as_ref().and_then(|n| n.0.as_ref()).map(|v| &*v.version))).collect();
+        // Of two equal ones the last counts. A deprecated one counts when an older one is not deprecated.
+        assert_eq!(newest, [("a", Some("v1.10.0")), ("b", Some("2.0.0")), ("c", None), ("d", None), ("e", None)]);
     }
 
     #[test]

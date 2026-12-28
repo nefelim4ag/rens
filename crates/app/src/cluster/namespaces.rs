@@ -42,12 +42,13 @@ impl NamespaceFilter {
 }
 
 impl Render for NamespaceFilter {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = if self.selected.is_empty() { "All namespaces".into() } else { format!("Namespaces: {}", self.selected.join(", ")) };
         let menu = self.menu.clone();
+        let search = menu.read(cx).search.focus_handle(cx);
         div()
             .max_w(px(300.))
-            .child(Popover::new("namespace-filter").trigger(Button::new("namespaces").outline().label(label).dropdown_caret(true)).content(move |_, _, _| menu.clone()))
+            .child(Popover::new("namespace-filter").trigger(Button::new("namespaces").outline().label(label).dropdown_caret(true)).track_focus(&search).content(move |_, _, _| menu.clone()))
     }
 }
 
@@ -103,5 +104,44 @@ impl Render for NamespaceMenu {
                 let icon = if selected.contains(&name) { "check_box" } else { "check_box_outline_blank" };
                 line(format!("namespace:{name}").into(), name, icon).on_click(move |_, _, cx| filter.update(cx, |filter, cx| filter.toggle(&own, cx))).test_support()
             })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+    use super::NamespaceFilter;
+
+    #[gpui_kit::test]
+    fn the_search_has_the_focus_when_the_list_opens(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::store::init_test_profile(profile.path(), cx);
+            crate::theme::load(&crate::store::store(cx).read(cx).state.preferences.clone(), "", cx).unwrap();
+        });
+        let mut filter = None;
+        let window = cx.open_window(size(px(600.), px(400.)), |window, cx| {
+            let view = cx.new(|cx| NamespaceFilter::new(Vec::new(), window, cx));
+            filter = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let filter = filter.unwrap();
+        for text in ["de", "mo"] {
+            for step in 0..3 {
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    match step {
+                        0 => window.click("namespaces", cx),
+                        1 => window.input(text, cx),
+                        _ => window.click("namespaces", cx),
+                    }
+                }).unwrap();
+                cx.run_until_parked();
+            }
+        }
+        // The second opening gave the focus back to the search.
+        cx.update(|cx| assert_eq!(filter.read(cx).menu.read(cx).search.read(cx).value(), "demo"));
     }
 }

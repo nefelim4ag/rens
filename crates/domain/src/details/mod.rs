@@ -85,7 +85,7 @@ pub enum Detail {
     Table { head: Vec<Cow<'static, str>>, rows: Vec<Vec<Vec<Part>>> },
     /// Read-only text in the editor font. The first field is its name and the last one its language, such as `yaml`.
     Code(String, String, &'static str),
-    /// A field of a ConfigMap that can be edited and saved in place.
+    /// A field of a `ConfigMap` that can be edited and saved in place.
     ConfigValue { key: String, value: String },
     /// A field of a Secret. It stays base64 until the user opens it.
     SecretValue { key: String, base64: String },
@@ -99,7 +99,7 @@ pub enum Detail {
     /// Charts over time.
     Metrics(Metrics),
     /// Collapsed until the user opens it. The first field is the text beside the switch.
-    Fold(String, Vec<Detail>),
+    Fold(String, Vec<Self>),
 }
 
 pub fn item(name: &'static str, parts: Vec<Part>) -> Detail {

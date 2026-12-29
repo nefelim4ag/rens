@@ -5,10 +5,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::{FutureExt as _, StreamExt as _};
-use futures::future::Shared;
+use futures::future::{Either, Shared, select};
 use gpui_kit::*;
 use rens_core::cluster::RUNTIME;
 use rens_core::format::set_zone;
@@ -16,9 +16,10 @@ use rens_core::http::{self, Net};
 use rens_core::kubeconfig::{self, Entry};
 use rens_core::programs::{self, Loaded};
 use rens_core::shell_env::{self, Env};
-use rens_core::state::{self, ClusterSettings, ClusterView, State};
+use rens_core::state::{self, ClusterSettings, ClusterView, State, Token};
 use rens_core::theme::{self, Themes};
 use rens_core::{Error, Result, files, update};
+use tracing::warn;
 
 /// Ready when the login shell has finished. Every connection waits for it.
 pub type ShellEnv = Shared<Task<std::result::Result<Arc<Env>, Arc<str>>>>;
@@ -38,6 +39,12 @@ pub struct Store {
     themes: Rc<Themes>,
     /// There are changes that the file does not have.
     save: Option<Task<()>>,
+    /// Why a token did not come from the keychain. The catalog shows it.
+    pub token_note: Option<String>,
+    /// The names of the tokens that the keychain of the system can have.
+    kept_tokens: HashSet<String>,
+    /// The keychain did not take a token in this run of the app, so Rens does not ask it again.
+    no_keychain: bool,
     /// Keeps a second copy of the app away from the file.
     _lock: Option<File>,
     pub update: Update,
@@ -83,6 +90,9 @@ pub fn init_test_profile(folder: &Path, cx: &mut App) {
         shell_note: None,
         env: Task::ready(Ok(Arc::new(Env::new()))).shared(),
         save: None,
+        token_note: None,
+        kept_tokens: HashSet::new(),
+        no_keychain: false,
         _lock: None,
         update: Update::Unknown,
         _sync: Task::ready(()),
@@ -115,7 +125,7 @@ fn own_state() -> PathBuf {
         let old = state::app_folder("Rens");
         if let Err(error) = state::move_folder(&old, &new) {
             // The settings of the user are more important than the name of the folder.
-            eprintln!("rens: cannot move {} to {}: {error}", old.display(), new.display());
+            warn!(from = %old.display(), to = %new.display(), %error, "cannot move the folder");
             return old.join("state.json");
         }
     }
@@ -134,6 +144,7 @@ pub fn init(cx: &mut App) -> Result<()> {
     rens_core::cli::clean();
     set_zone(&state.preferences.locale_timezone);
     let store = cx.new(|cx| Store::new(state, path, lock, notes, cx));
+    store.update(cx, |store, cx| store.read_tokens(cx));
     let asked = store.downgrade();
     cx.spawn(async move |cx| {
         // The start of the app has more important work.
@@ -158,7 +169,7 @@ pub fn init(cx: &mut App) -> Result<()> {
                 if store.save.take().is_some() {
                     // Nobody can see a message now.
                     if let Err(error) = store.state.save(&store.path) {
-                        eprintln!("rens: {error}");
+                        warn!(%error, "cannot save the settings");
                     }
                 }
             });
@@ -197,7 +208,7 @@ fn load_env(own: &str, cx: &mut Context<Store>) -> ShellEnv {
             Ok((env, error)) => {
                 if let Some(error) = error {
                     let note = format!("The login shell gave no environment, so Rens uses its own and may not find programs such as aws. {error}");
-                    eprintln!("rens: {note}");
+                    warn!("{note}");
                     // Without the store the app has ended.
                     _ = say.send(note);
                 }
@@ -223,7 +234,7 @@ impl Store {
         let env = load_env(&state.preferences.shell, cx);
         // shortcut: the files are checked every 3 s, use FSEvents if this shows up in a power report.
         let _sync = cx.spawn(async move |this, cx| {
-            let (mut last, mut last_themes) = (Vec::new(), Vec::new());
+            let (mut last, mut last_themes, mut is_first) = (Vec::new(), Vec::new(), true);
             loop {
                 let Ok((sources, old, themes)) = this.read_with(cx, |this, _| (this.sources(), this.found.clone(), this.theme_folder())) else { return };
                 let asked = sources.clone();
@@ -263,14 +274,19 @@ impl Store {
                         Err(_) => return,
                     }
                 }
-                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let pause = cx.background_executor().timer(Duration::from_secs(3));
+                // The clusters of `KUBECONFIG` come as soon as the login shell answers.
+                match this.read_with(cx, |this, _| this.env()) {
+                    Ok(env) if std::mem::take(&mut is_first) => _ = select(env, pause).await,
+                    _ => pause.await,
+                }
             }
         });
         for note in &notes {
-            eprintln!("rens: import: {note}");
+            warn!(note, "import");
         }
         let themes = Rc::new(Themes::read(&themes_beside(&path)));
-        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, shell_note: None, env, themes, save: None, _lock: lock, update: Update::Unknown, _sync }
+        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, shell_note: None, env, themes, save: None, token_note: None, kept_tokens: HashSet::new(), no_keychain: false, _lock: lock, update: Update::Unknown, _sync }
     }
 
     fn set_found(&mut self, found: Vec<Entry>, cx: &mut Context<Self>) {
@@ -323,7 +339,7 @@ impl Store {
         themes_beside(&self.path)
     }
 
-    /// Keep pasted kubeconfigs next to the selected state file, including when RENS_STATE points to an existing profile.
+    /// Keep pasted kubeconfigs next to the selected state file, including when `RENS_STATE` points to an existing profile.
     pub fn kubeconfig_folder(&self) -> PathBuf {
         self.path.with_file_name("kubeconfigs")
     }
@@ -365,7 +381,7 @@ impl Store {
         let net = self.net(cx);
         cx.spawn(async move |this, cx| {
             let found = match net.await {
-                Ok(net) => rens_core::actions::run(async move { update::newer(env!("CARGO_PKG_VERSION"), &net).await }).await.map_err(|e| e.to_string()),
+                Ok(net) => rens_core::actions::ask(async move { update::newer(env!("CARGO_PKG_VERSION"), &net).await }).await.map_err(|e| e.to_string()),
                 Err(error) => Err(error),
             };
             // Without the store the app has ended.
@@ -381,13 +397,21 @@ impl Store {
         .detach();
     }
 
-    /// The synced files and folders, then the files that were added by hand.
+    /// The synced files and folders, then the files that were added by hand and those of `KUBECONFIG`.
     fn sources(&self) -> Vec<PathBuf> {
         let synced = self.state.preferences.sync_kubeconfig_entries.iter().map(|e| files::expand(&e.file_path));
         let folders = [self.kubeconfig_folder(), state::app_folder("Freelens").join("kubeconfigs")];
         let own = self.state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| folders.iter().any(|folder| p.starts_with(folder)));
         let mut seen = HashSet::new();
-        synced.chain(own).filter(|p| seen.insert(p.clone())).collect()
+        // The login shell can still be on its way. Then the next check of the files finds it.
+        let env = self.env_now().and_then(|env| env.ok()?.get("KUBECONFIG").cloned());
+        let env = env.map(PathBuf::from).filter(|p| std::env::split_paths(p).all(|p| p.is_absolute() || p.as_os_str().is_empty()) && !p.as_os_str().is_empty());
+        synced.chain(own).chain(env).filter(|p| seen.insert(p.clone())).collect()
+    }
+
+    /// `None` while the shell runs. Without a reader the answer stays unseen, so this asks for it.
+    fn env_now(&self) -> Option<std::result::Result<Arc<Env>, Arc<str>>> {
+        self.env.clone().now_or_never()
     }
 
     pub fn env(&self) -> ShellEnv {
@@ -396,7 +420,7 @@ impl Store {
 
     /// Asks the login shell again if it failed. The reason can be gone now.
     pub fn retry_env(&mut self, cx: &mut Context<Self>) {
-        if self.shell_note.take().is_some() || matches!(self.env.peek(), Some(Err(_))) {
+        if self.shell_note.take().is_some() || matches!(self.env_now(), Some(Err(_))) {
             self.env = load_env(&self.state.preferences.shell.clone(), cx);
             cx.notify();
         }
@@ -420,15 +444,101 @@ impl Store {
         cx.notify();
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
+            Self::keep_tokens(&this, cx).await;
             let Ok((state, path)) = this.read_with(cx, |this, _| (this.state.clone(), this.path.clone())) else { return };
+            let used: HashSet<_> = state.token_ids().map(str::to_owned).collect();
             let saved = cx.background_spawn(async move { state.save(&path) }).await;
             // Without the store the app has ended.
             _ = this.update(cx, |this, cx| match saved {
-                Ok(()) => this.save = None,
+                Ok(()) => {
+                    this.save = None;
+                    this.forget_tokens(&used, cx);
+                }
                 // `save` stays, so the end of the app tries again.
                 Err(error) => cx.emit(Notice(format!("Your settings are not saved: {error}"), true)),
             });
         }));
+    }
+
+    /// Gives new tokens to the keychain of the system. A token that it does not take stays in the settings file, so it is not lost.
+    async fn keep_tokens(this: &WeakEntity<Self>, cx: &mut AsyncApp) {
+        let Ok(new) = this.read_with(cx, |this, _| if this.no_keychain { Vec::new() } else { this.state.new_tokens() }) else { return };
+        for (cluster, token) in new {
+            // Each token has a name of its own. The file with the old name then works until the new file is there.
+            let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let id = format!("rens://prometheus/{cluster}/{time}");
+            let write = this.update(cx, |this, cx| {
+                this.kept_tokens.insert(id.clone());
+                cx.write_credentials(&id, "rens", token.0.as_bytes())
+            });
+            let Ok(write) = write else { return };
+            // The system can ask the user for a password, and the other settings must not wait for that without an end.
+            let written = match select(write, cx.background_executor().timer(Duration::from_secs(30))).await {
+                Either::Left((written, _)) => written.map_err(|e| e.to_string()),
+                Either::Right(_) => Err("it did not answer in 30 s".to_owned()),
+            };
+            // Without the store the app has ended.
+            _ = this.update(cx, |this, cx| match written {
+                Ok(()) => {
+                    this.state.keep_token(&cluster, &token, &id);
+                    this.token_note = None;
+                }
+                Err(error) => {
+                    if !std::mem::replace(&mut this.no_keychain, true) {
+                        cx.emit(Notice(format!("The keychain of the system did not take the Prometheus token, so the token is in the settings file of Rens: {error}"), true));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Deletes the tokens that the saved file does not name any more.
+    fn forget_tokens(&mut self, used: &HashSet<String>, cx: &mut Context<Self>) {
+        let (kept, old) = std::mem::take(&mut self.kept_tokens).into_iter().partition(|id| used.contains(id));
+        self.kept_tokens = kept;
+        for id in old {
+            let deleted = cx.delete_credentials(&id);
+            cx.background_spawn(async move {
+                if let Err(error) = deleted.await {
+                    warn!(id, %error, "perhaps an old Prometheus token is still in the keychain");
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Reads the tokens from the keychain of the system. A token that is still in the file moves to the keychain.
+    fn read_tokens(&mut self, cx: &mut Context<Self>) {
+        self.kept_tokens = self.state.token_ids().map(str::to_owned).collect();
+        for id in self.kept_tokens.clone() {
+            let read = cx.read_credentials(&id);
+            cx.spawn(async move |this, cx| {
+                let problem = match read.await {
+                    Ok(Some((_, token))) => {
+                        let token = Token(String::from_utf8_lossy(&token).into_owned());
+                        // Without the store the app has ended.
+                        _ = this.update(cx, |this, cx| {
+                            this.state.set_kept_token(&id, &token);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Ok(None) => "it is not there".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                let text = format!("Rens cannot read a Prometheus token from the keychain of the system: {problem}. Type the token again in the settings of the cluster.");
+                warn!("{text}");
+                // There can be no window yet, so a message would get lost.
+                _ = this.update(cx, |this, cx| {
+                    this.token_note = Some(text);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if !self.state.new_tokens().is_empty() {
+            self.change(cx, |_| ());
+        }
     }
 
     pub fn change_view(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterView)) {
@@ -451,8 +561,10 @@ fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
         match kubeconfig::scan(source) {
             Ok(found) => entries.extend(found.into_iter().filter(|e| seen.insert(e.id.clone()))),
             Err(error) => {
-                if source.is_file() {
-                    entries.extend(old.iter().filter(|e| e.path == *source && seen.insert(e.id.clone())).cloned());
+                // A context of a list has the path of the list or of its own file. A single file that is deleted has no clusters any more.
+                let files = kubeconfig::files(source);
+                if source.is_file() || files.len() > 1 {
+                    entries.extend(old.iter().filter(|e| (e.path == *source || files.contains(&e.path)) && seen.insert(e.id.clone())).cloned());
                 }
                 problems.push(match error {
                     Error::Invalid(text) => text,
@@ -467,9 +579,12 @@ fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
-    use gpui_kit::TestAppContext;
-    use super::{Notice, init_test_profile, store};
+    use futures::FutureExt as _;
+    use gpui_kit::{Task, TestAppContext};
+    use rens_core::shell_env::Env;
+    use super::{Notice, init_test_profile, scan, store};
 
     #[gpui_kit::test]
     fn a_failed_save_is_told_and_tried_again(cx: &mut TestAppContext) {
@@ -493,5 +608,68 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         assert!(!save(125));
         assert_eq!((told.get(), path.is_file()), (1, true));
+    }
+
+    #[gpui_kit::test]
+    fn the_clusters_of_the_shell_are_known(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_profile(profile.path(), cx));
+        let files = std::env::join_paths([profile.path().join("one"), profile.path().join("two")]).unwrap().into_string().unwrap();
+        let sources = |list: &str| {
+            let env = Env::from([("KUBECONFIG".to_owned(), list.to_owned())]);
+            cx.update(|cx| store(cx).update(cx, |store, _| {
+                // Nobody has asked for this answer yet.
+                store.env = Task::ready(Ok(Arc::new(env))).shared();
+                store.sources()
+            }))
+        };
+        assert!(sources(&files).contains(&files.clone().into()));
+        // The folder of the app is not the one of the shell, so such a path has no meaning here.
+        assert!(!sources("config").contains(&"config".into()));
+    }
+
+    #[test]
+    fn a_broken_file_keeps_its_clusters_and_a_deleted_one_does_not() {
+        let folder = tempfile::tempdir().unwrap();
+        let [one, two] = ["one", "two"].map(|name| folder.path().join(name));
+        std::fs::write(&one, "contexts: [{name: whole, context: {cluster: c, user: ''}}, {name: split, context: {cluster: d, user: ''}}]\nclusters: [{name: c, cluster: {server: 'https://c'}}]\n").unwrap();
+        std::fs::write(&two, "clusters: [{name: d, cluster: {server: 'https://d'}}]\n").unwrap();
+        let list = [std::path::PathBuf::from(std::env::join_paths([&one, &two]).unwrap())];
+        let (known, problems) = scan(&list, &[]);
+        assert_eq!((known.len(), problems.len()), (2, 0));
+        std::fs::write(&two, "a: [").unwrap();
+        let (now, problems) = scan(&list, &known);
+        assert_eq!((now, problems.len()), (known, 1));
+        let (known, _) = scan(std::slice::from_ref(&one), &[]);
+        assert_eq!(known.len(), 1);
+        std::fs::remove_file(&one).unwrap();
+        assert!(scan(&[one], &known).0.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_token_moves_from_the_file_to_the_keychain(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("state.json");
+        std::fs::write(&path, r#"{"clusters": [{"id": "c", "preferences": {"prometheus": {"bearerToken": "s3cret"}}}]}"#).unwrap();
+        cx.update(|cx| init_test_profile(profile.path(), cx));
+        let store = cx.update(|cx| store(cx));
+        let settle = || {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        cx.update(|cx| store.update(cx, |store, cx| store.read_tokens(cx)));
+        let text = settle();
+        assert!(!text.contains("s3cret") && text.contains("rens://prometheus/c/"), "{text}");
+        let service = |cx: &gpui_kit::App| store.read(cx).settings("c").preferences.prometheus.unwrap();
+        // The app still has it, and one name in the keychain.
+        cx.update(|cx| assert_eq!((service(cx).bearer_token.0.as_str(), store.read(cx).kept_tokens.len()), ("s3cret", 1)));
+        // The keychain of a test is always empty. The name stays, because the token can come back.
+        cx.update(|cx| store.update(cx, |store, cx| store.read_tokens(cx)));
+        assert!(settle().contains("rens://prometheus/c/"));
+        cx.update(|cx| assert!(store.read(cx).token_note.is_some()));
+        cx.update(|cx| store.update(cx, |store, cx| store.change(cx, |state| state.clusters.clear())));
+        assert!(!settle().contains("rens://"));
+        cx.update(|cx| assert!(store.read(cx).kept_tokens.is_empty()));
     }
 }

@@ -175,7 +175,7 @@ impl Form {
         let asked: Vec<_> = kinds.iter().filter_map(|k| Some((*k, cluster.kind(RBAC, k)?.api.clone()))).collect();
         let asked = asked.into_iter().chain(cluster.kind("", "ServiceAccount").map(|k| ("ServiceAccount", k.api.clone())));
         let (client, fallback, asked) = (cluster.client.clone(), cluster.namespaces.clone(), asked.collect::<Vec<_>>());
-        let work = run(async move {
+        let work = ask(async move {
             let mut out = Vec::new();
             for (kind, api) in asked {
                 out.push((kind, names(&client, &api, &fallback).await));

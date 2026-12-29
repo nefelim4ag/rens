@@ -86,14 +86,6 @@ impl Health {
     }
 }
 
-struct StopOnDrop(tokio::task::AbortHandle);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 impl ClusterPane {
     pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
@@ -121,16 +113,14 @@ impl ClusterPane {
         self._connect = cx.spawn_in(window, async move |this, cx| {
             let work = async move {
                 let env = env.await.map_err(|e| e.to_string())?;
-                let task = RUNTIME.spawn(async move {
+                let connected = ask(async move {
                     connect(&entry.path, &entry.context, &settings, &env, |text| {
                         // The screen can be closed before the connection is ready.
                         _ = progress.unbounded_send(text.to_owned());
                     })
                     .await
                 });
-                // Without this a closed screen would leave the request running.
-                let _stop = StopOnDrop(task.abort_handle());
-                task.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+                connected.await.map_err(|e| e.to_string())
             };
             let show = async {
                 while let Some(text) = texts.next().await {
@@ -163,12 +153,12 @@ impl ClusterPane {
     /// Keeps the names in the namespace filter up to date.
     pub(super) fn follow_names(&mut self, cluster: &Cluster, cx: &mut Context<Self>) {
         let Some(kind) = cluster.kind("", "Namespace").filter(|_| !cluster.namespaces_are_fixed).cloned() else { return };
-        let mut updates = watch::list(cluster.client.clone(), kind, Query::default());
+        let mut updates = cluster.list(kind, Query::default());
         self._names = cx.spawn(async move |this, cx| {
             let mut rows = Items::default();
-            while let Some(update) = updates.updates.next().await {
+            loop {
                 // After a failure the names stay as they were.
-                if rows.apply(update).is_err() {
+                if rows.apply(updates.next().await).is_err() {
                     continue;
                 }
                 let mut names: Vec<_> = rows.iter().map(|row| row.name.to_string()).collect();
@@ -260,7 +250,7 @@ impl ClusterPane {
             let mut result = Ok(());
             if !is_broken {
                 let link = link.clone();
-                result = run(async move { link.check().await }).await;
+                result = ask(async move { link.check().await }).await;
             }
             if is_broken || result.is_err() {
                 link.close();
@@ -304,11 +294,15 @@ impl ClusterPane {
                 });
                 let Ok(Some((cluster, settings))) = asked else { return };
                 // The next try can be better. Until then the old list stays.
-                let Ok(cluster) = run(async move { cluster.refresh(&settings).await }).await else { continue };
+                let Ok(cluster) = ask(async move { cluster.refresh(&settings).await }).await else { continue };
                 let cluster = Arc::new(cluster);
                 _ = this.update(cx, |this, cx| {
                     if let Some(dock) = &this.dock {
-                        dock.update(cx, |dock, _| dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone()));
+                        dock.update(cx, |dock, cx| {
+                            dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone());
+                            // An open panel asks again what the user may do.
+                            cx.notify();
+                        });
                     }
                     this.status = Status::Ready(cluster);
                     this.customs.clear();

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -10,12 +10,14 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::{Method, Request, Response, Uri, header};
 use kube::client::Body;
-use kube::config::KubeConfigOptions;
+use kube::client::AuthError;
+use kube::config::{AuthInfo, KubeConfigOptions};
 pub use kube::config::Kubeconfig;
 use kube::{Client, Config};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::sync::watch::Sender;
+use tracing::{Instrument, Span, debug, info, info_span, warn};
 
 use crate::shell_env::Env;
 use crate::state::ClusterSettings;
@@ -49,35 +51,78 @@ struct Recipe {
     context: String,
     settings: ClusterSettings,
     env: Env,
-    /// Held while a program gets the credentials. Nobody can stop it, so the next try waits for its end.
-    login: Arc<Mutex<()>>,
+}
+
+/// Held while a program gets the credentials. Nobody can stop it, so the next try waits for its end.
+/// All clusters with the same program and the same arguments share it. The second one then finds the answer in the cache of the program,
+/// and the user does not get one page of the browser for each cluster.
+fn login(user: Option<&AuthInfo>) -> Arc<Mutex<()>> {
+    static ALL: std::sync::Mutex<Vec<(String, Weak<Mutex<()>>)>> = std::sync::Mutex::new(Vec::new());
+    let Some(exec) = user.and_then(|user| user.exec.as_ref()) else { return Arc::default() };
+    let key = format!("{:?} {:?} {:?}", exec.command, exec.args, exec.env);
+    let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|(_, login)| login.strong_count() > 0);
+    if let Some(login) = all.iter().find(|(own, _)| *own == key).and_then(|(_, login)| login.upgrade()) {
+        return login;
+    }
+    let login = Arc::default();
+    all.push((key, Arc::downgrade(&login)));
+    login
 }
 
 #[derive(Clone)]
 pub struct Connection {
     state: Arc<Sender<State>>,
     recipe: Arc<Recipe>,
+    /// Each message of this cluster names it.
+    pub(crate) span: Span,
     pub namespace: String,
 }
 
 impl Connection {
     /// `progress` gets short texts for the connection screen.
     pub async fn open(path: &Path, context: &str, settings: &ClusterSettings, env: &Env, progress: impl Fn(&str)) -> Result<Self> {
-        let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone(), login: Arc::default() };
-        let Made { client, file, server, namespace } = new_client(&recipe, None, progress).await?;
+        let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone() };
+        let span = info_span!("cluster", cluster_id = kubeconfig::id(path, context));
+        let made = new_client(&recipe, None, progress).instrument(span.clone()).await;
+        let Made { client, file, server, namespace } = made.inspect_err(|error| warn!(parent: &span, %error, "cannot connect"))?;
+        info!(parent: &span, "connected");
         let state = Arc::new(Sender::new(State { client: Some(client), number: 0, file, server }));
-        Ok(Self { state, recipe: Arc::new(recipe), namespace })
+        Ok(Self { state, recipe: Arc::new(recipe), span, namespace })
     }
 
     /// A client for all of the app. While the connection is broken, its reads wait and its changes fail at once.
     pub fn client(&self) -> Client {
-        let state = self.state.clone();
-        Client::new(tower::service_fn(move |request| send(state.clone(), request)), self.namespace.clone())
+        let (state, span) = (self.state.clone(), self.span.clone());
+        let send = move |request: Request<Body>| {
+            // The query and the body can hold private text.
+            let (state, method, path) = (state.clone(), request.method().clone(), request.uri().path().to_owned());
+            let cluster = span.clone();
+            async move {
+                // The span of a watcher says more, and it is in the one of the cluster.
+                let span = Some(Span::current()).filter(|span| !span.is_none()).unwrap_or(cluster);
+                let answer = send(state, request).instrument(span.clone()).await;
+                match &answer {
+                    Ok(answer) if answer.status().is_client_error() || answer.status().is_server_error() => warn!(parent: &span, %method, path, status = answer.status().as_u16(), "the API server refused a request"),
+                    Ok(answer) => debug!(parent: &span, %method, path, status = answer.status().as_u16(), "request"),
+                    Err(error) => warn!(parent: &span, %method, path, error = without_login(error), "a request failed"),
+                }
+                answer
+            }
+        };
+        Client::new(tower::service_fn(send), self.namespace.clone())
     }
 
     /// The kubeconfig that the client was made of. The programs must use the same one, or they can change another cluster.
     pub fn kubeconfig(&self) -> Arc<Kubeconfig> {
         self.state.borrow().file.clone()
+    }
+
+    /// Ends when the connection of now is lost. A stream that has left the HTTP client, such as a port-forward, does not know it.
+    pub fn lost(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut changes = self.state.subscribe();
+        let number = changes.borrow().number;
+        async move { _ = changes.wait_for(|s| s.number != number).await }
     }
 
     /// Whether the API server answers. An answer that says no is an answer too.
@@ -88,6 +133,7 @@ impl Connection {
 
     /// Ends all streams, also those that are dead and do not know it.
     pub fn close(&self) {
+        warn!(parent: &self.span, "the connection is lost");
         self.state.send_modify(|state| (state.client, state.number) = (None, state.number + 1));
     }
 
@@ -95,12 +141,25 @@ impl Connection {
     /// With another address in the file this is an error, because what is open on the screen would change another cluster.
     pub async fn restore(&self) -> Result<()> {
         let server = self.state.borrow().server.clone();
-        let login = tokio::time::timeout(LOGIN, new_client(&self.recipe, Some(&server), |_| ())).await;
+        let login = tokio::time::timeout(LOGIN, new_client(&self.recipe, Some(&server), |_| ()).instrument(self.span.clone())).await;
         let Made { client, file, server, .. } = login.map_err(|_| Error::Kube(format!("the credentials did not come in {} s", LOGIN.as_secs())))??;
         answers(&client).await?;
         self.state.send_modify(|state| *state = State { client: Some(client), number: state.number + 1, file, server });
+        info!(parent: &self.span, "connected again");
         Ok(())
     }
+}
+
+/// The text for the log. The error of a login program has all that the program printed, and that can be a token.
+fn without_login(error: &kube::Error) -> String {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<AuthError>() || matches!(error.downcast_ref(), Some(kube::Error::Auth(_))) {
+            return "cannot get the credentials".into();
+        }
+        cause = error.source();
+    }
+    error.to_string()
 }
 
 async fn answers(client: &Client) -> Result<()> {
@@ -116,6 +175,8 @@ async fn new_client(recipe: &Recipe, known: Option<&Uri>, progress: impl Fn(&str
     progress("Reading kubeconfig ...");
     let mut file = kubeconfig::read(&recipe.path)?;
     let original = Arc::new(file.clone());
+    let user = file.contexts.iter().find(|c| c.name == recipe.context).and_then(|c| c.context.as_ref()?.user.clone());
+    let login = login(file.auth_infos.iter().find(|a| Some(&a.name) == user.as_ref()).and_then(|a| a.auth_info.as_ref()));
     kubeconfig::prepare(&mut file, &recipe.env);
     let options = KubeConfigOptions { context: Some(recipe.context.clone()), ..Default::default() };
     let mut config = Config::from_custom_kubeconfig(file, &options).await.map_err(|e| Error::Kubeconfig(e.to_string()))?;
@@ -143,7 +204,7 @@ async fn new_client(recipe: &Recipe, known: Option<&Uri>, progress: impl Fn(&str
 
     progress("Getting credentials ...");
     // A credential plugin is a program, and kube waits for it on the calling thread.
-    let login = recipe.login.clone().lock_owned().await;
+    let login = login.lock_owned().await;
     let work = move || {
         let _login = login;
         Client::try_from(config)
@@ -218,9 +279,9 @@ pub mod tests {
     use super::*;
     use crate::cluster::RUNTIME;
 
-    fn connection(client: Client) -> Connection {
-        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new(), login: Arc::default() };
-        Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), namespace: String::new() }
+    pub fn connection(client: Client) -> Connection {
+        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new() };
+        Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), span: Span::none(), namespace: String::new() }
     }
 
     /// The parts of an answer, which come one after another.
@@ -236,11 +297,16 @@ pub mod tests {
 
     /// A server that gives `answer` for the path and the query of a request.
     pub fn server(answer: impl Fn(&str) -> BoxStream<'static, kube::Result<String>> + Send + 'static) -> Client {
+        server_with_status(move |url| (200, answer(url)))
+    }
+
+    /// The same, with the HTTP status of each answer.
+    pub fn server_with_status(answer: impl Fn(&str) -> (u16, BoxStream<'static, kube::Result<String>>) + Send + 'static) -> Client {
         let _context = RUNTIME.enter();
         Client::new(
             tower::service_fn(move |request: Request<Body>| {
-                let parts = Parts(answer(&request.uri().to_string()));
-                async move { Ok::<_, kube::Error>(Response::new(parts)) }
+                let (status, parts) = answer(&request.uri().to_string());
+                async move { Ok::<_, kube::Error>(Response::builder().status(status).body(Parts(parts)).unwrap()) }
             }),
             "",
         )
@@ -260,6 +326,25 @@ pub mod tests {
 
     fn replace(connection: &Connection, client: Client) {
         connection.state.send_modify(|s| (s.client, s.number) = (Some(client), s.number + 1));
+    }
+
+    #[test]
+    fn the_log_has_no_output_of_a_login_program() {
+        let failed = || AuthError::AuthExec("t0ken".into());
+        for error in [kube::Error::Auth(failed()), kube::Error::Service(failed().into()), kube::Error::Service(kube::Error::Auth(failed()).into())] {
+            assert!(error.to_string().contains("t0ken"));
+            assert_eq!(without_login(&error), "cannot get the credentials");
+        }
+        assert!(without_login(&kube::Error::Service("closed".into())).contains("closed"));
+    }
+
+    #[test]
+    fn clusters_with_one_program_log_in_one_after_another() {
+        let user = |command: &str, args: &str| -> AuthInfo { serde_json::from_value(serde_json::json!({"exec": {"command": command, "args": [args]}})).unwrap() };
+        let (first, same, other) = (login(Some(&user("oidc", "a"))), login(Some(&user("oidc", "a"))), login(Some(&user("oidc", "b"))));
+        assert!(Arc::ptr_eq(&first, &same) && !Arc::ptr_eq(&first, &other));
+        // Users without a program do not wait for each other.
+        assert!(!Arc::ptr_eq(&login(None), &login(Some(&AuthInfo::default()))));
     }
 
     #[test]

@@ -10,13 +10,16 @@ use crate::json::{Json, seconds, text};
 use crate::kinds::cells::{event_count, event_last_seen, event_object, has_issues, node_roles, pod_status, sidecars};
 use crate::kinds::{Column, col, pod_claims};
 use crate::model::{Cell, Meter, Row, Tone, shared};
-use crate::prometheus::Answer;
-use crate::usage::Usages;
-use crate::watch::{Item, Items};
+use crate::metrics::Answer;
+use crate::metrics::Usages;
+use crate::items::{Item, Items};
 
 pub struct Pod {
     uid: Arc<str>,
-    namespace: Option<Arc<str>>,
+    pub namespace: Option<Arc<str>>,
+    pub name: Arc<str>,
+    /// Names of the persistent volume claims.
+    pub claims: Box<[Arc<str>]>,
     node: Box<str>,
     status: Box<str>,
     /// Neither succeeded nor failed.
@@ -25,19 +28,9 @@ pub struct Pod {
     priority: i64,
     cpu: f64,
     memory: f64,
-    owners: Box<[Box<str>]>,
-    labels: Box<[Box<str>]>,
-}
-
-/// What finds the pods of a claim or of an owner.
-pub struct PodName {
-    uid: Arc<str>,
-    pub namespace: Option<Arc<str>>,
-    pub name: Arc<str>,
     /// Uids of the owner references.
     pub owners: Box<[Box<str>]>,
-    /// Names of the persistent volume claims.
-    pub claims: Box<[Arc<str>]>,
+    labels: Box<[Box<str>]>,
 }
 
 /// The reason, the message and the time.
@@ -95,7 +88,6 @@ macro_rules! item {
     };
 }
 item!(Pod, |p| p.namespace.as_ref());
-item!(PodName, |p| p.namespace.as_ref());
 item!(Node, |_| None);
 item!(Warning, |w| w.namespace.as_ref());
 item!(Workload, |w| w.namespace.as_ref());
@@ -116,18 +108,14 @@ fn owners(object: &Value) -> Box<[Box<str>]> {
     object.list("/metadata/ownerReferences").iter().map(|o| o.str("/uid").into()).collect()
 }
 
-impl PodName {
-    pub fn read(pod: &Value) -> Self {
-        Self { uid: uid(pod), namespace: namespace(pod), name: pod.str("/metadata/name").into(), owners: owners(pod), claims: pod_claims(pod) }
-    }
-}
-
 impl Pod {
     pub fn read(pod: &Value) -> Self {
         let request = |name| pod.list("/spec/containers").iter().chain(sidecars(pod)).filter_map(|c| quantity(&text(c.at("/resources/requests").get(name)?))).sum();
         Self {
             uid: uid(pod),
             namespace: namespace(pod),
+            name: pod.str("/metadata/name").into(),
+            claims: pod_claims(pod),
             node: pod.str("/spec/nodeName").into(),
             status: pod_status(pod).into(),
             active: !matches!(pod.str("/status/phase"), "Succeeded" | "Failed"),
@@ -261,13 +249,15 @@ fn newest(warnings: &Items<Warning>) -> HashMap<&str, &Arc<Warning>> {
 }
 
 /// The text and the time of the newest warning of each pod, by the uid of the pod.
-pub fn pod_warnings(warnings: &Items<Warning>) -> HashMap<Box<str>, (Arc<str>, i64)> {
+pub type PodWarnings = HashMap<Box<str>, (Arc<str>, i64)>;
+
+pub fn pod_warnings(warnings: &Items<Warning>) -> PodWarnings {
     let text = |w: &Warning| [&w.row.cells[0], &w.row.cells[1]].map(Cell::plain).join(": ").into();
     newest(warnings).values().filter_map(|w| Some((w.pod.clone()?, (text(w), w.last_seen)))).collect()
 }
 
 /// Puts the newest warning into the cell of a pod with issues. A healthy pod has no such cell.
-pub fn fill_warning(row: &mut Row, column: usize, warnings: &HashMap<Box<str>, (Arc<str>, i64)>) {
+pub fn fill_warning(row: &mut Row, column: usize, warnings: &PodWarnings) {
     if let Some(Cell::Issue(issue)) = row.cells.get_mut(column) {
         issue.event = warnings.get(&*row.uid).cloned();
     }
@@ -382,6 +372,115 @@ pub fn pod_capacity(nodes: &Items<Node>, control_plane: bool) -> (f64, f64) {
     some.fold((0., 0.), |sum, n| (sum.0 + n.pods, sum.1 + n.allocatable_pods))
 }
 
+/// The names of the pods of each claim, by its namespace and its name.
+pub type ClaimPods = HashMap<(Option<Arc<str>>, Arc<str>), String>;
+
+pub fn claim_pods(pods: &Items<Pod>) -> ClaimPods {
+    let mut names = HashMap::<_, Vec<_>>::new();
+    for pod in pods.iter() {
+        for claim in &pod.claims {
+            names.entry((pod.namespace.clone(), claim.clone())).or_default().push(pod.name.clone());
+        }
+    }
+    let join = |mut pods: Vec<Arc<str>>| {
+        pods.sort_unstable();
+        pods.join(", ")
+    };
+    names.into_iter().map(|(claim, pods)| (claim, join(pods))).collect()
+}
+
+/// The lists behind the cluster overview.
+#[derive(Default)]
+pub struct ClusterLists {
+    pub nodes: Items<Node>,
+    pub pods: Items<Pod>,
+    pub warnings: Items<Warning>,
+}
+
+/// The nodes with one role.
+#[derive(Default)]
+pub struct RoleFacts {
+    pub exists: bool,
+    /// See `nodes_of_role`.
+    pub names: Vec<String>,
+    /// See `pod_capacity`.
+    pub pods: (f64, f64),
+}
+
+/// What the cluster overview shows of its lists.
+#[derive(Default)]
+pub struct ClusterFacts {
+    pub summary: Summary,
+    /// The nodes and the warnings are loaded.
+    pub is_ready: bool,
+    pub nodes: usize,
+    pub control_plane: RoleFacts,
+    pub workers: RoleFacts,
+    /// `None` while one of the lists loads.
+    pub issues: Option<Vec<Arc<Row>>>,
+    pub error: Option<String>,
+}
+
+impl ClusterFacts {
+    pub fn of(lists: &ClusterLists, api_server: &str) -> Self {
+        let ClusterLists { nodes, pods, warnings } = lists;
+        let role = |control_plane| RoleFacts {
+            exists: nodes.iter().any(|n| n.control_plane == control_plane),
+            names: nodes_of_role(nodes, control_plane),
+            pods: pod_capacity(nodes, control_plane),
+        };
+        let is_ready = nodes.is_loaded() && warnings.is_loaded();
+        Self {
+            summary: summary(nodes, api_server),
+            is_ready,
+            nodes: nodes.len(),
+            control_plane: role(true),
+            workers: role(false),
+            issues: (is_ready && pods.is_loaded()).then(|| issues(nodes, pods, warnings)),
+            error: nodes.error().or_else(|| pods.error()).or_else(|| warnings.error()),
+        }
+    }
+}
+
+/// The kinds of the workloads overview after the pods: group, kind, title, and the status of an object without a pod.
+pub const WORKLOADS: [(&str, &str, &str, &str); 6] = [
+    ("apps", "Deployment", "Deployments", "Running"),
+    ("apps", "DaemonSet", "Daemon Sets", "Running"),
+    ("apps", "StatefulSet", "Stateful Sets", "Running"),
+    ("apps", "ReplicaSet", "Replica Sets", "Running"),
+    ("batch", "Job", "Jobs", "Succeeded"),
+    ("batch", "CronJob", "Cron Jobs", ""),
+];
+
+/// The lists behind the workloads overview.
+#[derive(Default)]
+pub struct WorkloadLists {
+    pub pods: Items<Pod>,
+    /// In the order of `WORKLOADS`.
+    pub workloads: [Items<Workload>; 6],
+}
+
+/// One kind of the workloads overview.
+pub struct Count {
+    pub api_version: &'static str,
+    pub kind: &'static str,
+    pub title: &'static str,
+    pub total: usize,
+    pub is_loaded: bool,
+    pub statuses: Vec<StatusCount>,
+}
+
+/// The counts of all kinds, and why some of them are not complete.
+pub fn counts(lists: &WorkloadLists) -> (Vec<Count>, Vec<String>) {
+    let WorkloadLists { pods, workloads } = lists;
+    let mut out = vec![Count { api_version: "v1", kind: "Pod", title: "Pods", total: pods.len(), is_loaded: pods.is_loaded(), statuses: pod_statuses(pods) }];
+    out.extend(WORKLOADS.into_iter().zip(workloads).map(|((group, kind, title, idle), list)| {
+        let statuses = if kind == "CronJob" { cron_job_statuses(list) } else { workload_statuses(list, pods, idle) };
+        Count { api_version: if group == "apps" { "apps/v1" } else { "batch/v1" }, kind, title, total: list.len(), is_loaded: list.is_loaded(), statuses }
+    }));
+    (out, workloads.iter().map(Items::error).chain([pods.error()]).flatten().collect())
+}
+
 /// How a status counts for the health of a workload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
@@ -487,7 +586,7 @@ fn short_bytes(value: f64) -> String {
 pub fn fill_node(row: &mut Row, usages: &Usages, metrics: &Answer, requests: Option<&HashMap<Box<str>, Requests>>) {
     let name = row.name.clone();
     let metric = |query: &str| {
-        let is_own = |s: &&crate::prometheus::Series| ["node", "instance", "kubernetes_node"].iter().any(|l| s.labels.get(*l).is_some_and(|v| **v == *name));
+        let is_own = |s: &&crate::metrics::Series| ["node", "instance", "kubernetes_node"].iter().any(|l| s.labels.get(*l).is_some_and(|v| **v == *name));
         metrics.get(query)?.iter().find(is_own)?.points.last().map(|(_, v)| *v)
     };
     let own = requests.map(|all| all.get(&*name).copied().unwrap_or_default());
@@ -559,9 +658,9 @@ pub fn fill_pod(row: &mut Row, cpu: usize, memory: usize, usages: &Usages) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prometheus::Series;
-    use crate::usage::Usage;
-    use crate::watch::Update;
+    use crate::metrics::Series;
+    use crate::metrics::Usage;
+    use crate::items::Update;
     use serde_json::json;
 
     fn items<T: Item>(objects: &[Value], read: fn(&Value) -> T) -> Items<T> {
@@ -604,10 +703,10 @@ mod tests {
     fn the_name_of_a_pod() {
         let mut object = pod("p1", "Running", "rs1", "web");
         object["spec"]["volumes"] = json!([{"persistentVolumeClaim": {"claimName": "data"}}, {"emptyDir": {}}]);
-        let pod = PodName::read(&object);
+        let pod = Pod::read(&object);
         assert_eq!((&**pod.uid(), pod.namespace().map(|n| &**n), &*pod.name), ("p1", Some("a"), "p1"));
         assert_eq!((&*pod.owners, &*pod.claims), (&["rs1".into()][..], &["data".into()][..]));
-        let pod = PodName::read(&json!({"metadata": 5, "spec": "x"}));
+        let pod = Pod::read(&json!({"metadata": 5, "spec": "x"}));
         assert!(pod.name.is_empty() && pod.namespace.is_none() && pod.owners.is_empty() && pod.claims.is_empty());
     }
 
@@ -666,6 +765,30 @@ mod tests {
         let mut row = kind.row(&pod("p1", "Succeeded", "", ""));
         fill_warning(&mut row, column, &texts);
         assert_eq!(row.cells[column], Cell::Empty);
+    }
+
+    #[test]
+    fn a_page_waits_for_its_lists() {
+        let mut lists = ClusterLists { nodes: items(&[node("n1", "worker", "v1.30.0")], Node::read), ..Default::default() };
+        assert!(!ClusterFacts::of(&lists, "v1.30.0").is_ready);
+        // A list that the cluster refuses is not waited for.
+        _ = lists.warnings.apply(Update::Failed(None, "no events".into()));
+        let facts = ClusterFacts::of(&lists, "v1.30.0");
+        assert!(facts.is_ready && facts.issues.is_none() && facts.workers.exists && !facts.control_plane.exists);
+        assert_eq!((facts.nodes, facts.error.as_deref()), (1, Some("no events")));
+        let mut bound = pod("p1", "Running", "", "");
+        bound["spec"]["volumes"] = json!([{"persistentVolumeClaim": {"claimName": "data"}}]);
+        let mut second = bound.clone();
+        (second["metadata"]["uid"], second["metadata"]["name"]) = (json!("p0"), json!("p0"));
+        lists.pods = items(&[bound, second], Pod::read);
+        assert_eq!(ClusterFacts::of(&lists, "v1.30.0").issues.unwrap().len(), 1);
+        assert_eq!(claim_pods(&lists.pods), HashMap::from([((Some("a".into()), "data".into()), "p0, p1".to_owned())]));
+
+        let mut lists = WorkloadLists { pods: lists.pods, ..Default::default() };
+        _ = lists.workloads[5].apply(Update::Failed(None, "no jobs".into()));
+        let (all, errors) = counts(&lists);
+        assert_eq!(all.iter().map(|c| c.is_loaded).collect::<Vec<_>>(), [true, false, false, false, false, false, true]);
+        assert_eq!((all[0].total, errors), (2, vec!["no jobs".to_owned()]));
     }
 
     #[test]

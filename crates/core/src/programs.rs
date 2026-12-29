@@ -22,7 +22,7 @@ use crate::state::Preferences;
 use crate::{Error, Result, files};
 
 const LIMIT: usize = 256 << 20;
-const TIME: Duration = Duration::from_secs(900);
+const TIME: Duration = Duration::from_mins(15);
 
 /// The paths of the programs from the internet. An empty one was not needed, or could not be loaded.
 #[derive(Clone, Default)]

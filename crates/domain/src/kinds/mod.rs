@@ -1,13 +1,13 @@
 //! One description for each kind of resource: where it is, which columns it has and how a row is made of an object.
 
-pub(crate) mod cells;
+pub mod cells;
 mod columns;
 pub(crate) mod gateway;
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-use kube::api::ApiResource;
+use kube_core::ApiResource;
 use serde_json::Value;
 
 use crate::json::{self, Json};
@@ -205,7 +205,7 @@ pub fn preferred_version(crd: &Value) -> Option<&Value> {
     let served = || versions.iter().filter(|v| v.flag("/served"));
     served()
         .find(|v| v.flag("/storage"))
-        .or_else(|| served().max_by_key(|v| kube::core::Version::parse(v.str("/name")).priority()))
+        .or_else(|| served().max_by_key(|v| kube_core::Version::parse(v.str("/name")).priority()))
 }
 
 /// Every kind with its own list, in the order of the sidebar.

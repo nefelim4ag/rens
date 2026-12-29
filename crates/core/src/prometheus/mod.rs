@@ -2,19 +2,20 @@
 
 mod queries;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use k8s_openapi::api::core::v1::{Pod, Service};
 use kube::api::ListParams;
 use kube::{Api, Client, Config};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::OnceCell;
 
 use crate::cluster::timed;
 use crate::state::ClusterPreferences;
 use crate::{Error, Result};
+pub use rens_domain::metrics::{Answer, Range, Scope, Series, Window, last};
 
 /// A kind of installation. Each one has a service of its own and labels of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,80 +66,6 @@ impl Provider {
     pub fn find(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.id() == id)
     }
-}
-
-/// What the numbers are about. The texts go into regular expressions of Prometheus as they are.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Scope {
-    /// The sum over these nodes, or over all when the list is empty.
-    Cluster(Vec<String>),
-    /// A series for each node.
-    Nodes,
-    /// `selector` has the labels that each series is for. An empty one makes one series.
-    Pods { pods: String, namespace: String, selector: &'static str },
-    Claim { name: String, namespace: String },
-    Ingress { name: String, namespace: String },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Range {
-    /// The last seconds until now.
-    Last(i64),
-    /// Seconds since the epoch.
-    Between(i64, i64),
-}
-
-impl Default for Range {
-    fn default() -> Self {
-        Self::Last(3600)
-    }
-}
-
-/// The times that are asked for, in seconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    pub start: i64,
-    pub end: i64,
-    pub step: i64,
-}
-
-impl Range {
-    pub fn window(self, now: i64) -> Window {
-        const HOUR: i64 = 3600;
-        const DAY: i64 = 24 * HOUR;
-        let (start, end) = match self {
-            Self::Last(seconds) => (now.saturating_sub(seconds.max(60)), now),
-            Self::Between(start, end) => (start.min(end.saturating_sub(60)), end),
-        };
-        let length = end.saturating_sub(start);
-        let step = match length {
-            _ if length <= 4 * HOUR => 60,
-            _ if length <= DAY => 600,
-            _ if length <= 4 * DAY => HOUR,
-            _ if length <= 14 * DAY => 3 * HOUR,
-            _ if length <= 30 * DAY => 6 * HOUR,
-            _ => 12 * HOUR,
-        };
-        // Prometheus counts the steps from the start. The newest number is at the end only when the steps meet it.
-        let steps = length / step + i64::from(length % step > 0);
-        Window { start: end.saturating_sub(steps.saturating_mul(step)), end, step }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Series {
-    pub labels: BTreeMap<String, String>,
-    /// Seconds since the epoch and the value. A time without a usable number is not here.
-    pub points: Vec<(i64, f64)>,
-}
-
-/// The series by the name of the query.
-pub type Answer = HashMap<&'static str, Vec<Series>>;
-
-/// The newest number of a query that makes one series.
-pub fn last(answer: &Answer, name: &str) -> Option<f64> {
-    answer.get(name)?.first()?.points.last().map(|(_, value)| *value)
 }
 
 #[derive(Deserialize)]
@@ -232,7 +159,7 @@ impl Prometheus {
         } else {
             let mut config = Config::new(direct.trim_end_matches('/').parse().map_err(|e| Error::Invalid(format!("the address {direct} is not a URL: {e}")))?);
             if !own.bearer_token.is_empty() {
-                config.auth_info.token = Some(own.bearer_token.clone().into());
+                config.auth_info.token = Some(own.bearer_token.0.clone().into());
             }
             (Client::try_from(config)?, prefix.to_owned())
         };

@@ -10,7 +10,7 @@ use gpui_kit::component::select::{Select, SelectEvent};
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::run;
+use rens_core::actions::{ask, run};
 use rens_core::cli::Cli;
 use rens_core::helm::{self, Helm, NewRepository, Repository};
 
@@ -114,7 +114,7 @@ impl Repositories {
         let net = store(cx).read(cx).net(cx);
         self._public = cx.spawn_in(window, async move |this, cx| {
             let Ok(net) = net.await else { return };
-            let result = run(async move { helm::public_repositories(&net).await }).await;
+            let result = ask(async move { helm::public_repositories(&net).await }).await;
             // The window can be closed before the answer comes.
             _ = this.update_in(cx, |this: &mut Self, window, cx| {
                 match result {

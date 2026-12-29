@@ -14,7 +14,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::run;
+use rens_core::actions::ask;
 use rens_core::format::{set_zone, zones};
 use rens_core::state::{Preferences, ZOOM_STEPS};
 use rens_core::theme::{ACCENTS, Color, LIMIT, Theme, ThemeSource, Variant};
@@ -613,7 +613,7 @@ fn import(from: Origin, window: &mut Window, cx: &mut App) {
                     Origin::File(path) => cx.background_spawn(async move { files::read_text(&path, LIMIT as u64) }).await.map_err(|e| e.to_string())?,
                     Origin::Address(url) => {
                         let net = net.await?;
-                        let bytes = run(async move { http::get(&url, &net, LIMIT, std::time::Duration::from_secs(30)).await }).await.map_err(|e| e.to_string())?;
+                        let bytes = ask(async move { http::get(&url, &net, LIMIT, std::time::Duration::from_secs(30)).await }).await.map_err(|e| e.to_string())?;
                         String::from_utf8(bytes).map_err(|_| "the file is not a text".to_owned())?
                     }
                 };

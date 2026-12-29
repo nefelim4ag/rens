@@ -13,10 +13,10 @@ use rens_core::format::bytes;
 use rens_core::kinds::Kind;
 use rens_core::kubeconfig::Entry;
 use rens_core::model::{Cell, ObjectRef, Row};
-use rens_core::overview::{self as core, ISSUES, Node, Pod, StatusCount, Summary, Warning, Workload};
+use rens_core::overview::{ClusterFacts, ClusterLists, Count, ISSUES, Node, Pod, RoleFacts, StatusCount, WORKLOADS, Warning, Workload, WorkloadLists, counts};
 use rens_core::prometheus::{Answer, Prometheus, Scope, last};
-use rens_core::watch::{self, Item, Items, Query, Update};
-use serde_json::Value;
+use rens_core::shared::Gather;
+use rens_core::watch::{Query, Update};
 
 use crate::cards::{self, Capacity};
 use crate::chart::{Chart, Line, color, legend, rings};
@@ -29,60 +29,6 @@ use crate::ui::{self, px};
 
 /// The user wants to change how the cluster finds its metrics.
 pub struct OpenSettings;
-
-/// Objects that a page counts.
-struct List<T> {
-    items: Items<T>,
-    loaded: bool,
-    error: Option<SharedString>,
-}
-
-impl<T> Default for List<T> {
-    fn default() -> Self {
-        Self { items: Items::default(), loaded: false, error: None }
-    }
-}
-
-/// Keeps a list of a page up to date. A kind that the user may not list stays empty.
-fn follow<V: 'static, T: Item>(
-    cluster: &Cluster,
-    (group, kind): (&str, &str),
-    query: Query,
-    project: fn(&Value) -> T,
-    place: impl Fn(&mut V) -> Option<&mut List<T>> + 'static,
-    changed: fn(&mut V, &mut Context<V>),
-    cx: &mut Context<V>,
-) -> Task<()> {
-    let kind = cluster.kind(group, kind).cloned();
-    let client = cluster.client.clone();
-    cx.spawn(async move |this, cx| {
-        let Some(kind) = kind else {
-            // The page can be closed at once.
-            _ = this.update(cx, |this, cx| {
-                if let Some(list) = place(this) {
-                    list.loaded = true;
-                }
-                changed(this, cx);
-            });
-            return;
-        };
-        let mut updates = watch::follow(client, kind, query, project);
-        while let Some(update) = updates.updates.next().await {
-            let shown = this.update(cx, |this, cx| {
-                if let Some(list) = place(this) {
-                    list.loaded = true;
-                    // `error` has the text of a failure too.
-                    _ = list.items.apply(update);
-                    list.error = list.items.error().map(Into::into);
-                }
-                changed(this, cx);
-            });
-            if shown.is_err() {
-                return;
-            }
-        }
-    })
-}
 
 fn has_cards(cx: &App) -> bool {
     store(cx).read(cx).state.preferences.overview_style == "cards"
@@ -103,15 +49,13 @@ pub struct ClusterOverview {
     cluster: Arc<Cluster>,
     entry: Entry,
     source: Arc<Prometheus>,
-    nodes: List<Node>,
-    pods: List<Pod>,
-    warnings: List<Warning>,
-    summary: Summary,
+    facts: ClusterFacts,
+    issues_loaded: bool,
     /// In the order of `PARTS`.
     feeds: Vec<Entity<Feed>>,
     chart: Entity<Chart>,
     issues: Entity<ListView>,
-    _watches: Vec<Task<()>>,
+    _watch: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -138,52 +82,61 @@ impl ClusterOverview {
         ];
         let all = Query { fallback: cluster.namespaces.clone(), ..Query::default() };
         let warnings = Query { fields: "type=Warning".into(), ..all.clone() };
-        let _watches = vec![
-            follow(&cluster, ("", "Node"), all.clone(), Node::read, |this: &mut Self| Some(&mut this.nodes), Self::count, cx),
-            follow(&cluster, ("", "Pod"), all, Pod::read, |this: &mut Self| Some(&mut this.pods), Self::count, cx),
-            follow(&cluster, ("", "Event"), warnings, Warning::read, |this: &mut Self| Some(&mut this.warnings), Self::count, cx),
-        ];
+        let reader = |name: &str| cluster.kind("", name).cloned();
+        let version = cluster.version.clone();
+        let mut facts = Gather::<ClusterLists>::default()
+            .with(reader("Node").map(|kind| cluster.follow(kind, all.clone(), Node::read)), |s| Some(&mut s.nodes))
+            .with(reader("Pod").map(|kind| cluster.follow(kind, all.clone(), Pod::read)), |s| Some(&mut s.pods))
+            .with(reader("Event").map(|kind| cluster.follow(kind, warnings, Warning::read)), |s| Some(&mut s.warnings))
+            .count(move |lists| ClusterFacts::of(lists, &version));
+        let _watch = cx.spawn(async move |this, cx| {
+            while let Some(facts) = facts.updates.next().await {
+                if this.update(cx, |this, cx| this.show(facts, cx)).is_err() {
+                    return;
+                }
+            }
+        });
         let chart = cx.new(|_| Chart::new(false));
         Self {
             cluster,
             entry,
             source,
-            nodes: List::default(),
-            pods: List::default(),
-            warnings: List::default(),
-            summary: Summary::default(),
+            facts: ClusterFacts::default(),
+            issues_loaded: false,
             feeds: Vec::new(),
             chart,
             issues,
-            _watches,
+            _watch,
             _subscriptions,
         }
     }
 
-    fn count(&mut self, cx: &mut Context<Self>) {
-        self.summary = core::summary(&self.nodes.items, &self.cluster.version);
-        if self.nodes.loaded && self.pods.loaded && self.warnings.loaded {
-            let rows = core::issues(&self.nodes.items, &self.pods.items, &self.warnings.items);
+    fn show(&mut self, mut facts: ClusterFacts, cx: &mut Context<Self>) {
+        if let Some(rows) = facts.issues.take() {
+            self.issues_loaded = true;
             self.issues.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
         }
+        self.facts = facts;
         cx.notify();
     }
 
-    /// The role that the page counts, and whether the cluster has nodes of both.
-    fn role(&self, cx: &App) -> (bool, [bool; 2]) {
-        let has = [true, false].map(|role| self.nodes.items.iter().any(|n| n.control_plane == role));
+    /// Whether the page counts the control plane.
+    fn is_control_plane(&self, cx: &App) -> bool {
         let wanted = store(cx).read(cx).view(&self.entry.id).overview_control_plane;
-        (if wanted { has[0] } else { !has[1] }, has)
+        if wanted { self.facts.control_plane.exists } else { !self.facts.workers.exists }
+    }
+
+    fn role(&self, cx: &App) -> &RoleFacts {
+        if self.is_control_plane(cx) { &self.facts.control_plane } else { &self.facts.workers }
     }
 
     /// Runs each second while the page is on the screen. Only this function asks for metrics, so a hidden page asks nothing.
     pub fn tick(&mut self, cx: &mut Context<Self>) {
         self.issues.update(cx, |_, cx| cx.notify());
-        if self.nodes.items.is_empty() || self.is_hidden(cx) {
+        if self.facts.nodes == 0 || self.is_hidden(cx) {
             return;
         }
-        let (control_plane, _) = self.role(cx);
-        let scope = Scope::Cluster(core::nodes_of_role(&self.nodes.items, control_plane));
+        let scope = Scope::Cluster(self.role(cx).names.clone());
         if !self.feeds.first().is_some_and(|f| f.read(cx).is_for(&scope, PARTS[0])) {
             self.feeds = PARTS.map(|names| cx.new(|_| Feed::new(self.source.clone(), scope.clone(), names.to_vec()))).into();
             let watch: Vec<_> = self.feeds.iter().map(|feed| cx.observe(feed, |this, _, cx| this.show_chart(cx))).collect();
@@ -262,7 +215,7 @@ impl ClusterOverview {
                 .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
                 .test_support()
         };
-        let s = &self.summary;
+        let s = &self.facts.summary;
         let group = |facts: Vec<AnyElement>| div().flex().flex_wrap().gap_x(px(24.)).gap_y(px(8.)).min_w_0().children(facts);
         div()
             .flex()
@@ -317,7 +270,7 @@ impl ClusterOverview {
     fn render_metrics(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.entry.id.clone();
         let memory = store(cx).read(cx).view(&id).overview_memory;
-        let (control_plane, [has_control, has_workers]) = self.role(cx);
+        let (control_plane, has_control, has_workers) = (self.is_control_plane(cx), self.facts.control_plane.exists, self.facts.workers.exists);
         let part = usize::from(memory);
         let has = |part: usize, name| self.answer(part, cx).and_then(|a| last(a, name)).is_some();
         let (set_role, set_resource) = (id.clone(), id.clone());
@@ -350,7 +303,7 @@ impl ClusterOverview {
         let panel = || div().size_full().bg(p.content_color).p(px(16.));
         let center = |el: AnyElement| panel().flex().items_center().justify_center().child(el).into_any_element();
         let waiting = [0, 1, 2].map(|part| self.is_waiting(part, cx));
-        if self.nodes.items.is_empty() {
+        if self.facts.nodes == 0 {
             return center(div().flex().flex_col().items_center().child(ui::material("info", ui::ICON)).child("No Nodes Available.").into_any_element());
         }
         if waiting == [true; 3] {
@@ -362,8 +315,7 @@ impl ClusterOverview {
             return center(self.render_no_metrics("capacity-settings", cx));
         }
         // GKE has no number for the capacity of pods, so the nodes give it.
-        let (control_plane, _) = self.role(cx);
-        let (all_pods, free_pods) = core::pod_capacity(&self.nodes.items, control_plane);
+        let (all_pods, free_pods) = self.role(cx).pods;
         let of = |part: usize| {
             let [usage, requests, limits, capacity, allocatable] = PARTS[part] else { return Capacity::default() };
             let number = |name| number(part, name);
@@ -390,10 +342,10 @@ impl ClusterOverview {
     fn render_issues(&self, cx: &App) -> impl IntoElement {
         let p = pal(cx);
         let count = self.issues.read(cx).counts().1;
-        let error = [&self.nodes.error, &self.pods.error, &self.warnings.error].into_iter().flatten().next().cloned();
-        let body = if !(self.nodes.loaded && self.pods.loaded && self.warnings.loaded) {
+        let error = self.facts.error.clone();
+        let body = if !self.issues_loaded {
             div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
-        } else if let (0, None) = (count, &error) {
+        } else if count == 0 && error.is_none() {
             div()
                 .size_full()
                 .flex()
@@ -428,9 +380,6 @@ impl ClusterOverview {
         div().size_full().py(px(16.)).bg(p.content_color).child(body)
     }
 }
-
-/// The version and the kind of the API, the title, how many objects there are, whether they are loaded, and their statuses.
-type Count = (&'static str, &'static str, &'static str, usize, bool, Vec<StatusCount>);
 
 /// Three rings against the allocatable capacity, or one ring for the pods.
 fn pie(title: &'static str, numbers: &Capacity, cx: &App) -> Option<impl IntoElement + use<>> {
@@ -493,7 +442,7 @@ fn pie(title: &'static str, numbers: &Capacity, cx: &App) -> Option<impl IntoEle
 impl Render for ClusterOverview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = div().id("cluster-overview").size_full().overflow_y_scroll().p(px(16.)).flex().flex_col().gap(px(16.));
-        if !(self.nodes.loaded && self.warnings.loaded) {
+        if !self.facts.is_ready {
             return page.items_center().justify_center().child(ui::spinner(cx));
         }
         let page = page.child(self.render_facts(cx));
@@ -514,27 +463,14 @@ impl Render for ClusterOverview {
     }
 }
 
-/// The kinds of the page after the pods: group, kind, title, and the status of an object without a pod.
-const WORKLOADS: [(&str, &str, &str, &str); 6] = [
-    ("apps", "Deployment", "Deployments", "Running"),
-    ("apps", "DaemonSet", "Daemon Sets", "Running"),
-    ("apps", "StatefulSet", "Stateful Sets", "Running"),
-    ("apps", "ReplicaSet", "Replica Sets", "Running"),
-    ("batch", "Job", "Jobs", "Succeeded"),
-    ("batch", "CronJob", "Cron Jobs", ""),
-];
-
 const EVENT_ROWS: usize = 10;
 
 pub struct WorkloadsOverview {
-    cluster: Arc<Cluster>,
     filter: Entity<NamespaceFilter>,
     /// How many namespaces the user chose.
     chosen: usize,
-    pods: List<Pod>,
-    /// In the order of `WORKLOADS`.
-    lists: [List<Workload>; 6],
     counts: Vec<Count>,
+    errors: Vec<String>,
     events: Entity<ListView>,
     _watches: Vec<Task<()>>,
     _events: Subscription,
@@ -557,43 +493,46 @@ impl WorkloadsOverview {
             ListEvent::Namespace(name) => cx.emit(ListEvent::Namespace(name.clone())),
             _ => {}
         });
-        let mut _watches = vec![follow(&cluster, ("", "Pod"), query.clone(), Pod::read, |this: &mut Self| Some(&mut this.pods), Self::changed, cx)];
-        for (n, (group, kind, ..)) in WORKLOADS.into_iter().enumerate() {
-            let read = if kind == "Deployment" { Workload::read_deployment } else { Workload::read };
-            _watches.push(follow(&cluster, (group, kind), query.clone(), read, move |this: &mut Self| this.lists.get_mut(n), Self::changed, cx));
+        let reader = |group: &str, name: &str| cluster.kind(group, name).cloned();
+        let mut lists = Gather::<WorkloadLists>::default().with(reader("", "Pod").map(|kind| cluster.follow(kind, query.clone(), Pod::read)), |s| Some(&mut s.pods));
+        for (n, (group, name, ..)) in WORKLOADS.into_iter().enumerate() {
+            let read = if name == "Deployment" { Workload::read_deployment } else { Workload::read };
+            lists = lists.with(reader(group, name).map(|kind| cluster.follow(kind, query.clone(), read)), move |s| s.workloads.get_mut(n));
         }
+        let known: Vec<_> = cluster.kinds.iter().map(|k| k.api.kind.clone()).collect();
+        let mut results = lists.count(counts);
+        let mut _watches = vec![cx.spawn(async move |this, cx| {
+            while let Some((mut counts, errors)) = results.updates.next().await {
+                counts.retain(|count| known.iter().any(|kind| kind == count.kind));
+                let shown = this.update(cx, |this: &mut Self, cx| {
+                    (this.counts, this.errors) = (counts, errors);
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        })];
         if let Some(kind) = kind {
-            let mut rows = watch::list(cluster.client.clone(), kind, query);
+            let mut rows = cluster.list(kind, query);
             let list = events.downgrade();
             _watches.push(cx.spawn(async move |this, cx| {
-                while let Some(update) = rows.updates.next().await {
+                loop {
+                    let update = rows.next().await;
                     // The page shows how many events there are.
                     if list.update(cx, |list, cx| list.update_rows(update, cx)).is_err() || this.update(cx, |_, cx| cx.notify()).is_err() {
                         return;
                     }
                 }
             }));
+        } else {
+            events.update(cx, |list, cx| list.set_error(Some("Your role does not allow you to list the events.".into()), cx));
         }
-        Self { cluster, filter, chosen, pods: List::default(), lists: Default::default(), counts: Vec::new(), events, _watches, _events }
-    }
-
-    fn changed(&mut self, cx: &mut Context<Self>) {
-        self.counts = self.count();
-        cx.notify();
+        Self { filter, chosen, counts: Vec::new(), errors: Vec::new(), events, _watches, _events }
     }
 
     pub fn tick(&self, cx: &mut Context<Self>) {
         self.events.update(cx, |_, cx| cx.notify());
-    }
-
-    fn count(&self) -> Vec<Count> {
-        let mut out = vec![("v1", "Pod", "Pods", self.pods.items.len(), self.pods.loaded, core::pod_statuses(&self.pods.items))];
-        for ((group, kind, title, idle), list) in WORKLOADS.into_iter().zip(&self.lists) {
-            let statuses = if kind == "CronJob" { core::cron_job_statuses(&list.items) } else { core::workload_statuses(&list.items, &self.pods.items, idle) };
-            out.push((if group == "apps" { "apps/v1" } else { "batch/v1" }, kind, title, list.items.len(), list.loaded, statuses));
-        }
-        out.retain(|(_, kind, ..)| self.cluster.kinds.iter().any(|k| k.api.kind == *kind));
-        out
     }
 }
 
@@ -640,8 +579,7 @@ fn status_ring(title: &str, total: usize, statuses: &[StatusCount], empty: &'sta
 impl Render for WorkloadsOverview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let errors: Vec<_> = self.lists.iter().map(|l| &l.error).chain([&self.pods.error]).flatten().map(ToString::to_string).collect();
-        let errors = SharedString::from(errors.join("\n"));
+        let errors = SharedString::from(self.errors.join("\n"));
         let warning = (!errors.is_empty()).then(|| {
             let icon = div().id("load-errors").role(Role::Image).aria_label(errors.clone()).text_color(p.color_warning).child(ui::material("warning", ui::ICON));
             icon.tooltip(move |window, cx| Tooltip::new(errors.clone()).build(window, cx))
@@ -657,14 +595,14 @@ impl Render for WorkloadsOverview {
         let items: Vec<_> = self
             .counts
             .iter()
-            .map(|&(version, kind, title, total, loaded, ref statuses)| {
+            .map(|&Count { api_version, kind, title, total, is_loaded, ref statuses }| {
                 let this = cx.entity().downgrade();
                 let open = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    let target = ObjectRef { api_version: version.into(), kind: kind.into(), namespace: None, name: "".into() };
+                    let target = ObjectRef { api_version: api_version.into(), kind: kind.into(), namespace: None, name: "".into() };
                     // The page can be closed by the same click.
                     _ = this.update(cx, |_, cx| cx.emit(ListEvent::Follow(target)));
                 };
-                let empty = if loaded { empty } else { "Loading ..." };
+                let empty = if is_loaded { empty } else { "Loading ..." };
                 if as_cards { cards::status(title, total, statuses, empty, open, cx) } else { status_ring(title, total, statuses, empty, open, cx) }
             })
             .collect();

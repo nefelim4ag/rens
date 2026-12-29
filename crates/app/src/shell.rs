@@ -18,6 +18,7 @@ use gpui_kit::*;
 use rens_core::format;
 use rens_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
 use rens_core::theme::Themes;
+use tracing::warn;
 
 use crate::commands::{self, Command, OpenedPalette, Palette};
 use crate::cluster::{ClusterPane, PageLeft, display_name};
@@ -253,7 +254,7 @@ impl Shell {
             })
         };
         out.push(hotbars("Hotbar: Switch ...", "Switch to hotbar", |_, id, _, cx| {
-            store(cx).update(cx, |store, cx| store.change(cx, |state| state.active_hotbar_id = id.to_owned()));
+            store(cx).update(cx, |store, cx| store.change(cx, |state| id.clone_into(&mut state.active_hotbar_id)));
         }));
         out.push(Command::new("Hotbar: Add Hotbar ...", |shell, window, cx| {
             shell.add_hotbar(cx);
@@ -372,7 +373,7 @@ impl Shell {
             return;
         }
         if let Err(error) = crate::theme::load(&new.0, &new.2, cx) {
-            eprintln!("rens: {error}");
+            warn!(%error, "cannot load the theme");
         }
         self.style = Some(new);
         cx.refresh_windows();
@@ -589,7 +590,7 @@ impl Shell {
         let (only, name) = (state.hotbars.len() < 2, state.hotbars.get(at).map(|h| h.name.clone()).unwrap_or_default());
         let this = cx.entity().downgrade();
         let menu = Button::new("hotbar-menu").ghost().compact().tooltip(name).label((at + 1).to_string()).dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-            let item = |title: &'static str, act: fn(&Shell, &mut Window, &mut Context<Shell>)| {
+            let item = |title: &'static str, act: fn(&Self, &mut Window, &mut Context<Self>)| {
                 let this = this.clone();
                 PopupMenuItem::new(title).on_click(move |_, window, cx| _ = this.update(cx, |shell, cx| act(shell, window, cx)))
             };

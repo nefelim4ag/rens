@@ -49,7 +49,7 @@ Rens keeps the layout, the themes and the keyboard shortcuts of
 | Memory, see the note | 78 to 92 MB | about 554 MB in five processes |
 | Size on disk, macOS | 36 MB | 587 MB, with `kubectl` and `helm` |
 | Connection to the cluster | Directly to the Kubernetes API | Through a local proxy program |
-| `kubectl` and `helm` | Uses the programs in `PATH`, or downloads them where supported. To view a cluster you need neither. `kubectl` runs terminals, new objects, debug containers, drain and port forwarding | Included |
+| `kubectl` and `helm` | Uses the programs in `PATH`, or downloads them where supported. To view a cluster you need neither. `kubectl` runs terminals, debug containers and drain | Included |
 | Lost connection | Status bar with a countdown and `Try now` | No such bar |
 | Somebody else changed the same field | Shows both versions and asks | Sends your change without a question |
 | Extensions and marketplace | No | Yes |
@@ -121,6 +121,10 @@ Until version 0.1.6 the folder on Linux was `~/.config/Rens`. Version 0.1.7 move
 its content to the new folder at the first start. The kubeconfigs of running terminals
 and of Helm are in `~/.config/rens/run`, and only you can read them.
 
+A bearer token for Prometheus is not in this file. Rens keeps it in the keychain of the system:
+Keychain on macOS, Credential Manager on Windows and the Secret Service on Linux. Without
+a keychain, Rens tells you and keeps the token in `state.json`, which only you can read.
+
 To use another profile, set `RENS_STATE` to the full path of its `state.json` before
 you start Rens. Rens reads and writes that file in place. It looks for the `themes`
 and `kubeconfigs` directories alongside it. Only one copy of Rens can use a profile
@@ -129,6 +133,12 @@ at the same time.
 To delete a cluster from the catalog, right-click it and select **Delete**. If you pasted
 its kubeconfig, Rens deletes that file. Rens does not change your other kubeconfig files.
 You can restore a cluster from such a file in Preferences, **Kubernetes**.
+
+Rens also shows the clusters of the `KUBECONFIG` variable of your login shell. When it names
+many files, Rens reads them as one kubeconfig, as `kubectl` does.
+
+Rens writes its messages to stderr. To see each request to the API server, start Rens from
+a terminal with `RENS_LOG=debug`. The messages have no request bodies and no queries.
 
 Local terminals use the shell selected in Preferences. With that field empty,
 Rens uses `$SHELL` on macOS and Linux. If the executable is missing, Rens

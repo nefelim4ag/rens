@@ -79,6 +79,8 @@ pub struct Dock {
     /// The menu of a tab was opened.
     tab_menu: bool,
     focus: FocusHandle,
+    /// Asks what the user may remove. Another click starts it again.
+    pub _removal: Task<()>,
 }
 
 pub fn drain_title(node: &str) -> String {
@@ -151,7 +153,16 @@ impl Dock {
             height: if height < 100. { HEIGHT } else { height },
             focused: 0,
             focus: cx.focus_handle(),
+            _removal: Task::ready(()),
         }
+    }
+
+    /// The cluster, and the namespace for an object without one.
+    pub fn place(&self, cx: &App) -> Option<(Arc<Cluster>, String)> {
+        let Link { entry, cluster } = self.link.as_ref()?;
+        let own = store(cx).read(cx).settings(&entry.id).preferences.default_namespace;
+        let own = own.trim();
+        Some((cluster.clone(), if own.is_empty() { cluster.connection.namespace.clone() } else { own.to_owned() }))
     }
 
     /// The command line tools of the cluster. The first call writes their kubeconfig.
@@ -209,12 +220,20 @@ impl Dock {
         self.tabs.iter().find(|t| t.title == title && t.note.is_none()).map(|t| t.id)
     }
 
+    /// Whether the role of the user does not allow a change of this object.
+    pub fn is_read_only(&self, object: &Value) -> bool {
+        self.link.as_ref().is_some_and(|link| link.cluster.is_denied(&menu::Action::Edit, object))
+    }
+
     /// The menu of an object. A node that is draining here gets another item.
     pub fn items(&self, object: &Value) -> Vec<menu::Item> {
         let mut items = menu::items(object);
         if object.str("/kind") == "Node" && self.drain(object.str("/metadata/name")).is_some() {
             let drain = items.iter_mut().filter(|i| i.action == menu::Action::Drain);
             drain.for_each(|i| (i.icon, i.title, i.action) = ("stop", "Stop draining", menu::Action::StopDrain));
+        }
+        if let Some(link) = &self.link {
+            link.cluster.deny(&mut items, object);
         }
         items
     }

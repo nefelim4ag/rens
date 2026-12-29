@@ -1,20 +1,25 @@
 //! Tests that change a cluster. They refuse every context except `kind-rens-test`:
 //! `cargo test -p rens-core --test changes -- --ignored`
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "`clippy.toml` frees only the functions with `#[test]`")]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use kube::api::{Patch, PatchParams, PostParams};
 use rens_core::actions::{names, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_name};
-use rens_core::cli::{self, Cli, Forward};
+use rens_core::apply;
+use rens_core::cli::{self, Cli};
+use rens_core::forward::{Forward, Wanted};
 use rens_core::cluster::{Cluster, RUNTIME, connect};
 use rens_core::edit;
 use rens_core::helm::{self, Change, Helm, NewRepository, Release};
 use rens_core::logs::{self, Source};
 use rens_core::shell_env::Env;
-use rens_core::menu::Debug;
+use rens_core::menu::{Action, Debug};
 use rens_core::state::{ClusterSettings, Preferences};
 use rens_core::watch::{self, Items, Query};
+use rens_core::Error;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -46,6 +51,11 @@ fn target(cluster: &Cluster, group: &str, kind: &str, namespace: Option<&str>, n
     Target { client: cluster.client.clone(), api: kind.api.clone(), namespace: namespace.map(Into::into), name: name.into(), uid: None }
 }
 
+/// An object from the text of the user.
+async fn text(cluster: &Cluster, object: Value) -> apply::Wanted {
+    apply::Wanted::find(&cluster.client, "default", object).await.unwrap()
+}
+
 async fn until(what: &str, target: &Target, test: impl Fn(&Value) -> bool) -> Value {
     let start = Instant::now();
     loop {
@@ -66,22 +76,22 @@ fn containers(command: &str) -> Value {
 #[ignore = "changes the kind cluster rens-test"]
 fn a_deployment_from_apply_to_delete() {
     RUNTIME.block_on(async {
-        let (cluster, cli) = test_cluster().await;
+        let (cluster, _) = test_cluster().await;
         let name = unique_name("live");
         let labels = json!({"app": name});
         let object = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": "demo", "resourceVersion": "1"},
             "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels},
                 "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("sleep 600")}}}, "status": {"x": 1}});
-        let made = cli.create(object.clone()).await.unwrap();
-        assert!(matches!(cli.create(object.clone()).await, Err(rens_core::Error::Conflict(_))));
-        // Without a warning about a missing configuration.
-        cli.apply(object.clone()).await.unwrap();
+        let made = text(&cluster, object.clone()).await.create().await.unwrap();
         assert_eq!(made["metadata"]["name"], name.as_str());
         let deployment = target(&cluster, "apps", "Deployment", Some("demo"), &name);
         assert_eq!(deployment.replicas().await.unwrap(), 1);
         deployment.scale(2).await.unwrap();
         until("scale", &deployment, |d| d["status"]["readyReplicas"] == 2).await;
         deployment.restart().await.unwrap();
+        // The server refuses a change for another object with this name.
+        let other = Target { uid: Some("00000000-0000-0000-0000-000000000000".into()), ..deployment.clone() };
+        assert!(other.scale(5).await.is_err() && other.restart().await.is_err());
         until("restart", &deployment, |d| d["status"]["observedGeneration"] == 3 && d["status"]["updatedReplicas"] == 2).await;
 
         // An edit from the YAML text, while another client changes another field.
@@ -93,12 +103,185 @@ fn a_deployment_from_apply_to_delete() {
         let now = deployment.get().await.unwrap();
         assert_eq!((&now["spec"]["replicas"], &now["metadata"]["annotations"][edit::VERSION_ANNOTATION]), (&json!(1), &json!("v1")));
 
-        let mut bad = object;
-        bad["spec"]["replicas"] = json!("many");
-        assert!(cli.apply(bad).await.unwrap_err().to_string().contains("replicas"));
         deployment.delete(Delete::Normal).await.unwrap();
         until("delete", &deployment, Value::is_null).await;
         assert!(deployment.delete(Delete::Normal).await.is_err());
+    });
+}
+
+/// It needs only an API server, without nodes.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn the_menu_knows_the_role() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let (name, rbac) = (unique_name("live"), "rbac.authorization.k8s.io");
+        let map = target(&cluster, "", "ConfigMap", Some("demo"), &name);
+        map.create(json!({})).await.unwrap();
+        let role = target(&cluster, rbac, "Role", Some("demo"), &name);
+        role.create(json!({"rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list", "patch"]}]})).await.unwrap();
+        let binding = target(&cluster, rbac, "RoleBinding", Some("demo"), &name);
+        let who = json!([{"kind": "User", "name": name, "apiGroup": rbac}]);
+        binding.create(json!({"roleRef": {"apiGroup": rbac, "kind": "Role", "name": name}, "subjects": who})).await.unwrap();
+
+        // The same cluster for a user with this role.
+        let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
+        config.auth_info.impersonate = Some(name.clone());
+        let mut limited = cluster.refresh(&ClusterSettings::default()).await.unwrap();
+        limited.client = kube::Client::try_from(config).unwrap();
+        let object = map.get().await.unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            // The server needs a moment to see the new role.
+            limited.ask_rights(&object).await;
+            ready = limited.is_denied(&Action::Delete(Delete::Normal), &object);
+            if ready {
+                break;
+            }
+            limited.forget_rights();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready && !limited.ask_rights(&object).await);
+        cluster.ask_rights(&object).await;
+        assert!(!cluster.is_denied(&Action::Delete(Delete::Normal), &object));
+        for target in [map, role, binding] {
+            target.delete(Delete::Normal).await.unwrap();
+        }
+    });
+}
+
+/// It needs only an API server, without nodes.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn an_apply_changes_only_what_the_text_says() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        // The fields that `kubectl apply` made have another owner than those that Rens made.
+        for made_by_kubectl in [false, true] {
+            let name = unique_name("live");
+            let map = target(&cluster, "", "ConfigMap", Some("demo"), &name);
+            let object = |data: Value, labels: Value| json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "demo", "labels": labels}, "data": data});
+            let mut first = object(json!({"a": "1", "b": "1"}), json!({"old": "1"}));
+            if made_by_kubectl {
+                first["metadata"]["annotations"] = json!({"kubectl.kubernetes.io/last-applied-configuration": first.to_string()});
+                let maps = watch::api(&cluster.client, &map.api, Some("demo"));
+                let params = PostParams { field_manager: Some("kubectl-client-side-apply".into()), ..Default::default() };
+                maps.create(&params, &serde_json::from_value(first.clone()).unwrap()).await.unwrap();
+            } else {
+                let new = text(&cluster, first.clone()).await;
+                assert_eq!((new.plan().await.unwrap().before, map.get().await.is_err()), (Value::Null, true));
+                new.create().await.unwrap();
+                assert!(matches!(new.create().await, Err(Error::Conflict(_))));
+            }
+            // Somebody else adds a key and changes one of ours.
+            let maps = watch::api(&cluster.client, &map.api, Some("demo"));
+            let params = PatchParams { field_manager: Some("other".into()), ..Default::default() };
+            maps.patch(&name, &params, &Patch::Merge(json!({"data": {"b": "2", "c": "2"}}))).await.unwrap();
+
+            let new = text(&cluster, object(json!({"a": "3", "b": "3"}), json!({}))).await;
+            let plan = new.plan().await.unwrap();
+            assert_eq!(plan.before["data"], json!({"a": "1", "b": "2", "c": "2"}));
+            assert_eq!(plan.after["data"], json!({"a": "3", "b": "3", "c": "2"}));
+            assert!(matches!(&plan.taken[..], [one] if one.starts_with("data.b ") && one.contains("other")), "{:?}", plan.taken);
+            assert_eq!((&plan.before["metadata"]["labels"], &plan.after["metadata"]["labels"], &plan.removed), (&json!({"old": "1"}), &json!({}), &vec![]));
+            assert_eq!(map.get().await.unwrap(), plan.before);
+
+            assert!(matches!(new.apply(Some("other")).await, Err(Error::Conflict(_))));
+            new.apply(plan.before["metadata"]["uid"].as_str()).await.unwrap();
+            let now = map.get().await.unwrap();
+            assert_eq!((&now["data"], &now["metadata"]["labels"]), (&plan.after["data"], &Value::Null));
+            let last = now["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"].as_str();
+            assert_eq!(last.map(|text| serde_json::from_str::<Value>(text).unwrap()["data"]["a"].clone()), made_by_kubectl.then(|| "3".into()));
+
+            // The same text again changes nothing.
+            let plan = new.plan().await.unwrap();
+            assert_eq!((&plan.taken, &plan.removed, &plan.after["data"]), (&vec![], &vec![], &now["data"]));
+
+            let mut wrong = object(json!({"a": "3"}), json!({}));
+            wrong["dataa"] = json!({});
+            let wrong = text(&cluster, wrong).await;
+            assert!(wrong.plan().await.unwrap_err().to_string().contains("dataa"));
+            assert!(wrong.apply(now["metadata"]["uid"].as_str()).await.unwrap_err().to_string().contains("dataa"));
+            map.delete(Delete::Normal).await.unwrap();
+            assert!(matches!(new.apply(Some("x")).await, Err(Error::Gone(_))));
+        }
+        // The editor shows a save before it makes it, and a field that the server does not know is an error.
+        let name = unique_name("live");
+        let map = target(&cluster, "", "ConfigMap", Some("demo"), &name);
+        map.create(json!({"data": {"a": "1"}})).await.unwrap();
+        let first = map.get().await.unwrap();
+        let changed = |field: &str| {
+            let mut now = first.clone();
+            now[field] = json!({"a": "2"});
+            edit::changes(&first, &now).unwrap().unwrap()
+        };
+        let (before, after) = map.preview(&first, &changed("data")).await.unwrap();
+        assert_eq!((&before["data"]["a"], &after["data"]["a"], &map.get().await.unwrap()["data"]["a"]), (&json!("1"), &json!("2"), &json!("1")));
+        for error in [map.preview(&first, &changed("dataa")).await.unwrap_err(), map.save(&first, &changed("dataa")).await.unwrap_err()] {
+            assert!(error.to_string().contains("dataa"), "{error}");
+        }
+        map.save(&first, &changed("data")).await.unwrap();
+        map.delete(Delete::Normal).await.unwrap();
+
+        let find = async |object: Value| apply::Wanted::find(&cluster.client, "demo", object).await;
+        assert!(find(json!({"apiVersion": "v2", "kind": "Pod"})).await.is_err() && find(json!({"kind": "Pod"})).await.is_err());
+        let named = find(json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"generateName": "live-", "uid": "x"}})).await.unwrap().create().await.unwrap();
+        assert!(named["metadata"]["name"].as_str().unwrap().len() > 5 && named["metadata"]["namespace"] == "demo");
+        target(&cluster, "", "ConfigMap", Some("demo"), named["metadata"]["name"].as_str().unwrap()).delete(Delete::Normal).await.unwrap();
+        let class = find(json!({"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass", "metadata": {"name": "x", "namespace": "demo"}, "value": 1})).await.unwrap();
+        assert_eq!((&class.namespace, class.title()), (&None, "PriorityClass x".into()));
+        assert_eq!(class.plan().await.unwrap().after["value"], 1);
+    });
+}
+
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn a_forward_of_a_service_goes_on_with_a_new_pod() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let name = unique_name("live");
+        let labels = json!({"app": name});
+        let script = "while true; do printf \"HTTP/1.0 200 OK\\r\\n\\r\\n$HOSTNAME\" | nc -l -p 8080; done";
+        let mut containers = containers(script);
+        containers[0]["ports"] = json!([{"name": "http", "containerPort": 8080}]);
+        for object in [
+            json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": "demo"},
+                "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels},
+                    "spec": {"terminationGracePeriodSeconds": 0, "containers": containers}}}}),
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": "demo"},
+                "spec": {"selector": labels, "ports": [{"port": 80, "targetPort": "http"}]}}),
+        ] {
+            text(&cluster, object).await.create().await.unwrap();
+        }
+        let deployment = target(&cluster, "apps", "Deployment", Some("demo"), &name);
+        until("start", &deployment, |d| d["status"]["readyReplicas"] == 1).await;
+
+        let wanted = Wanted { namespace: "demo".into(), kind: "Service".into(), name: name.clone(), port: 80, local: 0, addresses: "127.0.0.1".into() };
+        let mut forward = Forward::start(cluster.connection.clone(), wanted).await.unwrap().unwrap();
+        // The name of the pod that answers. A pod that starts or stops gives no answer.
+        let ask = async |port: u16, old: &str| {
+            let start = Instant::now();
+            loop {
+                let mut answer = String::new();
+                if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    _ = stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await;
+                    _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut answer)).await;
+                }
+                if let Some((_, pod)) = answer.split_once("\r\n\r\n").filter(|(_, pod)| pod.starts_with(&name) && *pod != old) {
+                    return pod.to_owned();
+                }
+                assert!(start.elapsed() < Duration::from_secs(40), "no answer: {answer}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let first = ask(forward.port, "").await;
+        target(&cluster, "", "Pod", Some("demo"), &first).delete(Delete::Force).await.unwrap();
+        assert_ne!(ask(forward.port, &first).await, first);
+        assert!(forward.is_running());
+
+        for (group, kind) in [("apps", "Deployment"), ("", "Service")] {
+            target(&cluster, group, kind, Some("demo"), &name).delete(Delete::Normal).await.unwrap();
+        }
     });
 }
 
@@ -109,18 +292,18 @@ fn a_pod_with_logs_resize_and_forward() {
         let (cluster, cli) = test_cluster().await;
         let name = unique_name("live");
         let script = "for i in 1 2 3; do echo old $i; done; (while true; do echo tick; sleep 1; done) & while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\nhello' | nc -l -p 8080; done";
-        cli.apply(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo", "finalizers": ["example.com/hold"]},
-            "spec": {"containers": containers(script)}})).await.unwrap();
+        text(&cluster, json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo", "finalizers": ["example.com/hold"]},
+            "spec": {"containers": containers(script)}})).await.create().await.unwrap();
         let pod = target(&cluster, "", "Pod", Some("demo"), &name);
         until("start", &pod, |p| p["status"]["containerStatuses"][0]["ready"] == true).await;
 
         let source = Source { pod: name.clone(), container: "main".into() };
         let mut log = logs::follow(cluster.client.clone(), "demo", vec![source.clone()], 500, false);
-        let (mut lines, mut loaded) = (Vec::new(), false);
-        let ticks = |lines: &[logs::Line]| lines.iter().filter(|l| &*l.text == "tick").count();
+        let (mut lines, mut loaded) = (logs::Log::default(), false);
+        let ticks = |lines: &logs::Log| lines.iter().filter(|l| &*l.text == "tick").count();
         while !loaded || ticks(&lines) < 4 {
             match tokio::time::timeout(Duration::from_secs(20), log.updates.next()).await.unwrap().unwrap() {
-                logs::Update::Lines(new) => drop(logs::merge(&mut lines, new)),
+                logs::Update::Lines(new) => _ = lines.merge(new),
                 logs::Update::Loaded => loaded = true,
                 logs::Update::Failed(_, text) => panic!("{text}"),
             }
@@ -156,7 +339,8 @@ fn a_pod_with_logs_resize_and_forward() {
         let error = pod.save(&second, &edit::changes(&second, &now).unwrap().unwrap()).await.unwrap_err().to_string();
         assert!(error.contains("cannot be removed"), "{error}");
 
-        let mut forward = Forward::start(&cli, "demo", &format!("pod/{name}"), "8080", 0, "127.0.0.1").await.unwrap();
+        let wanted = |local| Wanted { namespace: "demo".into(), kind: "Pod".into(), name: name.clone(), port: 8080, local, addresses: "127.0.0.1".into() };
+        let mut forward = Forward::start(cluster.connection.clone(), wanted(0)).await.unwrap().unwrap();
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", forward.port)).await.unwrap();
         stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
         let mut answer = vec![0; 200];
@@ -164,8 +348,10 @@ fn a_pod_with_logs_resize_and_forward() {
         assert!(String::from_utf8_lossy(&answer[..n]).starts_with("HTTP/1.0 200"), "{answer:?}");
         assert!(forward.is_running());
         let port = forward.port;
-        let busy = Forward::start(&cli, "demo", &format!("pod/{name}"), "8080", port, "127.0.0.1").await;
+        let busy = Forward::start(cluster.connection.clone(), wanted(port)).await;
         assert!(busy.is_err_and(|e| e.to_string().contains("unable to")));
+        let mut old = Forward::with_kubectl(&cli, &wanted(0)).await.unwrap();
+        assert!(old.is_running() && old.is_kubectl());
         drop(forward);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
@@ -185,8 +371,8 @@ fn a_debug_container_stops_and_the_app_goes_on() {
     RUNTIME.block_on(async {
         let (cluster, cli) = test_cluster().await;
         let name = unique_name("live");
-        cli.apply(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo"},
-            "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("trap 'exit 1' HUP; while true; do sleep 1; done")}})).await.unwrap();
+        text(&cluster, json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo"},
+            "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("trap 'exit 1' HUP; while true; do sleep 1; done")}})).await.create().await.unwrap();
         let pod = target(&cluster, "", "Pod", Some("demo"), &name);
         until("start", &pod, |p| p["status"]["containerStatuses"][0]["ready"] == true).await;
         let debug = Debug { name: unique_name("debugger"), image: "docker.io/library/busybox:1.37".into(), target: "main".into(), ..Debug::default() };
@@ -206,10 +392,10 @@ fn a_debug_container_stops_and_the_app_goes_on() {
 #[ignore = "changes the kind cluster rens-test"]
 fn cron_job_and_node() {
     RUNTIME.block_on(async {
-        let (cluster, cli) = test_cluster().await;
+        let (cluster, _) = test_cluster().await;
         let name = unique_name("live");
-        cli.apply(json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": name, "namespace": "demo"}, "spec": {"schedule": "0 0 1 1 *",
-            "jobTemplate": {"spec": {"template": {"spec": {"restartPolicy": "Never", "containers": containers("true")}}}}}})).await.unwrap();
+        text(&cluster, json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": name, "namespace": "demo"}, "spec": {"schedule": "0 0 1 1 *",
+            "jobTemplate": {"spec": {"template": {"spec": {"restartPolicy": "Never", "containers": containers("true")}}}}}})).await.create().await.unwrap();
         let cron = target(&cluster, "batch", "CronJob", Some("demo"), &name);
         cron.suspend(true).await.unwrap();
         assert_eq!(cron.get().await.unwrap()["spec"]["suspend"], true);
@@ -239,11 +425,11 @@ fn cron_job_and_node() {
 /// The last revision of a release, when it is as `test` wants it.
 async fn release(cluster: &Cluster, name: &str, test: impl Fn(&Release) -> bool) -> Option<Arc<Release>> {
     let query = Query { labels: helm::RELEASES.into(), page: 25, ..Query::default() };
-    let mut list = watch::follow(cluster.client.clone(), cluster.kind("", "Secret").unwrap().clone(), query, |object| Release::read("Secret", object));
+    let mut list = cluster.follow(cluster.kind("", "Secret").unwrap().clone(), query, |object| Release::read("Secret", object));
     let mut items = Items::default();
     let wait = async {
         loop {
-            items.apply(list.updates.next().await.unwrap()).unwrap();
+            items.apply(list.next().await).unwrap();
             if let Some(release) = helm::latest(items.iter()).into_iter().find(|r| &*r.name == name && test(r)) {
                 return release;
             }
@@ -381,8 +567,8 @@ fn streams_go_on_after_a_lost_connection() {
         until("the pod runs", &pod, |p| p["status"]["phase"] == "Running").await;
         let source = Source { pod: name.clone(), container: "a".into() };
         let mut log = logs::follow(cluster.client.clone(), "default", vec![source], 100, false);
-        let mut rows = watch::list(cluster.client.clone(), cluster.kind("", "ConfigMap").unwrap().clone(), Query { namespaces: vec!["default".into()], ..Query::default() });
-        assert!(matches!(rows.updates.next().await, Some(watch::Update::Reset(..))));
+        let mut rows = cluster.list(cluster.kind("", "ConfigMap").unwrap().clone(), Query { namespaces: vec!["default".into()], ..Query::default() });
+        while !matches!(rows.next().await, watch::Update::Reset(..)) {}
         let mut numbers: Vec<u32> = Vec::new();
         let mut read = async |least: usize| {
             while numbers.len() < least {
@@ -406,7 +592,7 @@ fn streams_go_on_after_a_lost_connection() {
 
         let found = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                match rows.updates.next().await.unwrap() {
+                match rows.next().await {
                     watch::Update::Change(rows, _) | watch::Update::Reset(_, rows) if rows.iter().any(|r| *r.name == *name) => return,
                     watch::Update::Failed(_, error) => panic!("{error}"),
                     _ => {}

@@ -187,13 +187,40 @@ impl Command {
     }
 }
 
-/// The places of the commands for the text. One with exactly this other name comes first.
+/// Whether the letters of `text` are in `title`, each one behind the last or at the start of a word: `ns` and `netp` fit "Network Policies".
+fn has_letters(title: &str, text: &str) -> bool {
+    let text: Vec<_> = text.chars().filter(|c| *c != ' ').collect();
+    // How many letters are found: with the last one just before this place, and in any way.
+    let (mut open, mut any) = (vec![false; text.len() + 1], vec![false; text.len() + 1]);
+    any[0] = true;
+    let mut was_letter = false;
+    for letter in title.chars() {
+        let mut next = vec![false; text.len() + 1];
+        for (n, wanted) in text.iter().enumerate() {
+            next[n + 1] = *wanted == letter && (open[n] || any[n] && !was_letter);
+        }
+        any.iter_mut().zip(&next).for_each(|(any, next)| *any |= next);
+        (open, was_letter) = (next, letter.is_alphanumeric());
+    }
+    any[text.len()]
+}
+
+/// The places of the commands for the text. One with exactly this other name comes first, and one with only the letters of the text comes last.
 fn matching(commands: &[Command], text: &str) -> Vec<usize> {
     let text = text.trim().to_lowercase();
-    let fits = |c: &Command| c.title.to_lowercase().contains(&text) || c.aliases.iter().any(|a| a.starts_with(&text));
-    let mut found: Vec<_> = commands.iter().enumerate().filter(|(_, c)| fits(c)).collect();
-    found.sort_by_key(|(_, c)| !c.aliases.contains(&text));
-    found.into_iter().map(|(ix, _)| ix).collect()
+    let rank = |c: &Command| {
+        let title = c.title.to_lowercase();
+        if c.aliases.contains(&text) {
+            Some(0)
+        } else if title.contains(&text) || c.aliases.iter().any(|a| a.starts_with(&text)) {
+            Some(1)
+        } else {
+            has_letters(&title, &text).then_some(2)
+        }
+    };
+    let mut found: Vec<_> = commands.iter().enumerate().filter_map(|(ix, c)| Some((rank(c)?, ix))).collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, ix)| ix).collect()
 }
 
 /// The open palette, its hint and the element that had the focus before.
@@ -336,5 +363,11 @@ mod tests {
         assert_eq!(matching(&all, " PO "), [2, 3]);
         assert_eq!(matching(&all, "ods"), [2]);
         assert!(matching(&all, "x").is_empty());
+        let all = [command("Network: Network Policies", &[]), command("Config: Pod Disruption Budgets", &[]), command("Network: Endpoints", &["np"])];
+        assert_eq!(matching(&all, "np"), [2, 0]);
+        assert_eq!(matching(&all, "net pol"), [0]);
+        assert_eq!(matching(&all, "poddis"), [1]);
+        // A letter in the middle of a word is not enough.
+        assert!(matching(&all, "ntp").is_empty());
     }
 }

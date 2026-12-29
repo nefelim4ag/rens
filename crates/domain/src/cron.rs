@@ -1,4 +1,4 @@
-//! The schedule of a CronJob in words.
+//! The schedule of a `CronJob` in words.
 
 /// The values from the first to the last one, with a step. `is_star` when the text has `*` instead of values.
 #[derive(Clone, Copy)]

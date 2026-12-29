@@ -24,8 +24,12 @@ gh pr create --base develop --fill
 
 - Read the cluster only through the [`kube`](https://kube.rs) library: lists, details, events,
   logs, metrics and permissions. A user without `kubectl` must see everything.
-- Use `kubectl` only for `apply`, `attach`, `create`, `debug`, `drain`, `exec` and `port-forward`.
+- Use `kubectl` only for `attach`, `debug`, `drain`, `exec` and `port-forward`.
   The list is `VERBS` in `crates/core/src/cli.rs`. Debug builds and tests stop on any other command.
+- A port-forward goes through `kube` (`crates/core/src/forward.rs`). It uses `kubectl` only when the role
+  of the user does not have the verb `get` for `pods/portforward`.
+- New objects from a text and the server-side apply go through `kube` (`crates/core/src/apply.rs`).
+  The user sees the changes of an existing object before Rens applies them.
 - Other changes also go through `kube`, for example a save in the editor, a deletion or a scale.
   A deletion names the `uid` of the object, and a save in the editor names its version.
   So Rens does not delete or overwrite the work of somebody else.

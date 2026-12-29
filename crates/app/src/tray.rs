@@ -1,4 +1,4 @@
-//! The icon in the menu bar of macOS. GPUI has no API for it, so this file calls AppKit.
+//! The icon in the menu bar of macOS. GPUI has no API for it, so this file calls `AppKit`.
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;

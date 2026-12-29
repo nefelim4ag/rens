@@ -16,9 +16,8 @@ use tokio::time::Instant;
 use crate::json::Json;
 use crate::watch::{Subscription, subscribe};
 use crate::{Error, Result, cluster::timed};
+pub use rens_domain::log::{Line, Log, MAX_LINES};
 
-/// Freelens keeps as many lines in a tab.
-pub const MAX_LINES: usize = 100_000;
 /// The first request asks for these, and "load more" for as many again.
 pub const PAGE: i64 = 500;
 /// The rest of a longer line is not on the screen.
@@ -28,24 +27,9 @@ const BATCH: Duration = Duration::from_millis(100);
 const LOAD: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Line {
-    pub time: Timestamp,
-    /// Index in the list of sources.
-    pub source: u16,
-    pub text: Box<str>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     pub pod: String,
     pub container: String,
-}
-
-impl Line {
-    /// The time as the log shows it, in the time zone of this computer.
-    pub fn stamp(&self) -> String {
-        self.time.to_zoned(crate::format::zone()).strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string()
-    }
 }
 
 /// `web-2026-01-02T03-04-05-678Z.log`
@@ -251,21 +235,6 @@ fn split(line: &str) -> Option<(Timestamp, &str)> {
     Some((time.parse().ok()?, text))
 }
 
-/// Puts new lines in their place by time and keeps the newest ones. Returns how many old lines went away at the top.
-pub fn merge(lines: &mut Vec<Line>, mut new: Vec<Line>) -> usize {
-    new.sort_by_key(|l| l.time);
-    let Some(first) = new.first() else { return 0 };
-    let start = lines.partition_point(|l| l.time <= first.time);
-    let sorted = start == lines.len();
-    lines.append(&mut new);
-    if !sorted && let Some(tail) = lines.get_mut(start..) {
-        tail.sort_by_key(|l| l.time);
-    }
-    let extra = lines.len().saturating_sub(MAX_LINES);
-    lines.drain(..extra);
-    extra
-}
-
 /// Writes the whole log of each source to a file. The text of several pods is tagged with the pod.
 /// After an error the file at `path` is as it was before.
 pub async fn save(client: Client, namespace: &str, sources: &[Source], previous: bool, timestamps: bool, path: &Path) -> Result<()> {
@@ -325,21 +294,6 @@ pub fn default_container<'a>(pod: &serde_json::Value, names: &[&'a str]) -> Opti
 mod tests {
     use super::*;
 
-    fn line(second: i64, text: &str) -> Line {
-        Line { time: Timestamp::from_second(second).unwrap(), source: 0, text: text.into() }
-    }
-
-    #[test]
-    fn lines_go_to_their_time() {
-        let mut lines = Vec::new();
-        merge(&mut lines, vec![line(3, "c"), line(1, "a")]);
-        merge(&mut lines, vec![line(2, "b"), line(3, "d"), line(4, "e")]);
-        merge(&mut lines, vec![]);
-        assert_eq!(lines.iter().map(|l| &*l.text).collect::<String>(), "abcde");
-        let gone = merge(&mut lines, (5..5 + MAX_LINES as i64).map(|i| line(i, "x")).collect());
-        assert_eq!((gone, lines.len(), lines[0].time.as_second()), (5, MAX_LINES, 5));
-    }
-
     #[test]
     fn lines_of_a_stream() {
         futures::executor::block_on(async {
@@ -366,6 +320,7 @@ mod tests {
         assert_eq!(default_container(&pod, &[]), None);
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "a part of a stream is a result")]
     fn log_line(i: usize) -> kube::Result<String> {
         Ok(format!("2026-01-01T00:00:{:02}.{:03}Z line {i}\n", i / 1000, i % 1000))
     }

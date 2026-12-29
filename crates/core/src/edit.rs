@@ -32,6 +32,65 @@ pub fn parse_all(yaml: &str) -> Result<Vec<Value>> {
     Ok(documents)
 }
 
+/// The objects of a text, with the items of each list as objects of their own.
+pub fn objects(yaml: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for mut object in parse_all(yaml)? {
+        match object.get_mut("items").map(Value::take) {
+            Some(Value::Array(items)) if object.str("/kind").ends_with("List") => {
+                if items.iter().any(|item| !item.is_object()) {
+                    return Err(Error::Invalid("an item of the list is not an object".into()));
+                }
+                out.extend(items);
+            }
+            Some(items) => {
+                object["items"] = items;
+                out.push(object);
+            }
+            None => out.push(object),
+        }
+    }
+    Ok(out)
+}
+
+/// The lines that differ, with `+` or `-`, and a few lines around them. A `~` stands for lines that are left out.
+/// `Null` is an object that does not exist.
+pub fn difference(before: &Value, after: &Value) -> Result<Vec<(char, String)>> {
+    let read = |object: &Value| {
+        if object.is_null() {
+            return Ok(String::new());
+        }
+        let mut object = without_managed_fields(object.clone());
+        // Each change has new ones.
+        if let Some(meta) = object.get_mut("metadata").and_then(Value::as_object_mut) {
+            ["resourceVersion", "generation"].iter().for_each(|field| _ = meta.shift_remove(*field));
+            // A copy of the whole object in one line.
+            if let Some(annotations) = meta.get_mut("annotations").and_then(Value::as_object_mut) {
+                annotations.shift_remove("kubectl.kubernetes.io/last-applied-configuration");
+            }
+        }
+        // The server can answer with another order of the fields.
+        text(&object, true)
+    };
+    let (before, after) = (read(before)?, read(after)?);
+    let lines = similar::TextDiff::from_lines(&before, &after);
+    let mut out = Vec::new();
+    for group in lines.grouped_ops(3) {
+        if !out.is_empty() {
+            out.push(('~', String::new()));
+        }
+        for change in group.iter().flat_map(|op| lines.iter_changes(op)) {
+            let sign = match change.tag() {
+                similar::ChangeTag::Equal => ' ',
+                similar::ChangeTag::Insert => '+',
+                similar::ChangeTag::Delete => '-',
+            };
+            out.push((sign, change.value().trim_end_matches('\n').to_owned()));
+        }
+    }
+    Ok(out)
+}
+
 pub fn text(object: &Value, sorted: bool) -> Result<String> {
     let mut object = object.clone();
     if sorted {
@@ -198,7 +257,8 @@ fn is_one_choice(place: &[String], first: Option<&Value>, now: &Value, current: 
     let is_item_of = |lists: &[&str]| place.iter().rev().nth(1).is_some_and(|list| lists.contains(&list.as_str()));
     // Labels, annotations and data have independent keys, also when both people add the first one.
     let is_texts = |v: &Value| v.as_object().is_some_and(|v| v.values().all(Value::is_string));
-    let is_new = first.is_none() && !now.is_array() && !(is_texts(now) && is_texts(current));
+    let are_texts = [now, current].into_iter().all(is_texts);
+    let is_new = first.is_none() && !now.is_array() && !are_texts;
     place.last().is_some_and(|last| CHOICES.contains(&last.as_str())) || is_item_of(&["env", "volumes"]) || is_new || first.is_none() && is_item_of(LISTS)
 }
 
@@ -622,6 +682,24 @@ mod tests {
         assert_eq!(conflicts(&two("1", "1"), &two("1", "2"), &save), [["spec", "containers"]]);
         now["spec"]["containers"][0]["image"] = "x:2".into();
         assert!(changes(&first, &now).unwrap_err().to_string().contains("resize subresource"));
+    }
+
+    #[test]
+    fn a_list_is_many_objects() {
+        let list = "kind: List\nitems:\n- kind: A\n- kind: B\n---\nkind: C\nitems: [1]\n";
+        assert_eq!(objects(list).unwrap(), [json!({"kind": "A"}), json!({"kind": "B"}), json!({"kind": "C", "items": [1]})]);
+        assert!(objects("kind: List\nitems: [1]").is_err());
+        assert_eq!(objects("kind: List\nitems: 1").unwrap(), [json!({"kind": "List", "items": 1})]);
+    }
+
+    #[test]
+    fn a_difference_has_only_what_changed() {
+        let object = |image: &str, version: &str| json!({"metadata": {"resourceVersion": version, "generation": 1, "managedFields": [version], "name": "p"}, "a": [1, 2, 3, 4, 5, 6], "image": image, "z": [1, 2, 3, 4, 5, 6, 7]});
+        assert!(difference(&object("x", "1"), &object("x", "2")).unwrap().is_empty());
+        let lines = difference(&object("x", "1"), &object("v2", "2")).unwrap();
+        let changed: Vec<_> = lines.iter().filter(|(sign, _)| *sign != ' ').map(|(sign, text)| format!("{sign}{text}")).collect();
+        assert_eq!((changed, lines.len()), (vec!["-image: x".to_owned(), "+image: v2".into()], 8));
+        assert!(difference(&Value::Null, &object("x", "1")).unwrap().iter().all(|(sign, _)| *sign == '+'));
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub fn printer_column(object: &Value, path: &str) -> String {
     }
 }
 
-/// kubectl allows `.a\.b/c`, which standard JSONPath writes as `['a.b/c']`.
+/// kubectl allows `.a\.b/c`, which standard `JSONPath` writes as `['a.b/c']`.
 fn standard_path(path: &str) -> String {
     let path = path.trim().trim_start_matches('{').trim_end_matches('}').trim_start_matches('$');
     let mut out = String::from("$");

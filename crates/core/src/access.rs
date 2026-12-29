@@ -12,7 +12,7 @@ use kube::{Api, Client};
 use tokio::time::Instant;
 
 use crate::Result;
-use crate::cluster::{BUILT_IN, optional, timed};
+use crate::cluster::{optional, timed};
 
 /// How many requests run at the same time.
 const AT_ONCE: usize = 16;
@@ -20,6 +20,10 @@ const AT_ONCE: usize = 16;
 /// The most questions about single kinds, and the time for all of them. The user waits for this.
 const QUESTIONS: usize = 1000;
 const TIME: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// The kinds that most roles in a namespace allow. The questions about them come first.
+/// The right to list one of them in the whole cluster opens all namespaces. The right to another kind, such as the events, does not.
+const MAIN: [(&str, &str); 5] = [("", "pods"), ("apps", "deployments"), ("", "configmaps"), ("", "services"), ("", "secrets")];
 
 /// The group and the plural name of a kind.
 type Name = (String, String);
@@ -40,7 +44,7 @@ struct Known {
     lists: HashMap<Name, Place>,
     /// The kinds of which the user may read single objects.
     gets: HashSet<Name>,
-    /// The namespaces with something to see. `None` when a kind can be read in all of them.
+    /// The namespaces where the role allows something. `None` when it allows a main kind in all of them.
     shown: Option<BTreeSet<String>>,
 }
 
@@ -130,36 +134,51 @@ impl Access {
         let mut seen = HashSet::new();
         kinds.retain(|(kind, _)| seen.insert(kind.clone()));
         let gets = kinds.iter().filter(|(kind, _)| by_namespace.iter().any(|(_, rules)| rules.allow("get", kind))).map(|(kind, _)| kind.clone()).collect();
+        let is_main = |kind: &Name| MAIN.contains(&(kind.0.as_str(), kind.1.as_str()));
+        kinds.sort_by_key(|(kind, _)| !is_main(kind));
         let is_possible = |kind: &Name| by_namespace.iter().all(|(_, rules)| !rules.complete || rules.allow("list", kind));
-        let whole = kinds.iter().filter(|(kind, _)| is_possible(kind)).map(|(kind, _)| (kind.clone(), None)).collect();
-        let whole = answers(client, whole, end, strict).await?;
+        let of_cluster = |main: bool| kinds.iter().filter(|(kind, _)| is_main(kind) == main && is_possible(kind)).map(|(kind, _)| (kind.clone(), None)).collect();
+        let is_open = |rules: &Rules, kind: &Name| !rules.complete && !rules.allow("list", kind);
+        // The main kinds tell which namespaces are important, so the time goes to them first.
+        let mut whole = answers(client, of_cluster(true), end, strict).await?;
+        let refused = kinds.iter().filter(|(kind, _)| is_main(kind) && whole.get(&(kind.clone(), None)) == Some(&false));
+        let first = refused.flat_map(|(kind, _)| by_namespace.iter().filter(|(_, rules)| is_open(rules, kind)).map(|(n, _)| (kind.clone(), Some(n.clone())))).collect();
+        let mut single = answers(client, first, end, strict).await?;
+        whole.extend(answers(client, of_cluster(false), end, strict).await?);
         // `None` here: the server did not tell, so the list itself will.
         let everywhere = |kind: &Name| if is_possible(kind) { whole.get(&(kind.clone(), None)).copied() } else { Some(false) };
 
-        let is_open = |rules: &Rules, kind: &Name| !rules.complete && !rules.allow("list", kind);
-        let parts = kinds.iter().filter(|(kind, namespaced)| *namespaced && everywhere(kind) == Some(false));
-        let single = parts.flat_map(|(kind, _)| by_namespace.iter().filter(|(_, rules)| is_open(rules, kind)).map(|(n, _)| (kind.clone(), Some(n.clone())))).collect();
-        let single = answers(client, single, end, strict).await?;
+        // A namespace that refuses the main kinds comes last.
+        let mut order: Vec<_> = by_namespace.iter().collect();
+        order.sort_by_key(|(n, rules)| {
+            !kinds.iter().filter(|(kind, _)| is_main(kind)).any(|(kind, _)| rules.allow("list", kind) || single.get(&(kind.clone(), Some(n.clone()))) == Some(&true))
+        });
+        let rest: Vec<_> = kinds.iter().filter(|(kind, namespaced)| *namespaced && !is_main(kind) && everywhere(kind) == Some(false)).map(|(kind, _)| kind).collect();
+        let parts = order.iter().flat_map(|(n, rules)| rest.iter().filter(|kind| is_open(rules, kind)).map(|kind| ((*kind).clone(), Some(n.clone())))).collect();
+        single.extend(answers(client, parts, end, strict).await?);
+
+        // What the role allows in the whole cluster, or perhaps there, says nothing about one namespace.
+        let own: Vec<_> = kinds.iter().filter(|(kind, namespaced)| *namespaced && (everywhere(kind) == Some(false) || is_main(kind) && everywhere(kind).is_none())).map(|(kind, _)| kind).collect();
+        let is_shown = |namespace: &String, rules: &Rules| {
+            let mut told = own.iter().filter_map(|kind| single.get(&((*kind).clone(), Some(namespace.clone()))));
+            // Without any answer perhaps the server is only slow.
+            own.iter().any(|kind| rules.allow("list", kind)) || !rules.complete && (told.clone().next().is_none() || told.any(|yes| *yes))
+        };
+        let shown: BTreeSet<_> = by_namespace.iter().filter(|(n, rules)| is_shown(n, rules)).map(|(n, _)| n.clone()).collect();
+        let is_wide = |all: bool| kinds.iter().any(|(kind, namespaced)| *namespaced && (all || is_main(kind)) && everywhere(kind) == Some(true));
+        let shown = Some(shown).filter(|shown| !is_wide(shown.is_empty()));
 
         let mut lists = HashMap::new();
         for (kind, namespaced) in &kinds {
             let place = match everywhere(kind) {
                 Some(true) | None => Place::Everywhere,
                 Some(false) if !namespaced => continue,
-                Some(false) => Place::In(by_namespace.iter().filter(|(n, rules)| rules.allow("list", kind) || is_open(rules, kind) && single.get(&(kind.clone(), Some(n.clone()))) != Some(&false)).map(|(n, _)| n.clone()).collect()),
+                Some(false) => Place::In(by_namespace.iter().filter(|(n, rules)| rules.allow("list", kind) || is_open(rules, kind) && single.get(&(kind.clone(), Some(n.clone()))).copied().unwrap_or(shown.as_ref().is_none_or(|shown| shown.contains(n)))).map(|(n, _)| n.clone()).collect()),
             };
             if place != Place::In(BTreeSet::new()) {
                 lists.insert(kind.clone(), place);
             }
         }
-        let all_shown = kinds.iter().any(|(kind, namespaced)| *namespaced && everywhere(kind) == Some(true));
-        // A usual kind without an answer keeps its namespace. There can be hundreds of custom kinds, so only a clear yes counts for them.
-        let is_shown = |namespace: &String, rules: &Rules| {
-            kinds.iter().filter(|(_, namespaced)| *namespaced).any(|(kind, _)| {
-                rules.allow("list", kind) || !rules.complete && single.get(&(kind.clone(), Some(namespace.clone()))).copied().unwrap_or(BUILT_IN.contains(&&*kind.0))
-            })
-        };
-        let shown = (!all_shown).then(|| by_namespace.iter().filter(|(n, rules)| is_shown(n, rules)).map(|(n, _)| n.clone()).collect());
         Ok(Self(Some(Known { lists, gets, shown })))
     }
 
@@ -186,6 +205,8 @@ impl Access {
     pub(crate) fn narrow(&self, api: &ApiResource, selected: &[String]) -> Option<Vec<String>> {
         let Some(known) = &self.0 else { return Some(selected.to_vec()) };
         match known.lists.get(&name(api))? {
+            // The filter does not show the other namespaces, so their objects stay out too.
+            Place::Everywhere if selected.is_empty() && known.shown.is_some() => Some(known.shown.iter().flatten().cloned().collect()).filter(|names: &Vec<_>| !names.is_empty()),
             Place::Everywhere => Some(selected.to_vec()),
             Place::In(names) if selected.is_empty() => Some(names.iter().cloned().collect()),
             Place::In(names) => Some(selected.iter().filter(|n| names.contains(*n)).cloned().collect()).filter(|left: &Vec<_>| !left.is_empty()),
@@ -246,7 +267,7 @@ pub(crate) mod tests {
     }
 
     fn load(client: &Client, namespaces: &[&str]) -> Access {
-        let kinds: Vec<_> = ["Pod", "Secret", "Node", "ConfigMap"].iter().map(|kind| KINDS.iter().find(|k| k.api.kind == **kind).unwrap()).map(|k| (k.api.clone(), k.namespaced)).collect();
+        let kinds: Vec<_> = ["Pod", "Secret", "Node", "ConfigMap", "Event"].iter().map(|kind| KINDS.iter().find(|k| k.api.kind == **kind).unwrap()).map(|k| (k.api.clone(), k.namespaced)).collect();
         let namespaces: Vec<_> = namespaces.iter().map(|n| (*n).to_owned()).collect();
         RUNTIME.block_on(Access::load(client, &namespaces, &kinds, false)).unwrap()
     }
@@ -312,12 +333,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_kind_without_an_answer_keeps_its_namespace() {
-        // A clear no for all kinds but one.
-        let (client, _) = server(|_| told(&[], true), |_, resource, namespace| (resource != "configmaps" || namespace.is_empty()).then_some(false));
-        let access = load(&client, &["a"]);
-        assert!(access.shows("a") && !access.may_list(&api("Pod")));
+    fn a_kind_without_an_answer_shows_only_in_the_namespaces_of_the_user() {
+        // The pods only in `a`, and never an answer about the config maps in a namespace.
+        let (client, _) = server(|_| told(&[], true), |_, resource, namespace| (resource != "configmaps" || namespace.is_empty()).then_some((resource, namespace) == ("pods", "a")));
+        let access = load(&client, &["a", "b"]);
+        assert!(access.shows("a") && !access.shows("b"));
         assert_eq!(places(&access, "ConfigMap", &[]), Some(vec!["a".into()]));
+    }
+
+    #[test]
+    fn a_small_right_in_the_whole_cluster_opens_no_namespace() {
+        let events = || rule(&["events"], &["list"]);
+        let rules = move |namespace: &str| if namespace == "a" { told(&[events(), rule(&["pods"], &["list"])], false) } else { told(&[events()], false) };
+        let (client, _) = server(rules, |_, resource, namespace| Some(resource == "events" && namespace.is_empty()));
+        let access = load(&client, &["a", "b"]);
+        assert!(access.shows("a") && !access.shows("b") && access.may_list(&api("Event")));
+        assert_eq!(places(&access, "Event", &[]), Some(vec!["a".into()]));
+        // Without a namespace of its own the user would see nothing.
+        let access = load(&client, &["b", "c"]);
+        assert!(access.shows("b") && access.shows("c"));
+        assert_eq!(places(&access, "Event", &[]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn each_kind_stays_in_the_namespaces_of_the_user() {
+        // The role allows all kinds but the main ones in the whole cluster, for example the jobs and the cron jobs. The pods are only in `a`.
+        let is_main = |resource: &str| MAIN.iter().any(|(_, plural)| *plural == resource);
+        for incomplete in [false, true] {
+            let others: Vec<_> = KINDS.iter().map(|k| &*k.api.plural).filter(|plural| !is_main(plural)).collect();
+            let others = rule(&others, &["list"]);
+            let rules = move |namespace: &str| if namespace == "a" { told(&[others.clone(), rule(&["pods"], &["list"])], incomplete) } else { told(std::slice::from_ref(&others), incomplete) };
+            let (client, _) = server(rules, move |_, resource, namespace| Some(resource != "*" && if is_main(resource) { (resource, namespace) == ("pods", "a") } else { true }));
+            let kinds: Vec<_> = KINDS.iter().map(|k| (k.api.clone(), k.namespaced)).collect();
+            let access = RUNTIME.block_on(Access::load(&client, &["a".into(), "b".into()], &kinds, false)).unwrap();
+            assert!(access.shows("a") && !access.shows("b"));
+            for kind in KINDS.iter().filter(|k| k.namespaced) {
+                let wanted = (kind.api.plural == "pods" || !is_main(&kind.api.plural)).then(|| vec!["a".to_owned()]);
+                assert_eq!(access.narrow(&kind.api, &[]), wanted, "{}", kind.api.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn many_namespaces_do_not_hide_the_ones_of_the_user() {
+        // A webhook tells no rules. There are more questions than Rens may ask.
+        let names: Vec<_> = (0..150).map(|n| format!("n{n}")).collect();
+        let (client, _) = server(|_| told(&[], true), |_, resource, namespace| Some(matches!((resource, namespace), ("pods", "n7") | ("secrets", "n149"))));
+        let kinds: Vec<_> = KINDS.iter().map(|k| (k.api.clone(), k.namespaced)).collect();
+        let access = RUNTIME.block_on(Access::load(&client, &names, &kinds, false)).unwrap();
+        assert_eq!(names.iter().filter(|n| access.shows(n)).collect::<Vec<_>>(), ["n7", "n149"]);
+        // No list asks a namespace that is hidden.
+        assert!(KINDS.iter().filter(|k| k.namespaced).all(|k| access.narrow(&k.api, &[]).is_none_or(|names| !names.is_empty() && names.iter().all(|n| access.shows(n)))));
     }
 
     #[test]
@@ -328,6 +394,6 @@ pub(crate) mod tests {
         let access = load(&client, &["a"]);
         assert!(start.elapsed() < TIME + Duration::from_secs(2));
         assert!(access.may_list(&api("Node")) && access.may_list(&api("Secret")) && access.shows("a"));
-        assert_eq!(places(&access, "Pod", &[]), Some(Vec::new()));
+        assert_eq!(places(&access, "Pod", &[]), Some(vec!["a".into()]));
     }
 }

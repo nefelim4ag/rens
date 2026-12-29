@@ -28,6 +28,8 @@ pub enum Update<T = Row> {
     Change(Vec<Arc<T>>, Vec<Arc<str>>),
     /// All namespaces of the query have sent their first rows.
     Complete,
+    /// The user may not watch, so the list is read again and again.
+    Polled,
     /// The list of one namespace, or of the whole cluster. The watcher tries again by itself.
     Failed(Option<Arc<str>>, String),
 }
@@ -39,8 +41,19 @@ impl<T> Clone for Update<T> {
             Self::Reset(scope, rows) => Self::Reset(scope.clone(), rows.clone()),
             Self::Change(rows, deleted) => Self::Change(rows.clone(), deleted.clone()),
             Self::Complete => Self::Complete,
+            Self::Polled => Self::Polled,
             Self::Failed(scope, text) => Self::Failed(scope.clone(), text.clone()),
         }
+    }
+}
+
+impl<T> Update<T> {
+    /// The same update with only the rows that pass the test.
+    pub fn keep(mut self, test: impl Fn(&T) -> bool) -> Self {
+        if let Self::Reset(_, rows) | Self::Change(rows, _) = &mut self {
+            rows.retain(|row| test(row));
+        }
+        self
     }
 }
 
@@ -61,7 +74,7 @@ impl Errors {
                 }
                 rows.iter().for_each(|row| _ = self.0.remove(&row.namespace().cloned()));
             }
-            Update::Change(..) | Update::Complete => {}
+            Update::Change(..) | Update::Complete | Update::Polled => {}
         }
     }
 
@@ -78,11 +91,12 @@ pub struct Items<T> {
     /// What was reset: namespaces, or the whole cluster.
     scopes: BTreeSet<Option<Arc<str>>>,
     complete: bool,
+    polled: bool,
 }
 
 impl<T> Default for Items<T> {
     fn default() -> Self {
-        Self { rows: HashMap::new(), errors: Errors::default(), scopes: BTreeSet::new(), complete: false }
+        Self { rows: HashMap::new(), errors: Errors::default(), scopes: BTreeSet::new(), complete: false, polled: false }
     }
 }
 
@@ -106,6 +120,10 @@ impl<T: Item> Items<T> {
                 self.complete = true;
                 return Ok(());
             }
+            Update::Polled => {
+                self.polled = true;
+                return Ok(());
+            }
             Update::Failed(_, text) => return Err(text),
         };
         for uid in deleted {
@@ -126,6 +144,7 @@ impl<T: Item> Items<T> {
             out.push(Update::Change(pages, Vec::new()));
         }
         out.extend(self.complete.then_some(Update::Complete));
+        out.extend(self.polled.then_some(Update::Polled));
         out.extend(self.errors.0.iter().map(|(scope, text)| Update::Failed(scope.clone(), text.clone())));
         out
     }

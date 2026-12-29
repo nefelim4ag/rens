@@ -5,15 +5,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
-use k8s_openapi::api::authorization::v1::{ResourceAttributes, SubjectAccessReviewStatus};
+use k8s_openapi::api::authorization::v1::ResourceAttributes;
 use kube::Client;
 use kube::api::ApiResource;
 use serde_json::Value;
 
+use crate::access::may;
 use crate::actions::{Delete, NODE_SHELL_NAMESPACE, Target};
-use crate::cluster::{Cluster, RUNTIME, review};
+use crate::cluster::{Cluster, RUNTIME};
 use crate::helm::Release;
 use crate::json::Json;
+use crate::kinds::Kind;
 use crate::menu::{Action, Item, items};
 
 /// The menu does not wait longer. An answer that comes later is for the next menu.
@@ -137,12 +139,7 @@ async fn ask(client: Client, right: Right) -> Option<bool> {
         name: text(&right.name),
         ..Default::default()
     };
-    match review(&client, attributes).await.ok()?? {
-        SubjectAccessReviewStatus { allowed: true, .. } => Some(true),
-        // An authorizer that failed can be the one that allows it.
-        SubjectAccessReviewStatus { evaluation_error: Some(error), .. } if !error.is_empty() => None,
-        _ => Some(false),
-    }
+    may(&client, attributes).await.ok()?
 }
 
 impl Cluster {
@@ -224,11 +221,26 @@ impl Cluster {
         release_rights(change, release).iter().any(|right| self.rights.is_denied(right))
     }
 
-    /// Marks what the user may not do. Edit stays, because it is also the only place that shows the text of an object.
-    pub fn deny(&self, items: &mut [Item], object: &Value) {
-        for item in items.iter_mut().filter(|item| item.action != Action::Edit) {
-            item.denied = self.is_denied(&item.action, object);
+    /// Removes what the user may not do. Edit stays as a view, because it is also the only place that shows the text of an object.
+    pub fn deny(&self, items: &mut Vec<Item>, object: &Value) {
+        items.retain(|item| item.action == Action::Edit || !self.is_denied(&item.action, object));
+        if self.is_denied(&Action::Edit, object) {
+            items.iter_mut().filter(|item| item.action == Action::Edit).for_each(|item| (item.icon, item.title) = ("visibility", "View YAML"));
         }
+    }
+
+    /// Whether the user may make an object of this kind in the whole cluster or in one of the `namespaces`. Also `true` when the server does not tell in time.
+    pub async fn may_create(&self, kind: &Kind, namespaces: &[String]) -> bool {
+        let new = |namespace: &str| Right { verb: "create", group: kind.api.group.clone(), resource: kind.api.plural.clone(), subresource: "", namespace: namespace.into(), name: String::new() };
+        // shortcut: only the first 100 namespaces count, use the rules of `Access` if a role has more of them.
+        let single = namespaces.iter().filter(|_| kind.namespaced).take(100).map(|n| new(n));
+        for rights in [vec![new("")], single.collect()] {
+            self.ask_all(rights.iter().cloned().collect()).await;
+            if rights.iter().any(|right| !self.rights.is_denied(right)) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -257,7 +269,7 @@ mod tests {
             let new = Cluster { rights: Arc::new(cluster.rights.renewed()), ..cluster.clone() };
             let mut all = items(&map);
             new.deny(&mut all, &map);
-            assert_eq!(all.iter().map(|item| (item.title, item.denied)).collect::<Vec<_>>(), [("Delete", true), ("Edit", false)]);
+            assert_eq!(all.iter().map(|item| item.title).collect::<Vec<_>>(), ["View YAML"]);
             assert!(!new.needs(&map).is_empty() && new.ask_rights(&map).await);
         });
     }
@@ -287,6 +299,11 @@ mod tests {
             assert_eq!((names(&yes), names(&no)), (vec!["a".into(), "b".into(), "mine".into()], vec!["other".into()]));
             // Two namespaces, then the two names of `half`.
             assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+            let maps = cluster.kind("", "ConfigMap").unwrap();
+            assert!(cluster.may_create(maps, &["half".into(), "open".into()]).await && !cluster.may_create(maps, &["half".into()]).await);
+            // A role in a namespace does not make a kind of the cluster.
+            assert!(!cluster.may_create(cluster.kind("", "Namespace").unwrap(), &["open".into()]).await);
 
             // No name slips through because there are too many to ask for.
             let many = (0..150).map(|ix| target("half", &format!("many-{ix}"))).collect();

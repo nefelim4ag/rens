@@ -535,7 +535,7 @@ fn new_objects_and_subjects() {
         let account = target(&cluster, "", "ServiceAccount", Some("demo"), &name);
         account.create(json!({})).await.unwrap();
         assert!(account.create(json!({})).await.is_err());
-        let all = names(&cluster.client, &account.api, &[]).await.unwrap();
+        let all = names(&cluster.client, &account.api, &Query::default()).await.unwrap();
         assert!(all.contains(&(Some("demo".into()), name.clone())));
 
         let binding = target(&cluster, RBAC, "RoleBinding", Some("demo"), &name);

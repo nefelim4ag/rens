@@ -135,6 +135,24 @@ impl Kind {
         })
     }
 
+    /// A custom resource whose CRD the user may not read.
+    pub fn custom_without_crd(api: ApiResource, namespaced: bool) -> Self {
+        let mut columns = vec![col("name", "Name", 1.), col("status", "Status", 0.6), col("age", "Age", 0.4)];
+        if namespaced {
+            columns.insert(1, col("namespace", "Namespace", 1.));
+        }
+        Self {
+            table: format!("crd_{}.{}", api.plural, api.group).into(),
+            title: api.kind.clone().into(),
+            api,
+            namespaced,
+            menu: Menu::Custom,
+            columns: columns.into(),
+            cells: Cells::Built(cells::unknown),
+            search: &[],
+        }
+    }
+
     /// The same kind at the version that a cluster serves.
     pub fn with_api(&self, api: ApiResource) -> Self {
         Self { api, ..self.clone() }

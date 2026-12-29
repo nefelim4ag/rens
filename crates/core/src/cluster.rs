@@ -5,23 +5,22 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use futures::StreamExt;
-use k8s_openapi::api::authorization::v1::{
-    ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec, SelfSubjectRulesReview, SelfSubjectRulesReviewSpec, SubjectAccessReviewStatus,
-};
+use k8s_openapi::api::authorization::v1::ResourceAttributes;
 use k8s_openapi::api::core::v1::Namespace;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 pub use kube::api::ApiResource;
-use kube::api::{DynamicObject, ListParams, PartialObjectMeta, PostParams};
-use kube::discovery::{Discovery, Scope};
+use kube::api::{DynamicObject, ListParams, PartialObjectMeta};
+use kube::discovery::{Discovery, Scope, verbs};
 use kube::{Api, Client, ResourceExt};
 
+use crate::access::{Access, may};
 use crate::connection::Connection;
 use crate::kinds::{KINDS, Kind, Menu};
 use crate::rights::Rights;
 use crate::shared::Watches;
 use crate::shell_env::Env;
 use crate::state::ClusterSettings;
+use crate::watch::Query;
 use crate::{Error, Result};
 
 /// Network work runs here, away from the thread that draws.
@@ -41,7 +40,7 @@ pub struct Cluster {
     pub version: String,
     /// May create anything in `kube-system`.
     pub admin: bool,
-    /// Empty when the user may not list namespaces and did not name any.
+    /// The namespaces with something to see. Empty when Rens does not know any.
     pub namespaces: Vec<String>,
     /// The namespaces come from the settings or the context, not from the cluster.
     pub namespaces_are_fixed: bool,
@@ -51,6 +50,9 @@ pub struct Cluster {
     pub custom: Vec<CustomResource>,
     pub connection: Connection,
     pub watches: Watches,
+    pub(crate) access: Access,
+    /// The kinds that the user may not list, but whose objects can be open one by one.
+    pub(crate) single: Vec<ApiResource>,
     /// `false` when the user does not want such questions.
     pub(crate) asks_rights: bool,
     pub(crate) rights: Arc<Rights>,
@@ -99,24 +101,38 @@ async fn load(client: Client, connection: Connection, watches: Watches, version:
     };
     let all = ListParams::default();
     let crds = Api::<PartialObjectMeta<CustomResourceDefinition>>::all(client.clone());
-    let (admin, (namespaces, namespaces_are_fixed), discovery, crds) = tokio::try_join!(
+    let (admin, (mut namespaces, namespaces_are_fixed), discovery, crds) = tokio::try_join!(
         may_create_all(&client, strict),
         namespaces,
         discover(&client),
         async { optional(timed(crds.list_metadata(&all)).await, strict) },
     )?;
-    let rules = if settings.preferences.skip_namespace_authorization_check {
-        Rules::All
-    } else {
-        Rules::load(&client, &namespaces, strict).await?
-    };
-    let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect()).unwrap_or_default();
-    let (kinds, custom) = visible(&discovery, &rules, &crds);
-    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection, watches, asks_rights: !settings.preferences.skip_namespace_authorization_check, rights: Arc::default() })
+    let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect());
+    let (mut kinds, mut custom) = served(&discovery, crds.as_ref());
+    let asks_rights = !settings.preferences.skip_namespace_authorization_check;
+    let mut access = Access::default();
+    if asks_rights {
+        // Many users who may not list the namespaces have a role in this one.
+        let guess = [context_namespace.to_owned()];
+        let names = if namespaces.is_empty() { &guess[..] } else { &namespaces };
+        let all: Vec<_> = kinds.iter().map(|k| (k.api.clone(), k.namespaced)).chain(custom.iter().map(|c| (c.api.clone(), c.namespaced))).collect();
+        access = Access::load(&client, names, &all, strict).await?;
+        if namespaces.is_empty() && access.is_limited() {
+            namespaces = guess.to_vec();
+        }
+        // The user named these, so they stay.
+        if settings.accessible_namespaces.is_empty() {
+            namespaces.retain(|name| access.shows(name));
+        }
+    }
+    let single = kinds.iter().map(|k| &k.api).chain(custom.iter().map(|c| &c.api)).filter(|api| !access.may_list(api) && access.may_get(api)).cloned().collect();
+    kinds.retain(|kind| access.may_list(&kind.api));
+    custom.retain(|custom| access.may_list(&custom.api));
+    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection, watches, access, single, asks_rights, rights: Arc::default() })
 }
 
 /// `None` when the user may not read this, and without `strict` after each error.
-fn optional<T>(answer: Result<T>, strict: bool) -> Result<Option<T>> {
+pub(crate) fn optional<T>(answer: Result<T>, strict: bool) -> Result<Option<T>> {
     match answer {
         Ok(answer) => Ok(Some(answer)),
         Err(error) if strict && !matches!(error, Error::Forbidden(_)) => Err(error),
@@ -147,68 +163,18 @@ async fn may_create_all(client: &Client, strict: bool) -> Result<bool> {
         verb: Some("create".into()),
         ..Default::default()
     };
-    Ok(optional(allowed(client, attributes).await, strict)?.unwrap_or_default())
+    Ok(optional(may(client, attributes).await, strict)?.flatten().unwrap_or_default())
 }
 
-/// Asks the API server whether the user has this right.
-pub(crate) async fn allowed(client: &Client, right: ResourceAttributes) -> Result<bool> {
-    Ok(review(client, right).await?.is_some_and(|s| s.allowed))
-}
+/// The groups of Kubernetes itself and of the metrics servers. Other groups with the end `.k8s.io` can come from a CRD.
+const BUILT_IN: [&str; 26] = [
+    "", "apps", "autoscaling", "batch", "extensions", "policy", "admissionregistration.k8s.io", "apiextensions.k8s.io", "apiregistration.k8s.io", "authentication.k8s.io",
+    "authorization.k8s.io", "certificates.k8s.io", "coordination.k8s.io", "discovery.k8s.io", "events.k8s.io", "flowcontrol.apiserver.k8s.io", "internal.apiserver.k8s.io",
+    "networking.k8s.io", "node.k8s.io", "rbac.authorization.k8s.io", "resource.k8s.io", "scheduling.k8s.io", "storage.k8s.io", "storagemigration.k8s.io", "metrics.k8s.io", "custom.metrics.k8s.io",
+];
 
-pub(crate) async fn review(client: &Client, right: ResourceAttributes) -> Result<Option<SubjectAccessReviewStatus>> {
-    let review = SelfSubjectAccessReview {
-        spec: SelfSubjectAccessReviewSpec { resource_attributes: Some(right), ..Default::default() },
-        ..Default::default()
-    };
-    let answer = timed(Api::<SelfSubjectAccessReview>::all(client.clone()).create(&PostParams::default(), &review)).await?;
-    Ok(answer.status)
-}
-
-/// What the user may list, as the API server reports it.
-enum Rules {
-    All,
-    Some(Vec<ResourceRule>),
-}
-
-impl Rules {
-    async fn load(client: &Client, namespaces: &[String], strict: bool) -> Result<Self> {
-        let review = |namespace: String| async move {
-            let spec = SelfSubjectRulesReviewSpec { namespace: Some(namespace) };
-            let review = SelfSubjectRulesReview { spec, ..Default::default() };
-            timed(Api::<SelfSubjectRulesReview>::all(client.clone()).create(&PostParams::default(), &review)).await
-        };
-        let mut rules = Vec::new();
-        // The rules of one namespace contain the rules for the whole cluster.
-        let names = if namespaces.is_empty() { vec!["default".to_owned()] } else { namespaces.to_vec() };
-        let mut answers = futures::stream::iter(names).map(review).buffer_unordered(5);
-        while let Some(answer) = answers.next().await {
-            match optional(answer, strict)?.and_then(|r| r.status) {
-                // Webhook authorizers cannot list rules. Then all kinds are shown, and a list shows its own error.
-                None => return Ok(Self::All),
-                Some(status) if status.incomplete => return Ok(Self::All),
-                Some(status) => rules.extend(status.resource_rules),
-            }
-            if rules.iter().any(|r| allows(r, "*", "*")) {
-                return Ok(Self::All);
-            }
-        }
-        Ok(Self::Some(rules))
-    }
-
-    fn may_list(&self, api: &ApiResource) -> bool {
-        match self {
-            Self::All => true,
-            Self::Some(rules) => rules.iter().any(|r| allows(r, &api.group, &api.plural)),
-        }
-    }
-}
-
-fn allows(rule: &ResourceRule, group: &str, resource: &str) -> bool {
-    let has = |list: &Option<Vec<String>>, item: &str| list.as_ref().is_none_or(|l| l.iter().any(|x| x == "*" || x == item));
-    has(&rule.api_groups, group) && has(&rule.resources, resource) && rule.verbs.iter().any(|v| v == "*" || v == "list")
-}
-
-fn visible(discovery: &Discovery, rules: &Rules, crds: &HashSet<String>) -> (Vec<Arc<Kind>>, Vec<CustomResource>) {
+/// The kinds that the cluster serves, and its custom resources. Without the names of the CRDs each group that is not of Kubernetes counts as custom.
+fn served(discovery: &Discovery, crds: Option<&HashSet<String>>) -> (Vec<Arc<Kind>>, Vec<CustomResource>) {
     let kinds = KINDS
         .iter()
         .filter_map(|kind| {
@@ -216,7 +182,7 @@ fn visible(discovery: &Discovery, rules: &Rules, crds: &HashSet<String>) -> (Vec
             // The version Rens is written for, or the newest one the cluster has.
             let versions = std::iter::once(&*kind.api.version).chain(group.versions());
             let api = versions.flat_map(|v| group.versioned_resources(v)).map(|(api, _)| api).find(|api| api.kind == kind.api.kind)?;
-            rules.may_list(&api).then(|| if api == kind.api { kind.clone() } else { Arc::new(kind.with_api(api)) })
+            Some(if api == kind.api { kind.clone() } else { Arc::new(kind.with_api(api)) })
         })
         .collect();
     let mut found = HashMap::new();
@@ -224,7 +190,7 @@ fn visible(discovery: &Discovery, rules: &Rules, crds: &HashSet<String>) -> (Vec
         for (api, capabilities) in group.resources_by_stability() {
             let custom = CustomResource { namespaced: capabilities.scope == Scope::Namespaced, api };
             let name = custom.crd_name();
-            if crds.contains(&name) && rules.may_list(&custom.api) {
+            if crds.map_or_else(|| !BUILT_IN.contains(&&*custom.api.group) && capabilities.supports_operation(verbs::LIST), |crds| crds.contains(&name)) {
                 found.insert(name, custom);
             }
         }
@@ -242,21 +208,36 @@ impl Cluster {
         Ok(Self { rights: Arc::new(self.rights.renewed()), ..new })
     }
 
-    /// The API of an object, when the cluster has it and the user may list it.
+    /// The API of an object, when the cluster has it and the user may list it or read single objects.
     pub fn api(&self, api_version: &str, kind: &str) -> Option<&ApiResource> {
         let group = crate::kinds::group_of(api_version);
-        let custom = || self.custom.iter().map(|c| &c.api).find(|a| a.group == group && a.kind == kind);
-        self.kind(group, kind).map(|k| &k.api).or_else(custom)
+        let other = || self.custom.iter().map(|c| &c.api).chain(&self.single).find(|a| a.group == group && a.kind == kind);
+        self.kind(group, kind).map(|k| &k.api).or_else(other)
+    }
+
+    /// What to ask for to see the kind in the `selected` namespaces. Without any it is the whole cluster, or the part of it that the role allows.
+    /// `None` means that the role allows the kind in none of them.
+    pub fn query(&self, kind: &Kind, selected: &[String]) -> Option<Query> {
+        let namespaces = if kind.namespaced { self.access.narrow(&kind.api, selected)? } else { Vec::new() };
+        Some(Query { namespaces, fallback: self.namespaces.clone(), ..Query::default() })
+    }
+
+    /// Whether the user can see something in this namespace.
+    pub fn shows(&self, namespace: &str) -> bool {
+        self.access.shows(namespace)
     }
 
     pub fn kind(&self, group: &str, kind: &str) -> Option<&Arc<Kind>> {
         self.kinds.iter().find(|k| k.api.kind == kind && k.api.group == group)
     }
 
-    /// Reads the CRD of a custom resource for its columns.
+    /// Reads the CRD of a custom resource for its columns. A user who may not read it gets a few usual ones.
     pub async fn custom_kind(&self, resource: &CustomResource) -> Result<Kind> {
         let crd = KINDS.iter().find(|k| k.menu == Menu::Custom).ok_or_else(|| Error::Invalid("no kind for CRDs".into()))?;
-        let object = timed(Api::<DynamicObject>::all_with(self.client.clone(), &crd.api).get(&resource.crd_name())).await?;
+        let object = match timed(Api::<DynamicObject>::all_with(self.client.clone(), &crd.api).get(&resource.crd_name())).await {
+            Err(Error::Forbidden(_)) => return Ok(Kind::custom_without_crd(resource.api.clone(), resource.namespaced)),
+            object => object?,
+        };
         let object = serde_json::to_value(object).map_err(|e| Error::Kube(e.to_string()))?;
         Kind::custom(&object).ok_or_else(|| Error::Kube(format!("{} is not served by the cluster", resource.crd_name())))
     }
@@ -292,14 +273,11 @@ pub mod tests {
             kinds: KINDS.to_vec(),
             custom: Vec::new(),
             watches: Watches::default(),
+            access: Access::default(),
+            single: Vec::new(),
             asks_rights: true,
             rights: Arc::default(),
         }
-    }
-
-    fn rule(groups: &[&str], resources: &[&str], verbs: &[&str]) -> ResourceRule {
-        let texts = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        ResourceRule { api_groups: Some(texts(groups)), resources: Some(texts(resources)), verbs: texts(verbs), ..Default::default() }
     }
 
     #[test]
@@ -308,17 +286,6 @@ pub mod tests {
         assert!(optional(late(), true).is_err());
         assert!(matches!(optional(late(), false), Ok(None)));
         assert!(matches!(optional(denied(), true), Ok(None)));
-    }
-
-    #[test]
-    fn rules() {
-        let pods = KINDS.iter().find(|k| k.api.kind == "Pod").unwrap();
-        let deployments = KINDS.iter().find(|k| k.api.kind == "Deployment").unwrap();
-        let some = Rules::Some(vec![rule(&[""], &["pods"], &["get", "list"]), rule(&["apps"], &["*"], &["get"])]);
-        assert!(some.may_list(&pods.api));
-        assert!(!some.may_list(&deployments.api));
-        assert!(Rules::Some(vec![rule(&["*"], &["*"], &["*"])]).may_list(&deployments.api));
-        assert!(!Rules::Some(vec![]).may_list(&pods.api));
     }
 
     #[test]

@@ -172,13 +172,14 @@ impl Form {
     /// Gets the names of the roles and of the service accounts.
     fn load(&mut self, cluster: &Cluster, cx: &mut Context<Self>) {
         let kinds: &[&'static str] = if self.namespace.is_some() { &["Role", "ClusterRole"] } else { &["ClusterRole"] };
-        let asked: Vec<_> = kinds.iter().filter_map(|k| Some((*k, cluster.kind(RBAC, k)?.api.clone()))).collect();
-        let asked = asked.into_iter().chain(cluster.kind("", "ServiceAccount").map(|k| ("ServiceAccount", k.api.clone())));
-        let (client, fallback, asked) = (cluster.client.clone(), cluster.namespaces.clone(), asked.collect::<Vec<_>>());
+        let asked: Vec<_> = kinds.iter().filter_map(|k| Some((*k, cluster.kind(RBAC, k)?))).collect();
+        let asked = asked.into_iter().chain(cluster.kind("", "ServiceAccount").map(|k| ("ServiceAccount", k)));
+        let asked = asked.filter_map(|(name, kind)| Some((name, kind.api.clone(), cluster.query(kind, &[])?)));
+        let (client, asked) = (cluster.client.clone(), asked.collect::<Vec<_>>());
         let work = ask(async move {
             let mut out = Vec::new();
-            for (kind, api) in asked {
-                out.push((kind, names(&client, &api, &fallback).await));
+            for (kind, api, query) in asked {
+                out.push((kind, names(&client, &api, &query).await));
             }
             Ok(out)
         });

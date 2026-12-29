@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
-use futures::{FutureExt, SinkExt, Stream, StreamExt};
+use futures::{FutureExt, SinkExt, Stream, StreamExt, TryStreamExt};
 use kube::api::{ApiResource, ObjectMeta};
 use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as start};
@@ -141,6 +141,11 @@ fn api_of<const WHOLE: bool>(client: &Client, resource: &ApiResource, namespace:
     }
 }
 
+/// The field selector for one object.
+pub(crate) fn with_name(name: &str) -> String {
+    format!("metadata.name={}", name.replace('\\', "\\\\").replace(',', "\\,").replace('=', "\\="))
+}
+
 /// What to list. An empty selector selects all.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
@@ -197,7 +202,7 @@ fn events(client: &Client, kind: &Kind, query: &Query, namespace: Option<&str>) 
         ..Default::default()
     };
     let scope: Option<Arc<str>> = namespace.map(Into::into);
-    relisting(api_of(client, &kind.api, namespace), config).default_backoff().map(move |e| (scope.clone(), e)).boxed()
+    following(api_of(client, &kind.api, namespace), config, POLL).map(move |e| (scope.clone(), e)).boxed()
 }
 
 /// A watcher that lists again when the server does not know its version any more.
@@ -211,6 +216,41 @@ fn relisting<const WHOLE: bool>(api: Api<Object<WHOLE>>, config: watcher::Config
             stream = new();
         }
         Some((next, (stream, new)))
+    })
+}
+
+/// How often a list is read again for a user who may not watch it. A list that takes long gets a longer pause, or the server would do nothing else.
+pub const POLL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+
+/// The same for the open object, which is a small request.
+const POLL_OBJECT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5_000 });
+
+struct Follower<S> {
+    stream: S,
+    began: Instant,
+    /// The user may not watch.
+    polls: bool,
+    /// The wait before the next list.
+    pause: Option<Duration>,
+}
+
+/// A watcher for all users. One who may only list gets the error of the watch once, and then the whole list again and again.
+fn following<const WHOLE: bool>(api: Api<Object<WHOLE>>, config: watcher::Config, every: Duration) -> impl Stream<Item = Result<Event<Object<WHOLE>>, watcher::Error>> + Send {
+    let new = move || relisting(api.clone(), config.clone()).default_backoff().boxed();
+    let first = Follower { stream: new(), began: Instant::now(), polls: false, pause: None };
+    futures::stream::unfold((first, new), move |(mut this, new)| async move {
+        if let Some(pause) = this.pause.take() {
+            tokio::time::sleep(pause).await;
+            (this.stream, this.began) = (new(), Instant::now());
+        }
+        let next = this.stream.next().await?;
+        match &next {
+            Err(error) if is_unwatchable(error) => (this.polls, this.pause) = (true, Some(every)),
+            // The watcher would ask for the watch now.
+            Ok(Event::InitDone) if this.polls => this.pause = Some((this.began.elapsed() * 10).clamp(every, Duration::from_secs(300))),
+            _ => {}
+        }
+        Some((next, (this, new)))
     })
 }
 
@@ -312,9 +352,16 @@ pub(crate) fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query,
                     changed.insert(object.value.str("/metadata/uid").into(), None);
                     continue;
                 }
-                // The right to list the whole cluster does not include the right to watch it, so this can come after the first list.
+                // The rows are already here.
+                Err(error) if is_unwatchable(&error) => {
+                    info!(scope = scope.as_deref(), "no right to watch, so the list is read again and again");
+                    if out.send(Update::Polled).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 Err(error) if whole && kind.namespaced && !query.fallback.is_empty() && code(&error) == Some(403) => {
-                    info!("no right to watch the whole cluster, so each namespace gets a watcher");
+                    info!("no right to list the whole cluster, so each namespace gets a watcher");
                     stream = per_namespace(&query.fallback);
                     missing = all(&query.fallback);
                     (whole, complete) = (false, false);
@@ -361,6 +408,11 @@ fn code(error: &watcher::Error) -> Option<u16> {
     }
 }
 
+/// The user may list, but not watch. The API of some servers has no watch at all.
+fn is_unwatchable(error: &watcher::Error) -> bool {
+    !matches!(error, watcher::Error::InitialListFailed(_)) && matches!(code(error), Some(403 | 405))
+}
+
 fn describe(error: watcher::Error) -> String {
     use watcher::Error::{InitialListFailed, WatchFailed, WatchStartFailed};
     match error {
@@ -369,12 +421,31 @@ fn describe(error: watcher::Error) -> String {
     }
 }
 
+/// Reads one object again and again, for a user who may not list its kind. The events are those of a list.
+fn getting(api: Api<Object>, name: String) -> impl Stream<Item = Result<Event<Object>, watcher::Error>> + Send {
+    let read = move |number: u64| {
+        let (api, name) = (api.clone(), name.clone());
+        async move {
+            if number > 0 {
+                tokio::time::sleep(POLL_OBJECT).await;
+            }
+            let object = api.get_opt(&name).await.map_err(watcher::Error::InitialListFailed)?;
+            let events = [Some(Event::Init), object.map(Event::InitApply), Some(Event::InitDone)];
+            Ok(futures::stream::iter(events.into_iter().flatten().map(Ok)))
+        }
+    };
+    futures::stream::iter(0..).then(read).try_flatten()
+}
+
 /// The open object. `None` means that it is deleted. Of several changes in a short time only the last one comes.
 pub fn object(client: Client, resource: ApiResource, namespace: Option<String>, name: String) -> Subscription<Result<Option<Value>, String>> {
     subscribe(move |mut out| async move {
-        let name = name.replace('\\', "\\\\").replace(',', "\\,").replace('=', "\\=");
-        let config = watcher::Config::default().fields(&format!("metadata.name={name}"));
-        let mut stream = relisting(api(&client, &resource, namespace.as_deref()), config).default_backoff().boxed();
+        let config = watcher::Config::default().fields(&with_name(&name));
+        let api = api(&client, &resource, namespace.as_deref());
+        let mut stream = following(api.clone(), config, POLL_OBJECT).boxed();
+        let mut may_list = true;
+        // The version of the last state that was sent. A list that is read again has the same one.
+        let mut sent: Option<Option<String>> = None;
         // The newest state, when it is not sent yet, and the earliest time to send it.
         let (mut newest, mut next_send) = (None, Instant::now());
         let mut is_listed = false;
@@ -387,11 +458,13 @@ pub fn object(client: Client, resource: ApiResource, namespace: Option<String>, 
                 match if is_due { None } else { tokio::time::timeout_at(next_send, stream.next()).await.ok() } {
                     Some(next) => next,
                     None => {
-                        if let Some(state) = newest.take()
-                            && out.send(Ok(state)).await.is_err()
-                        {
+                        let Some(state) = newest.take() else { continue };
+                        let version = Option::<Value>::as_ref(&state).map(|object| object.str("/metadata/resourceVersion").to_owned());
+                        let is_same = sent.as_ref() == Some(&version) && version.as_deref() != Some("");
+                        if !is_same && out.send(Ok(state)).await.is_err() {
                             return;
                         }
+                        sent = Some(version);
                         next_send = Instant::now() + BATCH;
                         continue;
                     }
@@ -415,7 +488,15 @@ pub fn object(client: Client, resource: ApiResource, namespace: Option<String>, 
                     }
                     Some(value)
                 }
+                Some(Err(error)) if is_unwatchable(&error) => continue,
+                Some(Err(error)) if may_list && code(&error) == Some(403) => {
+                    may_list = false;
+                    stream = getting(api.clone(), name.clone()).boxed();
+                    continue;
+                }
                 Some(Err(error)) => {
+                    // The next state must replace the text of the error.
+                    sent = None;
                     // A state after an error would say that all is well.
                     if let Some(state) = newest.take()
                         && out.send(Ok(state)).await.is_err()
@@ -559,13 +640,14 @@ mod tests {
 
     #[test]
     fn a_refused_watch_goes_on_by_namespace() {
-        // The user may list all pods, but may watch only the ones of `a`. The answer comes as a status or as an event.
-        for as_event in [false, true] {
+        // The user may read only the pods of `a`. The answer comes at once, or after the first list.
+        for is_late in [false, true] {
             RUNTIME.block_on(async {
+                let lists = std::sync::atomic::AtomicUsize::new(0);
                 let client = server_with_status(move |url| match (url.contains("/namespaces/"), url.contains("watch=")) {
-                    (false, false) => pod_list(1, &[pod("old", "a"), pod("old", "b")]),
-                    (false, true) if as_event => answer(vec![format!("{}\n", json!({"type": "ERROR", "object": {"status": "Failure", "message": "no", "reason": "Forbidden", "code": 403}}))]),
-                    (false, true) => refusal(403),
+                    (false, false) if is_late && lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 => pod_list(1, &[pod("old", "a"), pod("old", "b")]),
+                    (false, false) => refusal(403),
+                    (false, true) => refusal(410),
                     (true, false) => pod_list(2, &[pod("new", "a")]),
                     (true, true) => answer(Vec::new()),
                 });
@@ -573,13 +655,92 @@ mod tests {
                 let (mut items, mut complete) = (Items::default(), 0);
                 while let Ok(Some(update)) = tokio::time::timeout(Duration::from_secs(2), list.updates.next()).await {
                     complete += usize::from(matches!(update, Update::Complete));
-                    items.apply(update).unwrap();
-                    if complete == 2 {
+                    // The error of the watch is on the screen until the lists of the namespaces come.
+                    _ = items.apply(update);
+                    if complete == 1 + usize::from(is_late) {
                         break;
                     }
                 }
                 // The rows of `b` are gone, because nobody can keep them up to date.
-                assert_eq!((complete, items.iter().map(|r| r.uid.to_string()).collect::<Vec<_>>()), (2, vec!["a-new".to_owned()]));
+                assert_eq!(items.iter().map(|r| r.uid.to_string()).collect::<Vec<_>>(), ["a-new"]);
+            });
+        }
+    }
+
+    #[test]
+    fn a_list_without_the_right_to_watch_is_read_again() {
+        // The answer comes as a status or as an event.
+        for as_event in [false, true] {
+            RUNTIME.block_on(async {
+                let watches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (lists, asked) = (std::sync::atomic::AtomicUsize::new(0), watches.clone());
+                let client = server_with_status(move |url| {
+                    if url.contains("watch=") {
+                        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return if as_event { answer(vec![format!("{}\n", json!({"type": "ERROR", "object": {"status": "Failure", "message": "no", "reason": "Forbidden", "code": 403}}))]) } else { refusal(403) };
+                    }
+                    let n = lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    pod_list(n + 1, &[pod("same", "a"), pod(&format!("p{n}"), "a")])
+                });
+                let watch = Watches::default();
+                let query = Query { fallback: vec!["a".into()], ..Query::default() };
+                let open = || watch.open(&client, pods(), query.clone(), false, |object| pods().row(object));
+                let (mut reader, mut items, mut polled) = (open(), Items::default(), false);
+                let third = async {
+                    while items.get("a-p2").is_none() {
+                        let update = reader.next().await;
+                        polled |= matches!(update, Update::Polled);
+                        // No error reaches the user.
+                        items.apply(update).unwrap();
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), third).await.unwrap();
+                assert!(polled && items.len() == 2);
+                // The refused request does not come again and again.
+                assert_eq!(watches.load(std::sync::atomic::Ordering::Relaxed), 1);
+                // A late reader knows it too.
+                let mut late = open();
+                let mark = async { while !matches!(late.next().await, Update::Polled) {} };
+                tokio::time::timeout(Duration::from_secs(1), mark).await.unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn an_open_object_needs_only_one_right() {
+        // The user may only list, or only get.
+        for may_list in [true, false] {
+            RUNTIME.block_on(async {
+                let reads = std::sync::atomic::AtomicUsize::new(0);
+                let client = server_with_status(move |url| {
+                    let is_list = !url.contains("/pods/p");
+                    if is_list != may_list || url.contains("watch=") {
+                        return refusal(403);
+                    }
+                    // The object changes after the third read, and then it is gone.
+                    let object = |version: &str| {
+                        let mut pod = pod("p", "a");
+                        pod["metadata"]["resourceVersion"] = version.into();
+                        pod
+                    };
+                    let state = match reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                        0..3 => Some(object("1")),
+                        3 => Some(object("2")),
+                        _ => None,
+                    };
+                    match state {
+                        state if is_list => pod_list(1, state.as_slice()),
+                        Some(object) => (200, futures::stream::iter([Ok(object.to_string())]).boxed()),
+                        None => refusal(404),
+                    }
+                });
+                let mut open = object(client, pods().api.clone(), Some("a".into()), "p".into());
+                let mut seen = Vec::new();
+                while seen.len() < 3 {
+                    let state = tokio::time::timeout(Duration::from_secs(5), open.updates.next()).await.unwrap().unwrap().unwrap();
+                    seen.push(state.map(|o| o.str("/metadata/resourceVersion").to_owned()));
+                }
+                assert_eq!(seen, [Some("1".into()), Some("2".into()), None], "{may_list}");
             });
         }
     }

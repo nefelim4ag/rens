@@ -40,8 +40,6 @@ pub struct Item {
     pub action: Action,
     /// The same action for each container. The action of the item is for the default one.
     pub containers: Vec<(String, Brick, Action)>,
-    /// The role of the user does not allow it.
-    pub denied: bool,
 }
 
 pub struct Container<'a> {
@@ -67,7 +65,7 @@ pub fn containers(pod: &Value) -> Vec<Container<'_>> {
 
 /// The menu of an object in its present state.
 pub fn items(object: &Value) -> Vec<Item> {
-    let item = |icon, title, action| Item { icon, title, action, containers: Vec::new(), denied: false };
+    let item = |icon, title, action| Item { icon, title, action, containers: Vec::new() };
     let mut items = match object.str("/kind") {
         "Pod" => {
             let all = containers(object);
@@ -79,7 +77,7 @@ pub fn items(object: &Value) -> Vec<Item> {
                     let title = if c.name == default && !c.debug { format!("{} (default)", c.name) } else { c.name.to_owned() };
                     (title, c.brick.clone(), action(c.name.to_owned()))
                 });
-                Some(Item { icon, title, action: action(default.to_owned()), containers: containers.collect(), denied: false })
+                Some(Item { icon, title, action: action(default.to_owned()), containers: containers.collect() })
             };
             let running = |c: &Container| c.running;
             let lists = [of("pageview", "Attach to Pod", running, Action::Attach), of("ssh", "Shell", running, Action::Shell), of("subject", "Logs", |_| true, |c| Action::Logs(Some(c)))];

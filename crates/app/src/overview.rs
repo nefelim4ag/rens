@@ -80,14 +80,13 @@ impl ClusterOverview {
             // The user chose another resource or style. The next `tick` sees another range or role.
             cx.observe(&store(cx), |this, _, cx| this.show_chart(cx)),
         ];
-        let all = Query { fallback: cluster.namespaces.clone(), ..Query::default() };
-        let warnings = Query { fields: "type=Warning".into(), ..all.clone() };
-        let reader = |name: &str| cluster.kind("", name).cloned();
+        let reader = |name: &str| cluster.kind("", name).and_then(|kind| Some((kind.clone(), cluster.query(kind, &[])?)));
+        let warnings = |all: Query| Query { fields: "type=Warning".into(), ..all };
         let version = cluster.version.clone();
         let mut facts = Gather::<ClusterLists>::default()
-            .with(reader("Node").map(|kind| cluster.follow(kind, all.clone(), Node::read)), |s| Some(&mut s.nodes))
-            .with(reader("Pod").map(|kind| cluster.follow(kind, all.clone(), Pod::read)), |s| Some(&mut s.pods))
-            .with(reader("Event").map(|kind| cluster.follow(kind, warnings, Warning::read)), |s| Some(&mut s.warnings))
+            .with(reader("Node").map(|(kind, all)| cluster.follow(kind, all, Node::read)), |s| Some(&mut s.nodes))
+            .with(reader("Pod").map(|(kind, all)| cluster.follow(kind, all, Pod::read)), |s| Some(&mut s.pods))
+            .with(reader("Event").map(|(kind, all)| cluster.follow(kind, warnings(all), Warning::read)), |s| Some(&mut s.warnings))
             .count(move |lists| ClusterFacts::of(lists, &version));
         let _watch = cx.spawn(async move |this, cx| {
             while let Some(facts) = facts.updates.next().await {
@@ -479,7 +478,7 @@ pub struct WorkloadsOverview {
 impl EventEmitter<ListEvent> for WorkloadsOverview {}
 
 impl WorkloadsOverview {
-    pub fn new(cluster: Arc<Cluster>, filter: Entity<NamespaceFilter>, query: Query, chosen: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(cluster: Arc<Cluster>, filter: Entity<NamespaceFilter>, namespaces: &[String], chosen: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let kind = cluster.kind("", "Event").cloned();
         let events = cx.new(|cx| {
             let columns = kind.as_ref().map(|k: &Arc<Kind>| k.columns.to_vec()).unwrap_or_default();
@@ -493,13 +492,14 @@ impl WorkloadsOverview {
             ListEvent::Namespace(name) => cx.emit(ListEvent::Namespace(name.clone())),
             _ => {}
         });
-        let reader = |group: &str, name: &str| cluster.kind(group, name).cloned();
-        let mut lists = Gather::<WorkloadLists>::default().with(reader("", "Pod").map(|kind| cluster.follow(kind, query.clone(), Pod::read)), |s| Some(&mut s.pods));
+        // The user can have the right to list some kinds in only some of the namespaces.
+        let reader = |group: &str, name: &str| cluster.kind(group, name).and_then(|kind| Some((kind.clone(), cluster.query(kind, namespaces)?)));
+        let mut lists = Gather::<WorkloadLists>::default().with(reader("", "Pod").map(|(kind, query)| cluster.follow(kind, query, Pod::read)), |s| Some(&mut s.pods));
         for (n, (group, name, ..)) in WORKLOADS.into_iter().enumerate() {
             let read = if name == "Deployment" { Workload::read_deployment } else { Workload::read };
-            lists = lists.with(reader(group, name).map(|kind| cluster.follow(kind, query.clone(), read)), move |s| s.workloads.get_mut(n));
+            lists = lists.with(reader(group, name).map(|(kind, query)| cluster.follow(kind, query, read)), move |s| s.workloads.get_mut(n));
         }
-        let known: Vec<_> = cluster.kinds.iter().map(|k| k.api.kind.clone()).collect();
+        let known: Vec<_> = cluster.kinds.iter().filter(|kind| cluster.query(kind, namespaces).is_some()).map(|k| k.api.kind.clone()).collect();
         let mut results = lists.count(counts);
         let mut _watches = vec![cx.spawn(async move |this, cx| {
             while let Some((mut counts, errors)) = results.updates.next().await {
@@ -513,7 +513,7 @@ impl WorkloadsOverview {
                 }
             }
         })];
-        if let Some(kind) = kind {
+        if let Some((kind, query)) = reader("", "Event") {
             let mut rows = cluster.list(kind, query);
             let list = events.downgrade();
             _watches.push(cx.spawn(async move |this, cx| {

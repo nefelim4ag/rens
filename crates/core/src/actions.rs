@@ -90,7 +90,22 @@ impl Target {
         Ok(object)
     }
 
+    /// `body` with the uid of the object. A uid cannot change, so the API server refuses the patch for another object with the same name.
+    fn own(&self, mut body: Value) -> Value {
+        if let (Some(uid), Some(fields)) = (&self.uid, body.as_object_mut())
+            && let Some(metadata) = fields.entry("metadata").or_insert_with(|| json!({})).as_object_mut()
+        {
+            metadata.insert("uid".into(), uid.as_str().into());
+        }
+        body
+    }
+
     async fn patch(&self, patch: Patch<Value>) -> Result<()> {
+        let patch = match patch {
+            Patch::Merge(body) => Patch::Merge(self.own(body)),
+            Patch::Strategic(body) => Patch::Strategic(self.own(body)),
+            other => other,
+        };
         timed(self.api().patch(&self.name, &PatchParams::default(), &patch)).await.map(drop)
     }
 
@@ -99,14 +114,7 @@ impl Target {
         match how {
             Delete::Normal => {}
             Delete::Force => params.grace_period_seconds = Some(0),
-            Delete::Finalize => {
-                let mut metadata = json!({"finalizers": []});
-                // A uid cannot change, so the API server refuses this for another object.
-                if let (Some(metadata), Some(uid)) = (metadata.as_object_mut(), &self.uid) {
-                    metadata.insert("uid".into(), uid.as_str().into());
-                }
-                return self.patch(Patch::Merge(json!({ "metadata": metadata }))).await;
-            }
+            Delete::Finalize => return self.patch(Patch::Merge(json!({"metadata": {"finalizers": []}}))).await,
         }
         timed(self.api().delete(&self.name, &params)).await.map(drop)
     }
@@ -116,7 +124,7 @@ impl Target {
     }
 
     pub async fn scale(&self, replicas: i32) -> Result<()> {
-        let patch = Patch::Merge(json!({"spec": {"replicas": replicas}}));
+        let patch = Patch::Merge(self.own(json!({"spec": {"replicas": replicas}})));
         timed(self.api().patch_scale(&self.name, &PatchParams::default(), &patch)).await.map(drop)
     }
 
@@ -137,7 +145,8 @@ impl Target {
         for class in timed(self.api().list(&ListParams::default())).await?.items {
             let (name, annotations) = (class.value.str("/metadata/name"), class.value.at("/metadata/annotations"));
             if name != self.name && annotations.get(DEFAULT).and_then(Value::as_str) == Some("true") {
-                timed(self.api().patch(name, &PatchParams::default(), &mark(false))).await?;
+                let uid = Some(class.value.str("/metadata/uid").to_owned()).filter(|uid| !uid.is_empty());
+                Self { name: name.to_owned(), uid, ..self.clone() }.patch(mark(false)).await?;
             }
         }
         Ok(())
@@ -600,6 +609,44 @@ mod tests {
         assert_eq!(node_shell_requests(409), ["GET", "POST"]);
         // The server can have made the pod before this error.
         assert_eq!(node_shell_requests(500), ["GET", "POST", "GET", "DELETE", "own"]);
+    }
+
+    #[test]
+    fn a_change_names_the_object_that_the_user_saw() {
+        use kube::client::Body;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let log = log.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let answer = if request.method() == "GET" {
+                    let class = |name: &str, on: &str| json!({"metadata": {"name": name, "uid": format!("uid-{name}"), "annotations": {"ingressclass.kubernetes.io/is-default-class": on}}});
+                    json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": [class("x", "true"), class("old", "true"), class("other", "false")]})
+                } else {
+                    let sent: Value = serde_json::from_slice(&request.into_body().collect_bytes().await?).unwrap();
+                    log.lock().unwrap().push((path.rsplit("/kinds/").next().unwrap().to_owned(), sent.str("/metadata/uid").to_owned()));
+                    let (version, kind) = if path.ends_with("/scale") { ("autoscaling/v1", "Scale") } else { ("v1", "Kind") };
+                    json!({"apiVersion": version, "kind": kind, "metadata": {"name": "x"}})
+                };
+                Ok::<_, kube::Error>(http::Response::new(Body::from(answer.to_string().into_bytes())))
+            }
+        });
+        RUNTIME.block_on(async {
+            let api = ApiResource { group: String::new(), version: "v1".into(), api_version: "v1".into(), kind: "Kind".into(), plural: "kinds".into() };
+            let target = Target { client: Client::new(service, "default"), api, namespace: None, name: "x".into(), uid: Some("uid-x".into()) };
+            target.scale(2).await.unwrap();
+            target.restart().await.unwrap();
+            target.suspend(true).await.unwrap();
+            target.cordon(true).await.unwrap();
+            target.set_subjects(&json!({}), &[]).await.unwrap();
+            target.delete(Delete::Finalize).await.unwrap();
+            target.make_default_ingress_class().await.unwrap();
+        });
+        let mut wanted = vec![("x/scale", "uid-x")];
+        wanted.extend([("x", "uid-x"); 6]);
+        wanted.push(("old", "uid-old"));
+        assert_eq!(seen.lock().unwrap().iter().map(|(path, uid)| (path.as_str(), uid.as_str())).collect::<Vec<_>>(), wanted);
     }
 
     /// What the server does with a patch.

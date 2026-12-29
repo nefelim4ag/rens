@@ -82,6 +82,9 @@ fn a_deployment_from_apply_to_delete() {
         deployment.scale(2).await.unwrap();
         until("scale", &deployment, |d| d["status"]["readyReplicas"] == 2).await;
         deployment.restart().await.unwrap();
+        // The server refuses a change for another object with this name.
+        let other = Target { uid: Some("00000000-0000-0000-0000-000000000000".into()), ..deployment.clone() };
+        assert!(other.scale(5).await.is_err() && other.restart().await.is_err());
         until("restart", &deployment, |d| d["status"]["observedGeneration"] == 3 && d["status"]["updatedReplicas"] == 2).await;
 
         // An edit from the YAML text, while another client changes another field.

@@ -19,6 +19,8 @@ use crate::{Error, Result, cluster::timed};
 
 /// Freelens keeps as many lines in a tab.
 pub const MAX_LINES: usize = 100_000;
+/// The most text of all lines in a tab. A long line can have 64 KiB, so the number of lines alone is no limit.
+const MAX_BYTES: usize = 64 << 20;
 /// The first request asks for these, and "load more" for as many again.
 pub const PAGE: i64 = 500;
 /// The rest of a longer line is not on the screen.
@@ -261,7 +263,12 @@ pub fn merge(lines: &mut Vec<Line>, mut new: Vec<Line>) -> usize {
     if !sorted && let Some(tail) = lines.get_mut(start..) {
         tail.sort_by_key(|l| l.time);
     }
-    let extra = lines.len().saturating_sub(MAX_LINES);
+    let mut bytes = 0;
+    let fits = |line: &&Line| {
+        bytes += line.text.len();
+        bytes <= MAX_BYTES
+    };
+    let extra = lines.len() - lines.iter().rev().take(MAX_LINES).take_while(fits).count();
     lines.drain(..extra);
     extra
 }
@@ -338,6 +345,16 @@ mod tests {
         assert_eq!(lines.iter().map(|l| &*l.text).collect::<String>(), "abcde");
         let gone = merge(&mut lines, (5..5 + MAX_LINES as i64).map(|i| line(i, "x")).collect());
         assert_eq!((gone, lines.len(), lines[0].time.as_second()), (5, MAX_LINES, 5));
+    }
+
+    #[test]
+    fn long_lines_have_a_limit_of_their_own() {
+        let mut lines = Vec::new();
+        let long = "x".repeat(MAX_LINE);
+        let fit = MAX_BYTES / MAX_LINE;
+        merge(&mut lines, (0..fit as i64).map(|i| line(i, &long)).collect());
+        assert_eq!(merge(&mut lines, vec![line(fit as i64, "end")]), 1);
+        assert_eq!((lines.len(), &*lines[fit - 1].text), (fit, "end"));
     }
 
     #[test]

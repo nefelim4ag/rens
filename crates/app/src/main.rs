@@ -174,6 +174,16 @@ fn start_log() {
 
 fn main() {
     start_log();
+    // mimalloc keeps the freed memory of a closed list until a later call gives it back. Without this thread it kept 63 MB, not 31 MB.
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    if let Err(error) = std::thread::Builder::new().name("rens-memory".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            mimalloc::collect(false);
+        }
+    }) {
+        warn!(%error, "cannot start the thread that gives memory back");
+    }
     // macOS makes the strokes of light text thicker. Freelens turns that off, and so does this setting of the app.
     #[cfg(target_os = "macos")]
     objc2_foundation::NSUserDefaults::standardUserDefaults().setInteger_forKey(0, objc2_foundation::ns_string!("AppleFontSmoothing"));

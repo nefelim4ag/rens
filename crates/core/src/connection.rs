@@ -118,6 +118,11 @@ impl Connection {
         self.state.borrow().file.clone()
     }
 
+    /// A variable of the login shell.
+    pub(crate) fn variable(&self, name: &str) -> Option<&str> {
+        self.recipe.env.get(name).map(String::as_str)
+    }
+
     /// Ends when the connection of now is lost. A stream that has left the HTTP client, such as a port-forward, does not know it.
     pub fn lost(&self) -> impl Future<Output = ()> + Send + use<> {
         let mut changes = self.state.subscribe();
@@ -280,7 +285,11 @@ pub mod tests {
     use crate::cluster::RUNTIME;
 
     pub fn connection(client: Client) -> Connection {
-        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new() };
+        connection_with(client, Env::new())
+    }
+
+    pub fn connection_with(client: Client, env: Env) -> Connection {
+        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env };
         Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), span: Span::none(), namespace: String::new() }
     }
 

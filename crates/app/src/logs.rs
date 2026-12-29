@@ -294,14 +294,15 @@ impl LogView {
         if labels.is_empty() && owner.is_empty() {
             return;
         }
-        let Some(kind) = self.link.cluster.kind("", "Pod").cloned() else {
+        let place = self.link.cluster.kind("", "Pod").and_then(|kind| Some((kind.clone(), self.link.cluster.query(kind, std::slice::from_ref(&self.namespace))?)));
+        let Some((kind, place)) = place else {
             if self.is_workload {
                 self.errors.insert(String::new(), "You may not list the pods of this workload.".into());
             }
             return;
         };
         let by_owner = labels.is_empty();
-        let query = Query { namespaces: vec![self.namespace.clone()], labels, ..Default::default() };
+        let query = Query { labels, ..place };
         let mut updates = self.link.cluster.follow(kind, query, Pod::read);
         self._pods = cx.spawn(async move |this, cx| {
             let mut found: HashMap<_, String> = HashMap::new();
@@ -312,7 +313,7 @@ impl LogView {
                         (rows, Vec::new())
                     }
                     watch::Update::Change(rows, deleted) => (rows, deleted),
-                    watch::Update::Complete => continue,
+                    watch::Update::Complete | watch::Update::Polled => continue,
                     watch::Update::Failed(_, error) => {
                         _ = this.update(cx, |this, cx| {
                             this.errors.insert(String::new(), error.into());

@@ -10,7 +10,7 @@ use tracing::warn;
 use crate::cluster::{RUNTIME, timed};
 use crate::edit::{self, Save};
 use crate::json::Json;
-use crate::watch::{Object, api};
+use crate::watch::{Object, Query, api, with_name};
 use crate::{Error, Result};
 
 /// One object of the cluster.
@@ -66,8 +66,22 @@ impl Target {
         api(&self.client, &self.api, self.namespace.as_deref())
     }
 
+    async fn find(&self) -> Option<Value> {
+        let list = timed(self.api().list(&ListParams::default().fields(&with_name(&self.name)))).await.ok()?;
+        let mut object = list.items.into_iter().next()?.value;
+        // Items of a list come without these two.
+        let fields = object.as_object_mut()?;
+        fields.insert("apiVersion".into(), self.api.api_version.clone().into());
+        fields.insert("kind".into(), self.api.kind.clone().into());
+        Some(object)
+    }
+
     pub async fn get(&self) -> Result<Value> {
-        let object = timed(self.api().get(&self.name)).await?.value;
+        let object = match timed(self.api().get(&self.name)).await {
+            // A role can allow only the list.
+            Err(error @ Error::Forbidden(_)) => self.find().await.ok_or(error)?,
+            object => object?.value,
+        };
         if self.uid.as_deref().is_some_and(|uid| uid != object.str("/metadata/uid")) {
             return Err(Error::Conflict(format!("{} {} is another object now. The one that you chose was deleted.", self.api.kind, self.name)));
         }
@@ -312,15 +326,16 @@ fn new_object(target: &Target, mut body: Value) -> Value {
     body
 }
 
-/// The namespace and the name of all objects of a kind. `fallback` is for a user who may not read the whole cluster.
-pub async fn names(client: &Client, resource: &ApiResource, fallback: &[String]) -> Result<Vec<(Option<String>, String)>> {
+/// The namespace and the name of all objects of a kind in the namespaces of `query`.
+pub async fn names(client: &Client, resource: &ApiResource, query: &Query) -> Result<Vec<(Option<String>, String)>> {
     let list = async |namespace: Option<&str>| timed(api(client, resource, namespace).list_metadata(&Default::default())).await;
-    let found = match list(None).await {
-        Ok(all) => all.items,
-        Err(error) if fallback.is_empty() => return Err(error),
-        Err(_) => {
+    let whole = if query.namespaces.is_empty() { Some(list(None).await) } else { None };
+    let found = match whole {
+        Some(Ok(all)) => all.items,
+        Some(Err(error)) if query.fallback.is_empty() => return Err(error),
+        whole => {
             let mut all = Vec::new();
-            for namespace in fallback {
+            for namespace in if whole.is_some() { &query.fallback } else { &query.namespaces } {
                 all.extend(list(Some(namespace)).await?.items);
             }
             all

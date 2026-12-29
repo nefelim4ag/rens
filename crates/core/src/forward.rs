@@ -17,7 +17,8 @@ use tokio::sync::Mutex;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cli::{Cli, KubectlForward};
-use crate::cluster::{RUNTIME, allowed, timed};
+use crate::access::may;
+use crate::cluster::{RUNTIME, timed};
 use crate::connection::Connection;
 use crate::{Error, Result};
 
@@ -73,7 +74,7 @@ impl Forward {
             ..Default::default()
         };
         // A server that cannot tell says no to the request itself.
-        if allowed(&route.client, right).await.is_ok_and(|allowed| !allowed) {
+        if may(&route.client, right).await.is_ok_and(|allowed| allowed != Some(true)) {
             return Ok(None);
         }
         let listeners = listen(&route.wanted.addresses, route.wanted.local).await?;

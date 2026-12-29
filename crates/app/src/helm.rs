@@ -24,8 +24,7 @@ use serde_json::Value;
 
 use crate::charts;
 use crate::dock::Dock;
-use crate::act::denied;
-use crate::drawer::{action, denied_action, frame, item, link, read_only, title_bar};
+use crate::drawer::{action, frame, item, link, read_only, title_bar};
 use crate::list::{ListEvent, now};
 use crate::store::store;
 use crate::theme::{ActiveTheme, pal, tone};
@@ -111,22 +110,22 @@ fn actions(release: &Release) -> Vec<(&'static str, &'static str, ReleaseChange,
     out
 }
 
-pub fn popup(dock: &Entity<Dock>, release: &Arc<Release>, window: &mut Window, cx: &mut App) -> Entity<PopupMenu> {
+/// The menu of a release. `None` when the role of the user allows nothing in it.
+pub fn popup(dock: &Entity<Dock>, release: &Arc<Release>, window: &mut Window, cx: &mut App) -> Option<Entity<PopupMenu>> {
+    let cluster = dock.read(cx).link.as_ref()?.cluster.clone();
+    let actions: Vec<_> = actions(release).into_iter().filter(|(_, _, change, _)| !cluster.is_release_denied(*change, release)).collect();
+    if actions.is_empty() {
+        return None;
+    }
     let (dock, release) = (dock.downgrade(), release.clone());
-    PopupMenu::build(window, cx, move |mut menu, _, cx| {
-        // The cluster can be disconnected while the menu opens.
-        let cluster = dock.upgrade().and_then(|dock| Some(dock.read(cx).link.as_ref()?.cluster.clone()));
-        for (icon, title, change, act) in actions(&release) {
-            if cluster.as_ref().is_some_and(|cluster| cluster.is_release_denied(change, &release)) {
-                menu = menu.item(ui::menu_item(icon, denied(title)).disabled(true));
-                continue;
-            }
+    Some(PopupMenu::build(window, cx, move |mut menu, _, _| {
+        for (icon, title, _, act) in actions {
             let (dock, release) = (dock.clone(), release.clone());
             // The cluster can be disconnected while the menu is open.
             menu = menu.item(ui::menu_item(icon, title).on_click(move |_, window, cx| _ = dock.update(cx, |dock, cx| act(dock, release.clone(), window, cx))));
         }
         menu
-    })
+    }))
 }
 
 impl Dock {
@@ -514,22 +513,17 @@ impl Render for ReleaseDrawer {
         };
         let buttons: Vec<_> = actions(&release)
             .into_iter()
-            .map(|(icon, title, change, f)| {
-                let id = SharedString::from(format!("act-{title}"));
-                if self.cluster.is_release_denied(change, &release) {
-                    return denied_action(id, icon, title).into_any_element();
-                }
-                action(id, icon, title).on_click(act(f)).test_support().into_any_element()
-            })
+            .filter(|(_, _, change, _)| !self.cluster.is_release_denied(*change, &release))
+            .map(|(icon, title, _, f)| action(SharedString::from(format!("act-{title}")), icon, title).on_click(act(f)).test_support().into_any_element())
             .collect();
         let is_read_only = self.cluster.is_release_denied(ReleaseChange::Upgrade, &release);
-        let upgrade = Button::new("upgrade").primary().label("Upgrade").disabled(is_read_only).min_w(px(150.)).on_click(act(charts::upgrade));
+        let upgrade = (!is_read_only).then(|| Button::new("upgrade").primary().label("Upgrade").min_w(px(150.)).on_click(act(charts::upgrade)));
         let (status, color) = status(&release);
         let badge = div().flex().child(div().px(px(6.)).py(px(3.)).rounded(px(3.)).map(|el| if color == Tone::Plain { el.bg(p.color_vague) } else { el.bg(tone(color, cx)).text_color(white()) }).child(status));
         let updated = format!("{} ago ({})", format::age(now() - release.updated), format::local_time(release.updated));
         let text = |text: &Arc<str>| SharedString::from(text.clone());
         let mut content = vec![
-            item("Chart", div().flex().items_center().justify_between().gap(px(8.)).child(text(&release.chart)).child(upgrade), cx).into_any_element(),
+            item("Chart", div().flex().items_center().justify_between().gap(px(8.)).child(text(&release.chart)).children(upgrade), cx).into_any_element(),
             item("Updated", updated, cx).into_any_element(),
             item("Namespace", SharedString::from(namespace(&release)), cx).into_any_element(),
             item("Version", text(&release.version), cx).into_any_element(),

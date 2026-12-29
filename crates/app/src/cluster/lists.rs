@@ -49,14 +49,15 @@ impl ClusterPane {
     }
 
     /// The namespaces that the user chose.
-    pub(super) fn query(&self, cluster: &Cluster, cx: &App) -> Query {
+    pub(super) fn selected(&self, cluster: &Cluster, cx: &App) -> Vec<String> {
         let selected = self.namespaces.read(cx).selected.clone();
-        Query {
-            // Without the right to list namespaces, `all` means the ones that are known.
-            namespaces: if selected.is_empty() && cluster.namespaces_are_fixed { cluster.namespaces.clone() } else { selected },
-            fallback: cluster.namespaces.clone(),
-            ..Default::default()
-        }
+        // Without the right to list namespaces, `all` means the ones that are known.
+        if selected.is_empty() && cluster.namespaces_are_fixed { cluster.namespaces.clone() } else { selected }
+    }
+
+    /// The part of these namespaces where the user may list the kind. `None` when there is none.
+    pub(super) fn query(&self, cluster: &Cluster, kind: &Kind, cx: &App) -> Option<Query> {
+        cluster.query(kind, &self.selected(cluster, cx))
     }
 
     /// The CPU and the memory of the pods, from metrics-server, and the newest warning of each pod with issues.
@@ -89,8 +90,9 @@ impl ClusterPane {
                 }
             }
         });
-        let Some(events) = cluster.kind("", "Event").cloned() else { return vec![poll] };
-        let query = Query { fields: "type=Warning,involvedObject.kind=Pod".into(), ..query.clone() };
+        let events = cluster.kind("", "Event").and_then(|events| Some((events.clone(), self.query(cluster, events, cx)?)));
+        let Some((events, query)) = events else { return vec![poll] };
+        let query = Query { fields: "type=Warning,involvedObject.kind=Pod".into(), ..query };
         // Without the right to read events, the tip has only what the pod says.
         let mut texts = Gather::<Items<Warning>>::default().with(Some(cluster.follow(events, query, Warning::read)), |s| Some(s)).count(pod_warnings);
         let list = list.downgrade();
@@ -136,8 +138,8 @@ impl ClusterPane {
                 }
             }
         });
-        let Some(pods) = cluster.kind("", "Pod").cloned() else { return vec![poll] };
-        let pods = cluster.follow(pods, Query { fallback: cluster.namespaces.clone(), ..Query::default() }, Pod::read);
+        let Some((pods, all)) = cluster.kind("", "Pod").and_then(|pods| Some((pods.clone(), cluster.query(pods, &[])?))) else { return vec![poll] };
+        let pods = cluster.follow(pods, all, Pod::read);
         // Without any pods there is only an error, and the cells stay as they were.
         let mut asked = Gather::<Items<Pod>>::default().with(Some(pods), |s| Some(s)).count(|pods| (!pods.is_empty() || pods.error().is_none()).then(|| requests(pods)));
         let list = list.downgrade();
@@ -193,10 +195,11 @@ impl ClusterPane {
                     let asked = this.update(&mut cx, |this, cx| {
                         let Status::Ready(cluster) = &this.status else { return None };
                         let kind = cluster.kind(group, name)?.clone();
-                        (!this.is_open(&kind.table) && !this.kept.has(&kind.table)).then(|| (cluster.clone(), kind, this.query(cluster, cx)))
+                        let query = this.query(cluster, &kind, cx)?;
+                        (!this.is_open(&kind.table) && !this.kept.has(&kind.table)).then(|| (cluster.clone(), kind, query))
                     });
                     let Ok(Some((cluster, kind, query))) = asked else { return };
-                    let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
+                    let namespaces = query.namespaces.clone();
                     let table = kind.table.to_string();
                     // A list that fails here shows its error when the user opens it.
                     let Ok(Some(rows)) = ask(async move { Ok(cluster.rows(kind, query).await) }).await else { return };
@@ -219,29 +222,39 @@ impl ClusterPane {
         let list = cx.new(|cx| {
             let mut list = ListView::new(kind.title.to_string(), kind.columns.to_vec().into(), layout, window, cx);
             list.filters = filters;
-            list.add = create::is_known(&kind.api.kind).then(|| format!("Create {}", kind.api.kind).into());
             list
         });
         self.show_list(list.clone(), table.clone(), Rows::Kind(kind.api.clone()), window, cx);
-        let query = self.query(cluster, cx);
-        let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
+        let Some(query) = self.query(cluster, &kind, cx) else {
+            let error = format!("Your role does not allow you to list {} in the chosen namespaces.", kind.title);
+            return list.update(cx, |list, cx| list.set_error(Some(error.into()), cx));
+        };
+        let namespaces = query.namespaces.clone();
         // The columns of a custom resource can change.
         if let Some(rows) = self.kept.get(&table, &namespaces).filter(|rows| rows.iter().all(|r| r.cells.len() == kind.columns.len())) {
             list.update(cx, |list, cx| list.update_rows(Update::Change(rows, Vec::new()), cx));
         }
         self.keeps = Some((table.clone(), namespaces.clone()));
         self._extra = match &*table {
-            "storage_volume_claims" => vec![self.follow_claims(cluster, query.clone(), &list, cx)],
+            "storage_volume_claims" => vec![self.follow_claims(cluster, &list, cx)],
             "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx),
             "nodes" => self.follow_nodes(cluster, &list, cx),
             _ => Vec::new(),
         };
+        if create::is_known(&kind.api.kind) {
+            self._extra.push(self.offer_create(cluster, kind.clone(), &list, cx));
+        }
+        // The list of namespaces hides those that the user cannot use.
+        let hides = (kind.api.group.is_empty() && kind.api.kind == "Namespace").then(|| cluster.clone());
         let mut rows = cluster.list(kind, query);
         self._watch = cx.spawn({
             let list = list.downgrade();
             async move |this, cx| {
                 loop {
-                    let update = rows.next().await;
+                    let mut update = rows.next().await;
+                    if let Some(cluster) = &hides {
+                        update = update.keep(|row| cluster.shows(&row.name));
+                    }
                     let is_complete = matches!(update, Update::Complete);
                     if list.update(cx, |list, cx| list.update_rows(update, cx)).is_err() {
                         return;
@@ -254,10 +267,29 @@ impl ClusterPane {
         });
     }
 
+    /// Shows the button that makes a new object, when the role of the user allows it.
+    fn offer_create(&self, cluster: &Cluster, kind: Arc<Kind>, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
+        let mut namespaces = self.selected(cluster, cx);
+        if namespaces.is_empty() {
+            namespaces.clone_from(&cluster.namespaces);
+        }
+        let (cluster, list) = (cluster.clone(), list.downgrade());
+        cx.spawn(async move |_, cx| {
+            let tip = format!("Create {}", kind.api.kind);
+            if ask(async move { Ok(cluster.may_create(&kind, &namespaces).await) }).await.unwrap_or(true) {
+                // The list can be closed before the answer comes.
+                _ = list.update(cx, |list, cx| {
+                    list.add = Some(tip.into());
+                    cx.notify();
+                });
+            }
+        })
+    }
+
     /// The pods of each claim, for the list of claims. The API does not have them in the claim.
-    pub(super) fn follow_claims(&self, cluster: &Cluster, query: Query, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
+    pub(super) fn follow_claims(&self, cluster: &Cluster, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
         let (Some(pods), Some(claims)) = (cluster.kind("", "Pod").cloned(), cluster.kind("", "PersistentVolumeClaim")) else { return Task::ready(()) };
-        let Some(column) = claims.column("pods") else { return Task::ready(()) };
+        let (Some(column), Some(query)) = (claims.column("pods"), self.query(cluster, &pods, cx)) else { return Task::ready(()) };
         // After a failure the column stays as it was. The list of claims shows an error of its own.
         let mut names = Gather::<Items<Pod>>::default().with(Some(cluster.follow(pods, query, Pod::read)), |s| Some(s)).count(claim_pods);
         let list = list.downgrade();
@@ -414,8 +446,7 @@ impl ClusterPane {
             _ = work.await;
             // The cluster can be disconnected before the answer comes.
             _ = this.update_in(cx, |this, window, cx| {
-                if let Some(dock) = &this.dock {
-                    let menu = helm::popup(dock, &release, window, cx);
+                if let Some(menu) = this.dock.clone().and_then(|dock| helm::popup(&dock, &release, window, cx)) {
                     this.show_menu(menu, at, window, cx);
                 }
             });

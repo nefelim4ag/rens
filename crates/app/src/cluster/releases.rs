@@ -25,13 +25,16 @@ impl ClusterPane {
         });
         self.show_list(list.clone(), helm::TABLE.into(), Rows::Releases, window, cx);
         // A release can have a megabyte.
-        let query = Query { labels: RELEASE_LABELS.into(), page: 25, ..self.query(cluster, cx) };
-        let kinds: Vec<_> = ["Secret", "ConfigMap"].into_iter().filter_map(|k| cluster.kind("", k).map(|kind| (k, kind.clone()))).collect();
-        let hidden = (!kinds.iter().any(|(name, _)| *name == "Secret")).then_some("You may not list Secrets in this cluster. Helm keeps its releases there.");
+        let kinds: Vec<_> = ["Secret", "ConfigMap"].into_iter().filter_map(|name| {
+            let kind = cluster.kind("", name)?.clone();
+            let query = Query { labels: RELEASE_LABELS.into(), page: 25, ..self.query(cluster, &kind, cx)? };
+            Some((name, kind, query))
+        }).collect();
+        let hidden = (!kinds.iter().any(|(name, ..)| *name == "Secret")).then_some("You may not list Secrets here. Helm keeps its releases there.");
         if let (true, Some(hidden)) = (kinds.is_empty(), hidden) {
             return list.update(cx, |list, cx| list.set_error(Some(hidden.into()), cx));
         }
-        let lists: Vec<_> = kinds.into_iter().map(|(name, kind)| (name, cluster.follow(kind, query.clone(), move |object| Release::read(name, object)))).collect();
+        let lists: Vec<_> = kinds.into_iter().map(|(name, kind, query)| (name, cluster.follow(kind, query, move |object| Release::read(name, object)))).collect();
         self._watch = cx.spawn_in(window, async move |this, cx| {
             // The first list has the default place of releases, so the screen waits for it.
             let mut lists: Vec<_> = lists.into_iter().map(|(_, list)| (list, Items::default(), false)).collect();

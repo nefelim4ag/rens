@@ -36,7 +36,7 @@ use rens_core::model::{Cell, ObjectRef, Row};
 use rens_core::overview::{Pod, PodWarnings, Requests, Warning, claim_pods, fill_node, fill_pod, fill_warning, pod_warnings, requests};
 use rens_core::prometheus::{Answer, Prometheus, Range, Scope};
 use rens_core::shared::Gather;
-use rens_core::state::Favorite;
+use rens_core::state::{ClusterSettings, Favorite};
 use rens_core::usage::{self, Usages};
 use rens_core::watch::{Items, Kept, Query, Update};
 
@@ -56,7 +56,7 @@ use crate::theme::pal;
 use link::Health;
 pub use namespaces::NamespaceFilter;
 use namespaces::NamespacesChanged;
-use sidebar::{Child, DragName, GROUPS, own_pages};
+use sidebar::{Child, DragName, GROUPS, has_workloads, own_pages};
 use crate::ui::{self, px};
 
 const SIDEBAR_WIDTH: f32 = 200.;
@@ -126,6 +126,8 @@ pub struct ClusterPane {
     /// When the pane was on the screen the last time.
     seen: Instant,
     health: Health,
+    /// The settings of the last check of the permissions.
+    checked: (Vec<String>, bool),
     _link: Task<()>,
     /// The tabs under the list, while the cluster is connected.
     dock: Option<Entity<Dock>>,
@@ -190,6 +192,7 @@ impl ClusterPane {
             source: None,
             seen: Instant::now(),
             health: Health::default(),
+            checked: Default::default(),
             _link: Task::ready(()),
             dock: None,
             menu: None,
@@ -286,6 +289,7 @@ impl ClusterPane {
     /// The ages on the screen run also when the cluster sends no change.
     pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.seen = Instant::now();
+        self.check_settings(window, cx);
         // The user changed how the cluster finds its metrics. A panel with text of the user can finish first.
         if !self.drawer.as_ref().is_some_and(|d| d.is_changed(cx))
             && self.source.as_ref().is_some_and(|s| !s.is_for(&store(cx).read(cx).settings(&self.entry.id).preferences)) {
@@ -324,11 +328,11 @@ impl ClusterPane {
             self.open_releases(&cluster, window, cx);
         } else if page == CHARTS {
             self.open_charts(window, cx);
-        } else if page == WORKLOADS {
+        } else if page == WORKLOADS && has_workloads(&cluster) {
             self.open_workloads(cluster, window, cx);
         } else if page == CLUSTER && cluster.kind("", "Node").is_some() {
             self.open_cluster(cluster, window, cx);
-        } else if page == CLUSTER {
+        } else if page == CLUSTER && has_workloads(&cluster) {
             // A user who may not see the nodes starts with the workloads.
             return self.open_page(WORKLOADS.into(), window, cx);
         } else if let Some(kind) = cluster.kind(group, name).cloned() {
@@ -355,11 +359,11 @@ impl ClusterPane {
                     }
                 });
             });
-        } else if let Some(first) = cluster.kinds.first().map(|k| key(&k.api.group, &k.api.kind)).filter(|first| *first != page) {
-            // The saved page is of a kind that this cluster does not have now.
-            return self.open_page(first, window, cx);
-        } else if cluster.kinds.is_empty() {
-            self.log = vec!["You have no permission to list objects in the known namespaces. Add your namespaces to Accessible Namespaces in the settings of the cluster.".into()];
+        } else if let Some(first) = cluster.kinds.iter().map(|k| &k.api).chain(cluster.custom.iter().map(|c| &c.api)).next() {
+            // The saved page is of a kind that this cluster does not have now, or that the role does not allow.
+            return self.open_page(key(&first.group, &first.kind), window, cx);
+        } else {
+            self.close_list(cx);
         }
         if self.page != page {
             self.drawer = None;
@@ -376,16 +380,16 @@ impl ClusterPane {
         let page = cx.new(|cx| ClusterOverview::new(cluster, entry, source, window, cx));
         self._list_events = vec![
             cx.subscribe_in(&page, window, |this, _, event: &ListEvent, window, cx| this.on_link(event, window, cx)),
-            cx.subscribe(&page, |_, _, _: &OpenSettings, cx| cx.emit(OpenSettings)),
+            cx.subscribe(&page, |_, _, _: &OpenSettings, cx| cx.emit(OpenSettings::Top)),
         ];
         self.overview = Some(Overview::Cluster(page));
     }
 
     fn open_workloads(&mut self, cluster: Arc<Cluster>, window: &mut Window, cx: &mut Context<Self>) {
         self.close_list(cx);
-        let (query, chosen) = (self.query(&cluster, cx), self.namespaces.read(cx).selected.len());
+        let (namespaces, chosen) = (self.selected(&cluster, cx), self.namespaces.read(cx).selected.len());
         let filter = self.namespaces.clone();
-        let page = cx.new(|cx| WorkloadsOverview::new(cluster, filter, query, chosen, window, cx));
+        let page = cx.new(|cx| WorkloadsOverview::new(cluster, filter, &namespaces, chosen, window, cx));
         self._list_events = vec![cx.subscribe_in(&page, window, |this, _, event: &ListEvent, window, cx| this.on_link(event, window, cx))];
         self.overview = Some(Overview::Workloads(page));
     }
@@ -432,6 +436,29 @@ impl ClusterPane {
             list.update(cx, |list, cx| list.set_open(None, cx));
         }
         cx.notify();
+    }
+
+    /// The role of the user allows no list, or Rens does not know where.
+    fn render_nothing(&self, cluster: &Cluster, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = pal(cx);
+        let names = cluster.namespaces.join(", ");
+        let text = if names.is_empty() {
+            "Your role does not allow you to list the namespaces of this cluster. Ask your administrator for the names of your namespaces, and add them to Accessible Namespaces in the settings.".to_owned()
+        } else {
+            format!("Your role does not allow you to list objects in these namespaces: {names}. You can change them in Accessible Namespaces in the settings.")
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .p(px(24.))
+            .child(ui::material("lock", 70.))
+            .child(div().text_size(px(16.)).text_color(p.text_color_accent).child("You have no access here yet"))
+            .child(div().max_w(px(560.)).text_center().text_color(p.text_color_secondary).child(text))
+            .child(Button::new("access-settings").primary().label("Open Settings").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSettings::Namespaces))))
     }
 
     fn render_status(&self, error: Option<&SharedString>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -514,6 +541,7 @@ impl Render for ClusterPane {
                                     (Some(list), _) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()).into_any_element(),
                                     (None, Some(Overview::Cluster(page))) => div().flex_1().min_h_0().child(page.clone()).into_any_element(),
                                     (None, Some(Overview::Workloads(page))) => div().flex_1().min_h_0().child(page.clone()).into_any_element(),
+                                    (None, None) if cluster.kinds.is_empty() && cluster.custom.is_empty() => self.render_nothing(&cluster, cx).into_any_element(),
                                     (None, None) => div().flex_1().p(px(16.)).children(self.log.last().cloned()).into_any_element(),
                                 })
                             })

@@ -28,7 +28,11 @@ use crate::theme::{pal, tone};
 use crate::ui::{self, px};
 
 /// The user wants to change how the cluster finds its metrics.
-pub struct OpenSettings;
+pub enum OpenSettings {
+    Top,
+    /// The part with the accessible namespaces.
+    Namespaces,
+}
 
 fn has_cards(cx: &App) -> bool {
     store(cx).read(cx).state.preferences.overview_style == "cards"
@@ -80,14 +84,13 @@ impl ClusterOverview {
             // The user chose another resource or style. The next `tick` sees another range or role.
             cx.observe(&store(cx), |this, _, cx| this.show_chart(cx)),
         ];
-        let all = Query { fallback: cluster.namespaces.clone(), ..Query::default() };
-        let warnings = Query { fields: "type=Warning".into(), ..all.clone() };
-        let reader = |name: &str| cluster.kind("", name).cloned();
+        let reader = |name: &str| cluster.kind("", name).and_then(|kind| Some((kind.clone(), cluster.query(kind, &[])?)));
+        let warnings = |all: Query| Query { fields: "type=Warning".into(), ..all };
         let version = cluster.version.clone();
         let mut facts = Gather::<ClusterLists>::default()
-            .with(reader("Node").map(|kind| cluster.follow(kind, all.clone(), Node::read)), |s| Some(&mut s.nodes))
-            .with(reader("Pod").map(|kind| cluster.follow(kind, all.clone(), Pod::read)), |s| Some(&mut s.pods))
-            .with(reader("Event").map(|kind| cluster.follow(kind, warnings, Warning::read)), |s| Some(&mut s.warnings))
+            .with(reader("Node").map(|(kind, all)| cluster.follow(kind, all, Node::read)), |s| Some(&mut s.nodes))
+            .with(reader("Pod").map(|(kind, all)| cluster.follow(kind, all, Pod::read)), |s| Some(&mut s.pods))
+            .with(reader("Event").map(|(kind, all)| cluster.follow(kind, warnings(all), Warning::read)), |s| Some(&mut s.warnings))
             .count(move |lists| ClusterFacts::of(lists, &version));
         let _watch = cx.spawn(async move |this, cx| {
             while let Some(facts) = facts.updates.next().await {
@@ -260,7 +263,7 @@ impl ClusterOverview {
                     .cursor_pointer()
                     .role(Role::Link)
                     .aria_label("Open cluster settings")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSettings)))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSettings::Top)))
                     .child("Open cluster settings")
                     .test_support(),
             )
@@ -472,6 +475,8 @@ pub struct WorkloadsOverview {
     counts: Vec<Count>,
     errors: Vec<String>,
     events: Entity<ListView>,
+    /// Without the right to list the events the page does not show them.
+    has_events: bool,
     _watches: Vec<Task<()>>,
     _events: Subscription,
 }
@@ -479,7 +484,7 @@ pub struct WorkloadsOverview {
 impl EventEmitter<ListEvent> for WorkloadsOverview {}
 
 impl WorkloadsOverview {
-    pub fn new(cluster: Arc<Cluster>, filter: Entity<NamespaceFilter>, query: Query, chosen: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(cluster: Arc<Cluster>, filter: Entity<NamespaceFilter>, namespaces: &[String], chosen: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let kind = cluster.kind("", "Event").cloned();
         let events = cx.new(|cx| {
             let columns = kind.as_ref().map(|k: &Arc<Kind>| k.columns.to_vec()).unwrap_or_default();
@@ -493,13 +498,14 @@ impl WorkloadsOverview {
             ListEvent::Namespace(name) => cx.emit(ListEvent::Namespace(name.clone())),
             _ => {}
         });
-        let reader = |group: &str, name: &str| cluster.kind(group, name).cloned();
-        let mut lists = Gather::<WorkloadLists>::default().with(reader("", "Pod").map(|kind| cluster.follow(kind, query.clone(), Pod::read)), |s| Some(&mut s.pods));
+        // The user can have the right to list some kinds in only some of the namespaces.
+        let reader = |group: &str, name: &str| cluster.kind(group, name).and_then(|kind| Some((kind.clone(), cluster.query(kind, namespaces)?)));
+        let mut lists = Gather::<WorkloadLists>::default().with(reader("", "Pod").map(|(kind, query)| cluster.follow(kind, query, Pod::read)), |s| Some(&mut s.pods));
         for (n, (group, name, ..)) in WORKLOADS.into_iter().enumerate() {
             let read = if name == "Deployment" { Workload::read_deployment } else { Workload::read };
-            lists = lists.with(reader(group, name).map(|kind| cluster.follow(kind, query.clone(), read)), move |s| s.workloads.get_mut(n));
+            lists = lists.with(reader(group, name).map(|(kind, query)| cluster.follow(kind, query, read)), move |s| s.workloads.get_mut(n));
         }
-        let known: Vec<_> = cluster.kinds.iter().map(|k| k.api.kind.clone()).collect();
+        let known: Vec<_> = cluster.kinds.iter().filter(|kind| cluster.query(kind, namespaces).is_some()).map(|k| k.api.kind.clone()).collect();
         let mut results = lists.count(counts);
         let mut _watches = vec![cx.spawn(async move |this, cx| {
             while let Some((mut counts, errors)) = results.updates.next().await {
@@ -513,7 +519,9 @@ impl WorkloadsOverview {
                 }
             }
         })];
-        if let Some(kind) = kind {
+        let own = reader("", "Event");
+        let has_events = own.is_some();
+        if let Some((kind, query)) = own {
             let mut rows = cluster.list(kind, query);
             let list = events.downgrade();
             _watches.push(cx.spawn(async move |this, cx| {
@@ -525,10 +533,8 @@ impl WorkloadsOverview {
                     }
                 }
             }));
-        } else {
-            events.update(cx, |list, cx| list.set_error(Some("Your role does not allow you to list the events.".into()), cx));
         }
-        Self { filter, chosen, counts: Vec::new(), errors: Vec::new(), events, _watches, _events }
+        Self { filter, chosen, counts: Vec::new(), errors: Vec::new(), events, has_events, _watches, _events }
     }
 
     pub fn tick(&self, cx: &mut Context<Self>) {
@@ -628,6 +634,6 @@ impl Render for WorkloadsOverview {
             .gap(px(16.))
             .child(head)
             .child(statuses.children(items).children(fill))
-            .child(div().flex_none().bg(p.content_color).child(title).child(div().h(px((rows + 1.) * ROW_HEIGHT + 24.)).child(self.events.clone())))
+            .when(self.has_events, |el| el.child(div().flex_none().bg(p.content_color).child(title).child(div().h(px((rows + 1.) * ROW_HEIGHT + 24.)).child(self.events.clone()))))
     }
 }

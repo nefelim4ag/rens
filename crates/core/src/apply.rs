@@ -155,32 +155,39 @@ impl Wanted {
     }
 
     /// Changes the object to the text. The text also wins where somebody else owns a field, so show the plan first.
-    /// `uid` is the object that the user saw. Without it the object must be new.
-    pub async fn apply(&self, uid: Option<&str>) -> Result<Value> {
+    /// `seen` is the object `before` in that plan. It is a conflict when the object is different now, because the user did not see that.
+    pub async fn apply(&self, seen: &Value) -> Result<Value> {
+        if seen.is_null() {
+            return self.create().await;
+        }
         for _ in 0..5 {
-            let now = self.now().await?;
-            let Some((now, uid)) = now.as_ref().zip(uid) else {
-                return if uid.is_none() { self.create().await } else { Err(Error::Gone(format!("{} was deleted.", self.title()))) };
-            };
-            if now.str("/metadata/uid") != uid {
+            let Some(mut now) = self.now().await? else { return Err(Error::Gone(format!("{} was deleted.", self.title()))) };
+            if now.str("/metadata/uid") != seen.str("/metadata/uid") {
                 return Err(Error::Conflict(format!("{} is another object now. The one that you saw was deleted.", self.title())));
             }
-            if let Some(patch) = adopt(now) {
+            if content(&now) != content(seen) {
+                return Err(Error::Conflict(format!("{} is not as you saw it any more.", self.title())));
+            }
+            if let Some(patch) = adopt(&now) {
                 let patch = Patch::<Value>::Json(serde_json::from_value(patch).map_err(|e| Error::Invalid(e.to_string()))?);
                 let params = PatchParams { field_manager: Some(APPLIER.into()), ..PatchParams::default() };
                 let objects = self.objects();
                 let request = async {
                     match objects.patch(self.name(), &params, &patch).await {
                         // The object is newer now.
-                        Err(kube::Error::Api(status)) if status.code == 409 => Ok(false),
-                        answer => answer.map(|_| true),
+                        Err(kube::Error::Api(status)) if status.code == 409 => Ok(None),
+                        answer => answer.map(Some),
                     }
                 };
-                if !timed(request).await? {
-                    continue;
-                }
+                let Some(adopted) = timed(request).await? else { continue };
+                now = adopted.value;
             }
-            if let Ok(after) = self.patch(&body_for(&self.body, now), false, true).await? {
+            let mut body = body_for(&self.body, &now);
+            if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
+                // The server refuses this when the object is newer. Then the next round compares again.
+                metadata.insert("resourceVersion".into(), now.at("/metadata/resourceVersion").clone());
+            }
+            if let Ok(after) = self.patch(&body, false, true).await? {
                 return Ok(after);
             }
         }
@@ -202,6 +209,20 @@ impl Wanted {
         };
         timed(request).await
     }
+}
+
+/// The object without what the cluster itself changes all the time.
+fn content(object: &Value) -> Value {
+    let mut object = object.clone();
+    if let Some(fields) = object.as_object_mut() {
+        fields.shift_remove("status");
+    }
+    if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
+        for field in ["managedFields", "resourceVersion", "generation"] {
+            metadata.shift_remove(field);
+        }
+    }
+    object
 }
 
 /// The text for the object of now.
@@ -340,7 +361,52 @@ fn settle(object: &mut Value, new: &Value, place: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+    use crate::cluster::RUNTIME;
+    use crate::kinds::KINDS;
+
+    /// Applies a text to the object `now` that the user saw as `seen`. Returns the answer and the bodies of the patches. The server refuses the first `refusals` patches.
+    fn applied(seen: &Value, now: &Value, refusals: usize) -> (Result<Value>, Vec<Value>) {
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let (sent, object) = (patches.clone(), now.clone());
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let (sent, object) = (sent.clone(), object.clone());
+            async move {
+                let is_patch = request.method() == http::Method::PATCH;
+                let body = request.into_body().collect_bytes().await.unwrap();
+                let mut refused = false;
+                if is_patch {
+                    let mut sent = sent.lock().unwrap();
+                    sent.push(serde_json::from_slice(&body).unwrap());
+                    refused = sent.len() <= refusals;
+                }
+                let status = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Conflict", "message": "newer", "code": 409});
+                let (code, answer) = if refused { (409, status) } else { (200, object) };
+                Ok::<_, std::convert::Infallible>(http::Response::builder().status(code).body(kube::client::Body::from(answer.to_string().into_bytes())).unwrap())
+            }
+        });
+        let _context = RUNTIME.enter();
+        let api = KINDS.iter().find(|k| k.api.kind == "ConfigMap").unwrap().api.clone();
+        let body = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "demo"}, "data": {"k": "mine"}});
+        let wanted = Wanted { client: Client::new(service, "demo"), api, namespace: Some("demo".into()), body };
+        let answer = RUNTIME.block_on(wanted.apply(seen));
+        let patches = patches.lock().unwrap().clone();
+        (answer, patches)
+    }
+
+    #[test]
+    fn an_apply_keeps_a_change_that_the_user_did_not_see() {
+        let object = |version: &str, value: &str, status: &str| json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "demo", "uid": "u", "resourceVersion": version, "managedFields": [{"manager": version}]}, "data": {"k": value}, "status": status});
+        let seen = object("1", "old", "x");
+        let (answer, patches) = applied(&seen, &object("2", "theirs", "x"), 0);
+        assert!(matches!(answer, Err(Error::Conflict(_))) && patches.is_empty());
+        // A new status is no reason to ask again. The server gets the version that Rens compared.
+        let (answer, patches) = applied(&seen, &object("2", "old", "y"), 1);
+        assert!(answer.is_ok());
+        assert_eq!(patches.iter().map(|body| body.str("/metadata/resourceVersion")).collect::<Vec<_>>(), ["2", "2"]);
+    }
 
     fn entry(manager: &str, operation: &str, fields: Value) -> Value {
         json!({"manager": manager, "operation": operation, "apiVersion": "v1", "fieldsV1": fields})

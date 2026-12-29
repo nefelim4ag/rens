@@ -1,31 +1,12 @@
 //! What pods and nodes use now, from metrics-server.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use kube::Client;
 use serde_json::Value;
 
 use crate::Result;
 use crate::cluster::timed;
-use crate::format::quantity;
 use crate::json::Json;
-
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct Usage {
-    pub cpu: f64,
-    pub memory: f64,
-}
-
-impl Usage {
-    fn read(object: &Value) -> Self {
-        let number = |path| quantity(object.str(path)).unwrap_or_default();
-        Self { cpu: number("/usage/cpu"), memory: number("/usage/memory") }
-    }
-}
-
-/// The namespace, which nodes do not have, and the name.
-pub type Usages = HashMap<(Option<Arc<str>>, Arc<str>), Usage>;
+pub use rens_domain::metrics::{Usage, Usages};
 
 async fn read(client: &Client, path: &str) -> Result<Usages> {
     let request = http::Request::get(format!("/apis/metrics.k8s.io/v1beta1/{path}")).body(Vec::new());

@@ -7,14 +7,15 @@ use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::*;
 use rens_core::kinds::Column;
 use rens_core::model::{Brick, Cell, ObjectRef, Row, Tone};
+use rens_core::table;
 use rens_core::watch::Update;
 
-use crate::list::{Layout, ListView, ROW_HEIGHT};
+use crate::list::{Layout, ListView, ROW_HEIGHT, sort};
 use crate::theme::pal;
 
 const ROWS: usize = 10_000;
-/// The rows for the cost of one changed row.
-const MANY: usize = 30_000;
+/// The rows for the cost of a sort and of one changed row.
+const MANY: usize = 50_000;
 const FRAMES: usize = 600;
 
 pub struct Bench {
@@ -46,7 +47,7 @@ fn rows(count: usize, generation: usize) -> Vec<Arc<Row>> {
                     Cell::Text(name),
                     link("Namespace".into(), namespace),
                     Cell::Bricks(
-                        (0..1 + i % 3)
+                        (0..=(i % 3))
                             .map(|_| Brick { tone: if bad { Tone::Warning } else { Tone::Ok }, filled: !bad, tip: "".into() })
                             .collect(),
                     ),
@@ -84,13 +85,31 @@ impl Bench {
         let list = cx.new(|cx| {
             let mut list = ListView::new("Pods", columns.into(), Layout::default(), window, cx);
             for count in [MANY, ROWS] {
-                list.update_rows(Update::Reset(None, rows(count, 0)), cx);
-                let (changed, times) = (rows(100, 1), 100);
+                let (all, new) = (rows(count, 0), rows(100, 1));
                 let started = Instant::now();
-                for row in changed.iter().take(times) {
-                    list.update_rows(Update::Change(vec![row.clone()], Vec::new()), cx);
-                }
-                println!("one changed row of {count}: {:?}", started.elapsed() / times as u32);
+                let sorted = sort(all.clone(), None, "", (0, true));
+                println!("sort in the background, {count} rows: {:?}", started.elapsed());
+                let changes: Vec<_> = new.iter().zip(&all).map(|(new, old)| (Some(old.clone()), Some(new.clone()))).collect();
+                let (times, mut visible) = (changes.len() as u32, sorted.visible.clone());
+                let started = Instant::now();
+                table::change(&mut visible, changes, "", (0, true));
+                println!("one changed row of {count}: {:?}", started.elapsed() / times);
+                let started = Instant::now();
+                list.update_rows(Update::Reset(None, all.clone()), cx);
+                let begun = started.elapsed();
+                let started = Instant::now();
+                list.end_sort(sorted, cx);
+                println!("the UI thread, {count} new rows: {begun:?} before the sort and {:?} after it", started.elapsed());
+                let fill = |row: &mut Row| row.cells[3] = Cell::Number(1., format!("{:.3}", row.name.len() as f64).into());
+                let started = Instant::now();
+                let sorted = sort(all, Some(&fill), "", (0, true));
+                println!("one new cell in each of {count} rows in the background: {:?}", started.elapsed());
+                let started = Instant::now();
+                list.set_fill(fill, cx);
+                let begun = started.elapsed();
+                let started = Instant::now();
+                list.end_sort(sorted, cx);
+                println!("the UI thread, one new cell in each of {count} rows: {begun:?} before the sort and {:?} after it", started.elapsed());
             }
             list
         });
@@ -126,7 +145,7 @@ impl Bench {
             let started = Instant::now();
             self.list.update(cx, |list, cx| list.update_rows(Update::Reset(None, rows), cx));
             if frame == 29 {
-                println!("sort and filter {:?}", started.elapsed());
+                println!("new rows on the UI thread {:?}", started.elapsed());
             }
         }
         window.on_next_frame(cx.listener_frame());

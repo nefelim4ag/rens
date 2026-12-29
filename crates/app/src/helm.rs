@@ -13,17 +13,19 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Target, run};
+use rens_core::actions::{Target, ask, run};
 use rens_core::cluster::Cluster;
 use rens_core::helm::{self, Change, Details, Helm, Release, Revision};
 use rens_core::kinds::{Column, group_of};
+use rens_core::rights::ReleaseChange;
 use rens_core::model::{Cell, ObjectRef, Row, Tone};
 use rens_core::{edit, format, json};
 use serde_json::Value;
 
 use crate::charts;
 use crate::dock::Dock;
-use crate::drawer::{action, frame, item, link, title_bar};
+use crate::act::denied;
+use crate::drawer::{action, denied_action, frame, item, link, read_only, title_bar};
 use crate::list::{ListEvent, now};
 use crate::store::store;
 use crate::theme::{ActiveTheme, pal, tone};
@@ -98,21 +100,27 @@ pub fn row(release: &Release) -> Arc<Row> {
 
 type Act = fn(&mut Dock, Arc<Release>, &mut Window, &mut Context<Dock>);
 
-/// What the user can do with a release: the icon, the title and the work.
-fn actions(release: &Release) -> Vec<(&'static str, &'static str, Act)> {
-    let mut out: Vec<(&str, &str, Act)> = Vec::new();
+/// What the user can do with a release: the icon, the title, the kind of the change and the work.
+fn actions(release: &Release) -> Vec<(&'static str, &'static str, ReleaseChange, Act)> {
+    let mut out: Vec<(&str, &str, ReleaseChange, Act)> = Vec::new();
     if release.revision > 1 {
-        out.push(("history", "Rollback", |dock, release, window, cx| dock.rollback_dialog(release, window, cx)));
+        out.push(("history", "Rollback", ReleaseChange::Upgrade, |dock, release, window, cx| dock.rollback_dialog(release, window, cx)));
     }
-    out.push(("refresh", "Upgrade", |dock, release, window, cx| charts::upgrade(dock, release, window, cx)));
-    out.push(("delete", "Delete", |dock, release, window, cx| dock.uninstall(vec![release], window, cx)));
+    out.push(("refresh", "Upgrade", ReleaseChange::Upgrade, |dock, release, window, cx| charts::upgrade(dock, release, window, cx)));
+    out.push(("delete", "Delete", ReleaseChange::Uninstall, |dock, release, window, cx| dock.uninstall(vec![release], window, cx)));
     out
 }
 
 pub fn popup(dock: &Entity<Dock>, release: &Arc<Release>, window: &mut Window, cx: &mut App) -> Entity<PopupMenu> {
     let (dock, release) = (dock.downgrade(), release.clone());
-    PopupMenu::build(window, cx, move |mut menu, _, _| {
-        for (icon, title, act) in actions(&release) {
+    PopupMenu::build(window, cx, move |mut menu, _, cx| {
+        // The cluster can be disconnected while the menu opens.
+        let cluster = dock.upgrade().and_then(|dock| Some(dock.read(cx).link.as_ref()?.cluster.clone()));
+        for (icon, title, change, act) in actions(&release) {
+            if cluster.as_ref().is_some_and(|cluster| cluster.is_release_denied(change, &release)) {
+                menu = menu.item(ui::menu_item(icon, denied(title)).disabled(true));
+                continue;
+            }
             let (dock, release) = (dock.clone(), release.clone());
             // The cluster can be disconnected while the menu is open.
             menu = menu.item(ui::menu_item(icon, title).on_click(move |_, window, cx| _ = dock.update(cx, |dock, cx| act(dock, release.clone(), window, cx))));
@@ -162,11 +170,14 @@ impl Dock {
     }
 
     pub fn uninstall(&mut self, releases: Vec<Arc<Release>>, window: &mut Window, cx: &mut Context<Self>) {
-        if releases.is_empty() {
-            return;
-        }
+        let Some(cluster) = self.link.as_ref().map(|link| link.cluster.clone()).filter(|_| !releases.is_empty()) else { return };
+        let work = ask(async move { Ok(cluster.split_releases(releases).await) });
+        self.after_split(work, |release| uid(release), window, cx, Self::confirm_uninstall);
+    }
+
+    fn confirm_uninstall(&mut self, releases: Vec<Arc<Release>>, note: String, window: &mut Window, cx: &mut Context<Self>) {
         let names: Vec<_> = releases.iter().map(|r| uid(r)).collect();
-        let text = format!("Remove {} {}?\nNote: The volumes of a StatefulSet stay in the cluster.", if names.len() == 1 { "Helm release" } else { "Helm releases" }, names.join(", "));
+        let text = format!("Remove {} {}?\nNote: The volumes of a StatefulSet stay in the cluster.{note}", if names.len() == 1 { "Helm release" } else { "Helm releases" }, names.join(", "));
         self.confirm(text, "Remove", window, cx, move |dock, window, cx| {
             let (all, count) = (releases.clone(), releases.len());
             let done = match all.as_slice() {
@@ -292,6 +303,7 @@ pub struct ReleaseDrawer {
     saving: bool,
     note: Option<SharedString>,
     scroll: ScrollHandle,
+    _rights: Task<()>,
     _load: Task<()>,
     _save: Task<()>,
 }
@@ -313,6 +325,7 @@ impl ReleaseDrawer {
             saving: false,
             note: None,
             scroll: ScrollHandle::new(),
+            _rights: Task::ready(()),
             _load: Task::ready(()),
             _save: Task::ready(()),
         };
@@ -341,6 +354,13 @@ impl ReleaseDrawer {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (cluster, release) = (self.cluster.clone(), self.release.clone());
+        let rights = ask(async move { Ok(cluster.ask_release_rights(&release).await) });
+        self._rights = cx.spawn(async move |this, cx| {
+            // Without an answer the server says no later.
+            _ = rights.await;
+            _ = this.update(cx, |_, cx| cx.notify());
+        });
         let work = load(&self.cluster, &self.release);
         self._load = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
@@ -467,7 +487,7 @@ pub fn load(cluster: &Cluster, release: &Release) -> impl Future<Output = rens_c
     // Its list came from this kind, so the cluster has it.
     let api = cluster.kind("", &release.kind).map(|k| k.api.clone());
     let (client, namespace, name) = (cluster.client.clone(), Some(namespace(release)), release.object.to_string());
-    run(async move {
+    ask(async move {
         let api = api.ok_or_else(|| rens_core::Error::Invalid("the cluster does not have the kind of the release".into()))?;
         helm::details(Target { client, api, namespace, name, uid: None }).await
     })
@@ -492,8 +512,18 @@ impl Render for ReleaseDrawer {
                 }
             })
         };
-        let buttons: Vec<_> = actions(&release).into_iter().map(|(icon, title, f)| action(SharedString::from(format!("act-{title}")), icon, title).on_click(act(f)).test_support().into_any_element()).collect();
-        let upgrade = Button::new("upgrade").primary().label("Upgrade").min_w(px(150.)).on_click(act(charts::upgrade));
+        let buttons: Vec<_> = actions(&release)
+            .into_iter()
+            .map(|(icon, title, change, f)| {
+                let id = SharedString::from(format!("act-{title}"));
+                if self.cluster.is_release_denied(change, &release) {
+                    return denied_action(id, icon, title).into_any_element();
+                }
+                action(id, icon, title).on_click(act(f)).test_support().into_any_element()
+            })
+            .collect();
+        let is_read_only = self.cluster.is_release_denied(ReleaseChange::Upgrade, &release);
+        let upgrade = Button::new("upgrade").primary().label("Upgrade").disabled(is_read_only).min_w(px(150.)).on_click(act(charts::upgrade));
         let (status, color) = status(&release);
         let badge = div().flex().child(div().px(px(6.)).py(px(3.)).rounded(px(3.)).map(|el| if color == Tone::Plain { el.bg(p.color_vague) } else { el.bg(tone(color, cx)).text_color(white()) }).child(status));
         let updated = format!("{} ago ({})", format::age(now() - release.updated), format::local_time(release.updated));
@@ -534,7 +564,8 @@ impl Render for ReleaseDrawer {
                                 .test_support(),
                         )
                         .child(div().w_full().h(px(300.)).bg(cx.global::<ActiveTheme>().editor_background).child(Editor::new(&self.values).appearance(false).h(relative(1.))))
-                        .child(Button::new("save-values").primary().label("Save").disabled(self.saving).on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
+                        .child(Button::new("save-values").primary().label("Save").disabled(self.saving || is_read_only).on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
+                        .when(is_read_only, |el| el.child(read_only(cx)))
                         .when(self.saving, |el| el.child(div().text_color(p.text_color_secondary).child("Saving ...")))
                         .into_any_element(),
                 );

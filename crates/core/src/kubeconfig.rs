@@ -1,5 +1,6 @@
 //! Finds the clusters in kubeconfig files.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -28,8 +29,49 @@ pub fn id(path: &Path, context: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The files of a list as in `KUBECONFIG`. `None` for the path of one file or folder.
+fn list(path: &Path) -> Option<Vec<PathBuf>> {
+    let files: Vec<_> = std::env::split_paths(path).filter(|p| !p.as_os_str().is_empty()).collect();
+    (files.len() > 1 && !path.exists()).then_some(files)
+}
+
+/// The files whose clusters `scan` finds in this file or list.
+pub fn files(source: &Path) -> Vec<PathBuf> {
+    list(source).unwrap_or_else(|| vec![source.to_owned()])
+}
+
+/// `path` can be a list of files. Then the first file with a name wins, as in kubectl, and a file that does not exist is empty.
 pub fn read(path: &Path) -> Result<Kubeconfig> {
-    parse(path, FILE_LIMIT)
+    let Some(files) = list(path) else { return parse(path, FILE_LIMIT) };
+    let mut all = Kubeconfig::default();
+    for file in files.iter().filter(|file| file.exists()) {
+        all = all.merge(parse(file, FILE_LIMIT)?).map_err(|e| Error::Kubeconfig(format!("{}: {e}", file.display())))?;
+    }
+    Ok(all)
+}
+
+/// The clusters of a list of files. A context belongs to its file when that file has all that it needs.
+/// Then it is the same cluster as without the list.
+fn scan_list(source: &Path, files: &[PathBuf]) -> Result<Vec<Entry>> {
+    let all = read(source)?;
+    let of = |config: &Kubeconfig, name: &str| {
+        let context = config.contexts.iter().find(|c| c.name == name)?.context.clone()?;
+        let user = context.user.as_deref().unwrap_or_default();
+        (user.is_empty() || config.auth_infos.iter().any(|a| a.name == user)).then_some((context.cluster, context.user))
+    };
+    let mut out = entries(source, &all);
+    // The first file with a context has it, and the names in it can still belong to another file.
+    let mut seen = HashSet::new();
+    for file in files.iter().filter(|file| file.exists()) {
+        let config = parse(file, FILE_LIMIT)?;
+        for own in entries(file, &config) {
+            let is_whole = seen.insert(own.context.clone()) && of(&config, &own.context).is_some();
+            if let Some(entry) = out.iter_mut().find(|e| is_whole && e.context == own.context && e.server == own.server) {
+                *entry = own;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse(path: &Path, limit: u64) -> Result<Kubeconfig> {
@@ -61,6 +103,9 @@ fn entries(path: &Path, config: &Kubeconfig) -> Vec<Entry> {
 /// The clusters of a file, or of the files that are directly in a folder.
 /// A file in a folder that is not a kubeconfig is normal there, so it is not an error.
 pub fn scan(source: &Path) -> Result<Vec<Entry>> {
+    if let Some(files) = list(source) {
+        return scan_list(source, &files);
+    }
     if !source.is_dir() {
         return Ok(entries(source, &read(source)?));
     }
@@ -94,6 +139,9 @@ fn ignored(path: &Path) -> bool {
 
 /// Changes when a file of the source is added, removed or written.
 pub fn stamp(source: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+    if let Some(files) = list(source) {
+        return files.iter().flat_map(|file| stamp(file)).collect();
+    }
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let mut out = vec![(source.to_owned(), modified(source))];
     if let Ok(list) = std::fs::read_dir(source) {
@@ -135,6 +183,29 @@ users:
 - name: u1
   user: {exec: {command: aws, args: [eks], env: [{name: AWS_PROFILE, value: mine}]}}
 ";
+
+    #[test]
+    fn a_list_of_files_is_one_kubeconfig() {
+        let dir = TempDir::new("kubeconfig-list");
+        let write = |name: &str, text: &str| {
+            let path = dir.0.join(name).join("config");
+            files::write_private(&path, text.as_bytes()).unwrap();
+            path
+        };
+        let one = write("one", "contexts: [{name: split, context: {cluster: c, user: u}}, {name: whole, context: {cluster: own, user: v}}]\nclusters: [{name: own, cluster: {server: 'https://own'}}]\nusers: [{name: v, user: {token: a}}]\n");
+        let two = write("two", "clusters: [{name: c, cluster: {server: 'https://c', certificate-authority: ca.crt}}, {name: own, cluster: {server: 'https://wrong'}}]\nusers: [{name: u, user: {token: b}}]\n");
+        let source = PathBuf::from(std::env::join_paths([&one, &dir.0.join("none"), &two]).unwrap());
+        let found: Vec<_> = scan(&source).unwrap().into_iter().map(|e| (e.context, e.server, e.path)).collect();
+        // The whole one is the same cluster as in a scan of its own file.
+        assert_eq!(found, [("split".into(), "https://c".into(), source.clone()), ("whole".into(), "https://own".to_owned(), one)]);
+        let all = read(&source).unwrap();
+        // A relative path starts at the folder of its own file.
+        let ca = all.clusters.iter().find(|c| c.name == "c").and_then(|c| c.cluster.as_ref()?.certificate_authority.clone()).unwrap();
+        assert_eq!(ca, two.with_file_name("ca.crt").display().to_string());
+        assert_eq!((all.auth_infos.len(), stamp(&source).len()), (2, 3));
+        files::write_private(&two, b"a: [").unwrap();
+        assert!(scan(&source).is_err());
+    }
 
     #[test]
     fn folder_scan_skips_other_files() {

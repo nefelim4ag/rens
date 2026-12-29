@@ -5,7 +5,7 @@ use jiff::civil::DateTime;
 
 use crate::details::metrics::Unit;
 use crate::format::{bytes_with, zone};
-use crate::prometheus::{Range, Window};
+use crate::metrics::{Range, Window};
 
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;

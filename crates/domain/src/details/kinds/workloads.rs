@@ -585,9 +585,8 @@ fn resources(spec: &Value, status: &Value, overhead: &Value) -> Vec<Detail> {
     let (requests, limits) = (spec.at("/requests"), spec.at("/limits"));
     let (applied, allocated) = (status.at("/resources"), status.at("/allocatedResources"));
     let row = |name, list: &Value, shown: bool| if shown { badge_list(name, list.labels("")) } else { None };
-    let show_allocated = !allocated.is_null()
-        && !same_resources(&[requests, overhead], allocated)
-        && !(applied.has("/requests") && same_resources(&[applied.at("/requests")], allocated));
+    let is_known = same_resources(&[requests, overhead], allocated) || applied.has("/requests") && same_resources(&[applied.at("/requests")], allocated);
+    let show_allocated = !allocated.is_null() && !is_known;
     [
         row("Requests", requests, true),
         row("Allocated Requests", allocated, show_allocated),

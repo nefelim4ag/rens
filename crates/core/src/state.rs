@@ -15,6 +15,23 @@ use crate::{Error, Result, files};
 const LIMIT: u64 = 64 << 20;
 pub const HOTBAR_CELLS: usize = 12;
 
+/// A secret. A debug text does not show it.
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Token(pub String);
+
+impl Token {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.is_empty() { "none" } else { "***" })
+    }
+}
+
 macro_rules! stored {
     ($($(#[$doc:meta])* struct $name:ident { $($(#[$meta:meta])* $field:ident: $type:ty,)* })*) => {$(
         $(#[$doc])*
@@ -87,8 +104,12 @@ stored! {
         /// Used instead of the service, for a Prometheus behind an ingress or a route.
         #[serde(skip_serializing_if = "String::is_empty")]
         direct_url: String,
+        /// The file has it only while the keychain of the system does not.
+        #[serde(skip_serializing_if = "Token::is_empty")]
+        bearer_token: Token,
+        /// The name of this token in the keychain of the system. Empty: it is not there.
         #[serde(skip_serializing_if = "String::is_empty")]
-        bearer_token: String,
+        bearer_token_id: String,
     }
 
     struct PrometheusProvider {
@@ -394,7 +415,11 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Invalid(format!("cannot store the settings: {e}")))?;
+        let mut state = self.clone();
+        for service in state.clusters.iter_mut().filter_map(|c| c.preferences.prometheus.as_mut()).filter(|s| !s.bearer_token_id.is_empty()) {
+            service.bearer_token = Token::default();
+        }
+        let text = serde_json::to_vec_pretty(&state).map_err(|e| Error::Invalid(format!("cannot store the settings: {e}")))?;
         files::write_private(path, &text)
     }
 
@@ -450,6 +475,35 @@ impl State {
 
     pub fn settings(&self, id: &str) -> Option<&ClusterSettings> {
         self.clusters.iter().find(|c| c.id == id)
+    }
+
+    /// The names of the tokens in the keychain of the system.
+    pub fn token_ids(&self) -> impl Iterator<Item = &str> {
+        self.clusters.iter().filter_map(|c| c.preferences.prometheus.as_ref()).map(|s| &*s.bearer_token_id).filter(|id| !id.is_empty())
+    }
+
+    /// The tokens that the keychain does not have, with the ids of their clusters.
+    pub fn new_tokens(&self) -> Vec<(String, Token)> {
+        let new = |c: &ClusterSettings| {
+            let service = c.preferences.prometheus.as_ref().filter(|s| !s.bearer_token.is_empty() && s.bearer_token_id.is_empty())?;
+            Some((c.id.clone(), service.bearer_token.clone()))
+        };
+        self.clusters.iter().filter_map(new).collect()
+    }
+
+    /// The keychain has this token of a cluster now. A newer token stays as it is.
+    pub fn keep_token(&mut self, cluster: &str, token: &Token, id: &str) {
+        let service = self.clusters.iter_mut().find(|c| c.id == cluster).and_then(|c| c.preferences.prometheus.as_mut());
+        if let Some(service) = service.filter(|s| s.bearer_token == *token) {
+            id.clone_into(&mut service.bearer_token_id);
+        }
+    }
+
+    /// Sets the token that the keychain has with this name.
+    pub fn set_kept_token(&mut self, id: &str, token: &Token) {
+        for service in self.clusters.iter_mut().filter_map(|c| c.preferences.prometheus.as_mut()).filter(|s| s.bearer_token_id == id) {
+            service.bearer_token = token.clone();
+        }
     }
 
     pub fn is_removed(&self, id: &str) -> bool {
@@ -574,6 +628,11 @@ pub fn move_folder(old: &Path, new: &Path) -> std::io::Result<bool> {
 }
 
 impl PrometheusService {
+    /// A token that the user typed. The keychain does not have it yet.
+    pub fn set_token(&mut self, token: String) {
+        (self.bearer_token, self.bearer_token_id) = (Token(token), String::new());
+    }
+
     /// `namespace/service:port`, or nothing.
     pub fn address(&self) -> String {
         if self.service.is_empty() { String::new() } else { format!("{}/{}:{}", self.namespace, self.service, self.port) }
@@ -737,6 +796,36 @@ mod tests {
         std::fs::remove_file(new.join("state.json")).unwrap();
         std::fs::create_dir_all(old.join("run")).unwrap();
         assert!(move_folder(&old, &new).is_err() && old.join("state.json").exists());
+    }
+
+    #[test]
+    fn a_token_is_in_the_file_only_without_a_keychain() {
+        let dir = TempDir::new("token");
+        let path = dir.0.join("state.json");
+        let mut service = PrometheusService::default();
+        service.set_token("s3cret".into());
+        let cluster = ClusterSettings { id: "c".into(), preferences: ClusterPreferences { prometheus: Some(service), ..Default::default() }, ..Default::default() };
+        let state = State { clusters: vec![cluster], ..Default::default() };
+        assert!(!format!("{state:?}").contains("s3cret"));
+        // Without the keychain the token must not be lost.
+        state.save(&path).unwrap();
+        let (mut state, _) = State::load(&path, &dir.0.join("none")).unwrap();
+        let new = state.new_tokens();
+        assert_eq!(new, [("c".to_owned(), Token("s3cret".into()))]);
+        // The user typed another token while the keychain took this one.
+        state.keep_token("c", &Token("old".into()), "id-0");
+        assert_eq!(state.token_ids().count(), 0);
+        state.keep_token("c", &new[0].1, "id-1");
+        assert!(state.new_tokens().is_empty());
+        state.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("s3cret"));
+        let (mut state, _) = State::load(&path, &dir.0.join("none")).unwrap();
+        assert_eq!(state.token_ids().collect::<Vec<_>>(), ["id-1"]);
+        state.set_kept_token("id-1", &new[0].1);
+        let service = state.clusters[0].preferences.prometheus.as_mut().unwrap();
+        assert_eq!(service.bearer_token.0, "s3cret");
+        service.set_token(String::new());
+        assert_eq!(*service, PrometheusService::default());
     }
 
     #[test]

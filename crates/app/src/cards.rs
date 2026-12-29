@@ -11,6 +11,7 @@ use crate::ui::{self, px};
 
 /// The newest numbers of a resource. A missing one was not in the answer.
 #[derive(Default)]
+#[expect(clippy::struct_field_names, reason = "a node has this name for the number")]
 pub struct Capacity {
     pub usage: Option<f64>,
     pub requests: Option<f64>,

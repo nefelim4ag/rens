@@ -17,7 +17,7 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Selectable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, run, unique_name};
+use rens_core::actions::{Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, ask, run, unique_name};
 use rens_core::cli::{self, Cli};
 use rens_core::json::Json;
 use rens_core::menu::{self, Action, Debug};
@@ -43,6 +43,10 @@ pub fn popup(dock: &Entity<Dock>, object: Value, window: &mut Window, cx: &mut A
         // The cluster can be disconnected while the menu opens.
         let items = dock.upgrade().map(|dock| dock.read(cx).items(&object)).unwrap_or_default();
         for item in items {
+            if item.denied {
+                menu = menu.item(ui::menu_item(item.icon, denied(item.title)).disabled(true));
+                continue;
+            }
             if item.containers.len() < 2 {
                 menu = menu.item(ui::menu_item(item.icon, item.title).on_click(act(&dock, &object, item.action)));
                 continue;
@@ -57,6 +61,11 @@ pub fn popup(dock: &Entity<Dock>, object: Value, window: &mut Window, cx: &mut A
         }
         menu
     })
+}
+
+/// The text of an action that the role of the user does not allow.
+pub fn denied(title: &str) -> String {
+    format!("{title} (not allowed by your role)")
 }
 
 /// Asks for a place, and writes a file there that only the user can read.
@@ -105,6 +114,11 @@ fn some_of(all: impl ExactSizeIterator<Item = String>) -> String {
         2..=5 => format!("({count} objects): {names}"),
         _ => format!("({count} objects): {names} and {} more", count - 5),
     }
+}
+
+/// What stays because of the role of the user. Empty when nothing does.
+fn refusal(denied: impl ExactSizeIterator<Item = String>) -> String {
+    if denied.len() == 0 { String::new() } else { format!("Your role does not allow you to remove {}.", some_of(denied)) }
 }
 
 /// Deletes the objects, a few at one time, and shows how many are done. The end has one message for all errors.
@@ -232,9 +246,39 @@ impl Dock {
 
     /// Deletes the marked rows of a list.
     pub fn remove_all(&mut self, targets: Vec<Target>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(first) = targets.first() else { return };
-        let text = format!("Remove {} {} from {}?", first.api.kind, some_of(targets.iter().map(full_name)), self.cluster_name(cx));
-        self.confirm(text, "Remove", window, cx, move |_, window, cx| remove(targets.clone(), window, cx));
+        let Some(cluster) = self.link.as_ref().map(|link| link.cluster.clone()).filter(|_| !targets.is_empty()) else { return };
+        let work = ask(async move { Ok(cluster.split_deletable(targets).await) });
+        self.after_split(work, full_name, window, cx, |this, targets, note, window, cx| {
+            let Some(first) = targets.first() else { return };
+            let text = format!("Remove {} {} from {}?{note}", first.api.kind, some_of(targets.iter().map(full_name)), this.cluster_name(cx));
+            this.confirm(text, "Remove", window, cx, move |_, window, cx| remove(targets.clone(), window, cx));
+        });
+    }
+
+    /// Goes on with the things that the user may remove, and a note about the others. Without any it only says so.
+    pub fn after_split<T: 'static>(
+        &mut self,
+        work: impl Future<Output = Result<(Vec<T>, Vec<T>)>> + 'static,
+        name: impl Fn(&T) -> String + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<T>, String, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self._removal = cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            // The cluster can be disconnected before the answer comes.
+            _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((allowed, denied)) => {
+                    let note = refusal(denied.iter().map(name));
+                    if allowed.is_empty() {
+                        return window.push_notification(Notification::error(note), cx);
+                    }
+                    let note = if note.is_empty() { note } else { format!("\n{note}") };
+                    then(this, allowed, note, window, cx);
+                }
+                Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
+            });
+        });
     }
 
     pub fn confirm(&self, text: String, ok: &'static str, window: &mut Window, cx: &mut Context<Self>, then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
@@ -332,7 +376,7 @@ impl Dock {
 
     fn kubeconfig_dialog(&mut self, target: Target, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         let title = format!("{} kubeconfig", target.name);
-        let work = run(async move { target.kubeconfig(&entry.context, &entry.server).await });
+        let work = ask(async move { target.kubeconfig(&entry.context, &entry.server).await });
         cx.spawn_in(window, async move |this, cx| {
             let text = work.await;
             // Without the cluster nobody waits for the answer.
@@ -366,7 +410,7 @@ impl Dock {
     }
 
     fn scale_dialog(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let work = run({
+        let work = ask({
             let target = target.clone();
             async move { target.replicas().await }
         });
@@ -678,6 +722,14 @@ mod tests {
         for (env, custom) in [("- a", ""), ("A: {b: c}", ""), ("A: 1", "env: text"), ("", "just text"), ("a: [", "")] {
             assert!(custom_spec(env, custom).is_err(), "{env:?} {custom:?}");
         }
+    }
+
+    #[test]
+    fn a_refusal_names_what_stays() {
+        let of = |names: &[&str]| super::refusal(names.iter().map(ToString::to_string));
+        assert_eq!(of(&[]), "");
+        assert_eq!(of(&["demo/a"]), "Your role does not allow you to remove demo/a.");
+        assert!(of(&["a", "b", "c", "d", "e", "f"]).ends_with("(6 objects): a, b, c, d, e and 1 more."));
     }
 
     #[gpui_kit::test]

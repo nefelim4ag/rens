@@ -2,9 +2,10 @@
 
 use std::time::Duration;
 
-use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
+use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions, ValidationDirective};
 use kube::{Api, Client};
 use serde_json::{Value, json};
+use tracing::warn;
 
 use crate::cluster::{RUNTIME, timed};
 use crate::edit::{self, Save};
@@ -90,7 +91,22 @@ impl Target {
         Ok(object)
     }
 
+    /// `body` with the uid of the object. A uid cannot change, so the API server refuses the patch for another object with the same name.
+    fn own(&self, mut body: Value) -> Value {
+        if let (Some(uid), Some(fields)) = (&self.uid, body.as_object_mut())
+            && let Some(metadata) = fields.entry("metadata").or_insert_with(|| json!({})).as_object_mut()
+        {
+            metadata.insert("uid".into(), uid.as_str().into());
+        }
+        body
+    }
+
     async fn patch(&self, patch: Patch<Value>) -> Result<()> {
+        let patch = match patch {
+            Patch::Merge(body) => Patch::Merge(self.own(body)),
+            Patch::Strategic(body) => Patch::Strategic(self.own(body)),
+            other => other,
+        };
         timed(self.api().patch(&self.name, &PatchParams::default(), &patch)).await.map(drop)
     }
 
@@ -99,14 +115,7 @@ impl Target {
         match how {
             Delete::Normal => {}
             Delete::Force => params.grace_period_seconds = Some(0),
-            Delete::Finalize => {
-                let mut metadata = json!({"finalizers": []});
-                // A uid cannot change, so the API server refuses this for another object.
-                if let (Some(metadata), Some(uid)) = (metadata.as_object_mut(), &self.uid) {
-                    metadata.insert("uid".into(), uid.as_str().into());
-                }
-                return self.patch(Patch::Merge(json!({ "metadata": metadata }))).await;
-            }
+            Delete::Finalize => return self.patch(Patch::Merge(json!({"metadata": {"finalizers": []}}))).await,
         }
         timed(self.api().delete(&self.name, &params)).await.map(drop)
     }
@@ -116,7 +125,7 @@ impl Target {
     }
 
     pub async fn scale(&self, replicas: i32) -> Result<()> {
-        let patch = Patch::Merge(json!({"spec": {"replicas": replicas}}));
+        let patch = Patch::Merge(self.own(json!({"spec": {"replicas": replicas}})));
         timed(self.api().patch_scale(&self.name, &PatchParams::default(), &patch)).await.map(drop)
     }
 
@@ -137,7 +146,8 @@ impl Target {
         for class in timed(self.api().list(&ListParams::default())).await?.items {
             let (name, annotations) = (class.value.str("/metadata/name"), class.value.at("/metadata/annotations"));
             if name != self.name && annotations.get(DEFAULT).and_then(Value::as_str) == Some("true") {
-                timed(self.api().patch(name, &PatchParams::default(), &mark(false))).await?;
+                let uid = Some(class.value.str("/metadata/uid").to_owned()).filter(|uid| !uid.is_empty());
+                Self { name: name.to_owned(), uid, ..self.clone() }.patch(mark(false)).await?;
             }
         }
         Ok(())
@@ -206,14 +216,7 @@ impl Target {
                 return Ok(now);
             }
             let (part, patch) = make(&now)?;
-            let (api, params) = (self.api(), PatchParams::default());
-            let request = async {
-                match part {
-                    Some(part) => api.patch_subresource(part, &self.name, &params, &patch).await,
-                    None => api.patch(&self.name, &params, &patch).await,
-                }
-            };
-            let lost = match tokio::time::timeout(Duration::from_secs(30), request).await {
+            let lost = match tokio::time::timeout(Duration::from_secs(30), self.send(part, &patch, false)).await {
                 Ok(Ok(object)) => return Ok(object.value),
                 Ok(Err(kube::Error::Api(status))) if status.code == 409 => {
                     refused = status.message;
@@ -249,32 +252,51 @@ impl Target {
 
     /// `save` is what the user changed in `first`. A change of the same places by somebody else is a conflict.
     pub async fn save(&self, first: &Value, save: &Save) -> Result<()> {
-        let make = |now: &Value| {
-            let places = edit::conflicts(first, now, save);
-            if !places.is_empty() {
-                return Err(Error::Conflict(format!("The cluster has other changes in {} since you opened the object. Rens did not save your text.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
-            }
-            let version = now.at("/metadata/resourceVersion").clone();
-            Ok(match save.clone() {
-                Save::Patch(patch) => {
-                    let mut patch = edit::patch_for(now, &patch)?;
-                    // With an old version the server answers 409. A `test` operation would give the code of any wrong patch.
-                    let path = json_patch::jsonptr::PointerBuf::from_tokens(["metadata", "resourceVersion"]);
-                    patch.0.push(json_patch::PatchOperation::Add(json_patch::AddOperation { path, value: version }));
-                    (None, Patch::Json(patch))
-                }
-                Save::Resize(mut value) => {
-                    if let Some(fields) = value.as_object_mut() {
-                        fields.insert("metadata".into(), json!({ "resourceVersion": version }));
-                    }
-                    (Some("resize"), Patch::Strategic(value))
-                }
-            })
-        };
-        let answer = self.change(make, |now| edit::is_saved(first, now, save)).await?;
+        let answer = self.change(|now| request(first, now, save), |now| edit::is_saved(first, now, save)).await?;
         let kept = edit::not_removed(first, &answer, save);
         if kept.is_empty() { Ok(()) } else { Err(Error::Invalid(format!("The cluster accepted the request, but it did not remove {}.", kept.join(", ")))) }
     }
+
+    /// The object of now, and what a save would make of it. The server makes all its checks and keeps nothing.
+    pub async fn preview(&self, first: &Value, save: &Save) -> Result<(Value, Value)> {
+        let now = self.get().await?;
+        let (part, patch) = request(first, &now, save)?;
+        let after = timed(self.send(part, &patch, true)).await?;
+        Ok((now, after.value))
+    }
+
+    async fn send(&self, part: Option<&str>, patch: &Patch<Value>, dry_run: bool) -> kube::Result<Object> {
+        // Without this the server drops a field that it does not know, and says that all is well.
+        let params = PatchParams { dry_run, field_validation: Some(ValidationDirective::Strict), ..PatchParams::default() };
+        match part {
+            Some(part) => self.api().patch_subresource(part, &self.name, &params, patch).await,
+            None => self.api().patch(&self.name, &params, patch).await,
+        }
+    }
+}
+
+/// The patch that makes the change of the user in the object of now.
+fn request(first: &Value, now: &Value, save: &Save) -> Result<(Option<&'static str>, Patch<Value>)> {
+    let places = edit::conflicts(first, now, save);
+    if !places.is_empty() {
+        return Err(Error::Conflict(format!("The cluster has other changes in {} since you opened the object. Rens did not save your text.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
+    }
+    let version = now.at("/metadata/resourceVersion").clone();
+    Ok(match save.clone() {
+        Save::Patch(patch) => {
+            let mut patch = edit::patch_for(now, &patch)?;
+            // With an old version the server answers 409. A `test` operation would give the code of any wrong patch.
+            let path = json_patch::jsonptr::PointerBuf::from_tokens(["metadata", "resourceVersion"]);
+            patch.0.push(json_patch::PatchOperation::Add(json_patch::AddOperation { path, value: version }));
+            (None, Patch::Json(patch))
+        }
+        Save::Resize(mut value) => {
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("metadata".into(), json!({ "resourceVersion": version }));
+            }
+            (Some("resize"), Patch::Strategic(value))
+        }
+    })
 }
 
 fn new_object(target: &Target, mut body: Value) -> Value {
@@ -293,7 +315,7 @@ fn new_object(target: &Target, mut body: Value) -> Value {
 /// The namespace and the name of all objects of a kind. `fallback` is for a user who may not read the whole cluster.
 pub async fn names(client: &Client, resource: &ApiResource, fallback: &[String]) -> Result<Vec<(Option<String>, String)>> {
     let list = async |namespace: Option<&str>| timed(api(client, resource, namespace).list_metadata(&Default::default())).await;
-    let mut found = match list(None).await {
+    let found = match list(None).await {
         Ok(all) => all.items,
         Err(error) if fallback.is_empty() => return Err(error),
         Err(_) => {
@@ -304,7 +326,7 @@ pub async fn names(client: &Client, resource: &ApiResource, fallback: &[String])
             all
         }
     };
-    let mut names: Vec<_> = found.drain(..).filter_map(|o| Some((o.metadata.namespace, o.metadata.name?))).collect();
+    let mut names: Vec<_> = found.into_iter().filter_map(|o| Some((o.metadata.namespace, o.metadata.name?))).collect();
     names.sort_by(|a, b| crate::model::natural(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
     Ok(names)
 }
@@ -426,12 +448,12 @@ impl Drop for NodeShell {
                 Made::Perhaps(mark) => match timed(pods.get_opt(&name)).await {
                     Ok(Some(pod)) if pod.value.at("/metadata/annotations").get(MARK).and_then(Value::as_str) == Some(&mark) => pod.value.str("/metadata/uid").to_owned(),
                     Ok(_) => return,
-                    Err(error) => return eprintln!("rens: perhaps the pod {NODE_SHELL_NAMESPACE}/{name} is still there: {error}"),
+                    Err(error) => return warn!(namespace = NODE_SHELL_NAMESPACE, name, %error, "perhaps the pod of the node shell is still there"),
                 },
             };
             let params = DeleteParams { preconditions: Some(Preconditions { uid: Some(uid), resource_version: None }), ..DeleteParams::default() };
             if let Err(error) = timed(pods.delete(&name, &params)).await {
-                eprintln!("rens: cannot delete the pod {NODE_SHELL_NAMESPACE}/{name}: {error}");
+                warn!(namespace = NODE_SHELL_NAMESPACE, name, %error, "cannot delete the pod of the node shell");
             }
         });
     }
@@ -482,7 +504,22 @@ fn node_shell_pod(name: &str, mark: &str, node: &Value, images: [&str; 2], pull_
     })
 }
 
-/// Runs work for the UI on the network threads.
+/// Ends a task with the value that waits for it.
+struct Asked<T>(tokio::task::JoinHandle<Result<T>>);
+
+impl<T> Drop for Asked<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads something for the UI on the network threads. The request ends when nobody waits for the answer any more.
+pub fn ask<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> impl Future<Output = Result<T>> {
+    let mut task = Asked(RUNTIME.spawn(work));
+    async move { (&mut task.0).await.unwrap_or_else(|e| Err(Error::Kube(format!("the request stopped: {e}")))) }
+}
+
+/// Makes a change for the UI on the network threads. Once started it goes on to its end, also when the view that asked for it is closed.
 pub fn run<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> impl Future<Output = Result<T>> {
     let task = RUNTIME.spawn(work);
     async move { task.await.unwrap_or_else(|e| Err(Error::Kube(format!("the request stopped: {e}")))) }
@@ -504,6 +541,25 @@ fn account_config(secret: &Value, account: &str, context: &str, server: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_goes_on_without_its_view_and_a_question_does_not() {
+        RUNTIME.block_on(async {
+            let (sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
+            let work = |name: &'static str| {
+                let sender = sender.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    _ = sender.send(name);
+                    Ok(name)
+                }
+            };
+            assert_eq!(ask(work("answer")).await.unwrap(), "answer");
+            drop((ask(work("question")), run(work("change"))));
+            drop(sender);
+            assert_eq!((ended.recv().await, ended.recv().await, ended.recv().await), (Some("answer"), Some("change"), None));
+        });
+    }
 
     #[test]
     fn kubeconfig_of_an_account() {
@@ -600,6 +656,44 @@ mod tests {
         assert_eq!(node_shell_requests(409), ["GET", "POST"]);
         // The server can have made the pod before this error.
         assert_eq!(node_shell_requests(500), ["GET", "POST", "GET", "DELETE", "own"]);
+    }
+
+    #[test]
+    fn a_change_names_the_object_that_the_user_saw() {
+        use kube::client::Body;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let log = log.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let answer = if request.method() == "GET" {
+                    let class = |name: &str, on: &str| json!({"metadata": {"name": name, "uid": format!("uid-{name}"), "annotations": {"ingressclass.kubernetes.io/is-default-class": on}}});
+                    json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": [class("x", "true"), class("old", "true"), class("other", "false")]})
+                } else {
+                    let sent: Value = serde_json::from_slice(&request.into_body().collect_bytes().await?).unwrap();
+                    log.lock().unwrap().push((path.rsplit("/kinds/").next().unwrap().to_owned(), sent.str("/metadata/uid").to_owned()));
+                    let (version, kind) = if path.ends_with("/scale") { ("autoscaling/v1", "Scale") } else { ("v1", "Kind") };
+                    json!({"apiVersion": version, "kind": kind, "metadata": {"name": "x"}})
+                };
+                Ok::<_, kube::Error>(http::Response::new(Body::from(answer.to_string().into_bytes())))
+            }
+        });
+        RUNTIME.block_on(async {
+            let api = ApiResource { group: String::new(), version: "v1".into(), api_version: "v1".into(), kind: "Kind".into(), plural: "kinds".into() };
+            let target = Target { client: Client::new(service, "default"), api, namespace: None, name: "x".into(), uid: Some("uid-x".into()) };
+            target.scale(2).await.unwrap();
+            target.restart().await.unwrap();
+            target.suspend(true).await.unwrap();
+            target.cordon(true).await.unwrap();
+            target.set_subjects(&json!({}), &[]).await.unwrap();
+            target.delete(Delete::Finalize).await.unwrap();
+            target.make_default_ingress_class().await.unwrap();
+        });
+        let mut wanted = vec![("x/scale", "uid-x")];
+        wanted.extend([("x", "uid-x"); 6]);
+        wanted.push(("old", "uid-old"));
+        assert_eq!(seen.lock().unwrap().iter().map(|(path, uid)| (path.as_str(), uid.as_str())).collect::<Vec<_>>(), wanted);
     }
 
     /// What the server does with a patch.

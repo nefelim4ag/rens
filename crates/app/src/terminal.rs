@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,6 +33,8 @@ use crate::ui::px;
 /// Freelens has 50,000 lines. Here a line needs up to 24 bytes for each column, so that would be 240 MB for a wide terminal.
 const HISTORY: usize = 10_000;
 const PADDING: f32 = 8.;
+/// How many frames in a row can show the old cells.
+const MISSES: u8 = 3;
 
 /// What runs in the terminal.
 pub struct Program {
@@ -61,6 +63,7 @@ pub struct Terminal {
     sender: EventLoopSender,
     focus: FocusHandle,
     size: Rc<Cell<Grid>>,
+    screen: Rc<RefCell<Screen>>,
     selecting: bool,
     /// The part of a line that the wheel has moved so far.
     wheel: f32,
@@ -177,6 +180,7 @@ impl Terminal {
                 sender,
                 focus: cx.focus_handle(),
                 size: Rc::new(Cell::new(size)),
+                screen: Rc::default(),
                 selecting: false,
                 wheel: 0.,
                 ended: false,
@@ -231,7 +235,9 @@ impl Terminal {
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
-        if let Some(text) = self.term.lock().selection_to_string().filter(|t| !t.is_empty()) {
+        // The emulator must not wait for the clipboard.
+        let text = self.term.lock().selection_to_string().filter(|t| !t.is_empty());
+        if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -268,11 +274,12 @@ impl Terminal {
                     selection.update(CellPoint::new(term.bottommost_line(), term.last_column()), Side::Right);
                     term.selection = Some(selection);
                 }
-                _ => match key_bytes(key, *self.term.lock().mode()) {
-                    Some(bytes) => self.send(bytes),
+                _ => {
+                    let mode = *self.term.lock().mode();
                     // Another part of the app can know this shortcut.
-                    None => return,
-                },
+                    let Some(bytes) = key_bytes(key, mode) else { return };
+                    self.send(bytes);
+                }
             }
             cx.stop_propagation();
             cx.notify();
@@ -383,7 +390,7 @@ fn copies_on_select(cx: &App) -> bool {
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.global::<ActiveTheme>().terminal.clone();
-        let (term, sender, shared) = (self.term.clone(), self.sender.clone(), self.size.clone());
+        let (term, sender, shared, last) = (self.term.clone(), self.sender.clone(), self.size.clone(), self.screen.clone());
         let config = &store(cx).read(cx).state.preferences.terminal_config;
         let family = theme::mono(&config.font_family, cx);
         let font_size = px(config.font_size.clamp(6., 60.));
@@ -402,15 +409,25 @@ impl Render for Terminal {
                     lines: ((bounds.size.height / cell.height) as usize).clamp(1, 1000),
                 };
                 let old = shared.replace(grid);
-                let mut term = term.lock();
-                if (old.columns, old.lines) != (grid.columns, grid.lines) || (term.columns(), term.screen_lines()) != (grid.columns, grid.lines) {
-                    term.resize(grid);
-                    // It fails only after the program ended.
-                    _ = sender.send(Msg::Resize(grid.window()));
+                let (frame, is_new) = last.borrow_mut().next(&term, |term| {
+                    if (old.columns, old.lines) != (grid.columns, grid.lines) || (term.columns(), term.screen_lines()) != (grid.columns, grid.lines) {
+                        term.resize(grid);
+                        // It fails only after the program ended.
+                        _ = sender.send(Msg::Resize(grid.window()));
+                    }
+                    Frame::new(term, cell, &palette, &font, focused)
+                });
+                if !is_new {
+                    // The program can be quiet after this, and then nothing else would show its last lines.
+                    window.request_animation_frame();
                 }
-                Frame::new(&term, grid, &palette, &font, focused)
+                frame
             },
-            move |_, frame, window, cx| frame.paint(font_size, window, cx),
+            move |bounds, frame, window, cx| {
+                if let Some(frame) = frame {
+                    frame.paint(bounds.origin, font_size, window, cx);
+                }
+            },
         );
         div()
             .id("terminal")
@@ -455,9 +472,30 @@ struct Segment {
     runs: Vec<TextRun>,
 }
 
+/// The last frame. It stays on the screen while the emulator is busy, so that the window does not wait for the output of a program.
+#[derive(Default)]
+struct Screen {
+    frame: Option<Rc<Frame>>,
+    misses: u8,
+}
+
+impl Screen {
+    /// The frame to draw, and whether it has the cells of now.
+    fn next(&mut self, term: &FairMutex<Term<Proxy>>, new: impl FnOnce(&mut Term<Proxy>) -> Frame) -> (Option<Rc<Frame>>, bool) {
+        // A program that writes without a pause would keep the old cells on the screen. The emulator lets others in after each 64 KiB, so this wait is short.
+        let free = if self.misses < MISSES { term.try_lock_unfair() } else { Some(term.lock()) };
+        let is_new = free.is_some();
+        self.misses = if is_new { 0 } else { self.misses + 1 };
+        if let Some(mut term) = free {
+            self.frame = Some(Rc::new(new(&mut term)));
+        }
+        (self.frame.clone(), is_new)
+    }
+}
+
 /// A copy of the visible cells, so that the program can go on while they are drawn.
 struct Frame {
-    grid: Grid,
+    cell: Size<Pixels>,
     segments: Vec<Segment>,
     /// Line, first column, number of columns and colour.
     boxes: Vec<(usize, usize, usize, Hsla)>,
@@ -465,7 +503,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(term: &Term<Proxy>, grid: Grid, palette: &TerminalPalette<Hsla>, font: &Font, focused: bool) -> Self {
+    fn new(term: &Term<Proxy>, cell: Size<Pixels>, palette: &TerminalPalette<Hsla>, font: &Font, focused: bool) -> Self {
         let content = term.renderable_content();
         let offset = content.display_offset as i32;
         let (mut segments, mut boxes) = (Vec::<Segment>::new(), Vec::<(usize, usize, usize, Hsla)>::new());
@@ -553,14 +591,14 @@ impl Frame {
                 _ => segment.runs.push(TextRun { len, ..run }),
             }
         }
-        Self { grid, segments, boxes, cursor }
+        Self { cell, segments, boxes, cursor }
     }
 
-    fn paint(self, font_size: Pixels, window: &mut Window, cx: &mut App) {
-        let Grid { origin, cell, .. } = self.grid;
+    fn paint(&self, origin: Point<Pixels>, font_size: Pixels, window: &mut Window, cx: &mut App) {
+        let cell = self.cell;
         let place = |line: usize, column: usize| origin + point(cell.width * column as f32, cell.height * line as f32);
         let area = |line, column, count: usize| Bounds::new(place(line, column), size(cell.width * count as f32, cell.height));
-        for (line, column, count, color) in self.boxes {
+        for &(line, column, count, color) in &self.boxes {
             window.paint_quad(fill(area(line, column, count), color));
         }
         if let Some((line, column, count, color, shape)) = self.cursor {
@@ -579,8 +617,8 @@ impl Frame {
                 _ => window.paint_quad(fill(bounds, color)),
             }
         }
-        for segment in self.segments {
-            let line = window.text_system().shape_line(segment.text.into(), font_size, &segment.runs, Some(cell.width));
+        for segment in &self.segments {
+            let line = window.text_system().shape_line(segment.text.clone().into(), font_size, &segment.runs, Some(cell.width));
             // It fails for a glyph that no font has. The other cells stay readable.
             _ = line.paint(place(segment.line, segment.column), cell.height, TextAlign::Left, None, window, cx);
         }
@@ -708,10 +746,38 @@ fn key_bytes(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use alacritty_terminal::term::TermMode;
-    use gpui_kit::{Keystroke, Modifiers};
+    use std::rc::Rc;
+    use std::sync::Arc;
 
-    use super::{key_bytes, pasted};
+    use alacritty_terminal::Term;
+    use alacritty_terminal::sync::FairMutex;
+    use alacritty_terminal::term::{Config, TermMode};
+    use futures::channel::mpsc;
+    use gpui_kit::{Keystroke, Modifiers, Size};
+
+    use super::{Frame, Grid, MISSES, Proxy, Screen, key_bytes, pasted};
+
+    #[test]
+    fn a_busy_emulator_does_not_hold_the_window() {
+        let grid = Grid { columns: 10, lines: 2, ..Grid::default() };
+        let proxy = Proxy { events: mpsc::unbounded().0, awake: Arc::default() };
+        let term = FairMutex::new(Term::new(Config::default(), &grid, proxy));
+        let frame = |_: &mut Term<Proxy>| Frame { cell: Size::default(), segments: Vec::new(), boxes: Vec::new(), cursor: None };
+        let mut screen = Screen::default();
+        let busy = term.lock();
+        assert!(matches!(screen.next(&term, frame), (None, false)));
+        drop(busy);
+        let (first, is_new) = screen.next(&term, frame);
+        assert!(first.is_some() && is_new);
+        let busy = term.lock();
+        for _ in 0..MISSES {
+            let (old, is_new) = screen.next(&term, frame);
+            assert!(Rc::ptr_eq(old.as_ref().unwrap(), first.as_ref().unwrap()) && !is_new);
+        }
+        drop(busy);
+        // Now it waits for its turn.
+        assert!(screen.next(&term, frame).1 && screen.misses == 0);
+    }
 
     fn key(text: &'static str) -> Option<String> {
         let mut key = Keystroke::parse(text).unwrap();

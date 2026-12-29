@@ -14,7 +14,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Target, run, token_secrets};
+use rens_core::actions::{Target, ask, run, token_secrets};
 use rens_core::cluster::{ApiResource, Cluster};
 use rens_core::details::{self, Detail, Part, Port, Related};
 use rens_core::kinds::Kind;
@@ -75,7 +75,7 @@ impl Seen {
     fn update(&mut self, uid: &str, now: Option<String>, text: &str) -> bool {
         let is_other = self.uid != uid;
         if is_other {
-            self.uid = uid.to_owned();
+            uid.clone_into(&mut self.uid);
             self.sent = None;
         }
         let old = self.question.take();
@@ -97,11 +97,11 @@ impl Seen {
     }
 
     /// The answer to a save that started from `seen`.
-    fn done(&mut self, seen: &Option<String>, is_saved: bool) {
+    fn done(&mut self, seen: Option<&str>, is_saved: bool) {
         // With a question the cluster has a later value already.
         if let Some((sent, _)) = self.sent.take()
             && is_saved
-            && self.saved == *seen
+            && self.saved.as_deref() == seen
             && self.question.is_none()
         {
             self.saved = Some(sent);
@@ -141,6 +141,10 @@ pub struct Drawer {
     usages: Usages,
     usages_asked: Option<Instant>,
     _usages: Task<()>,
+    /// The question that waits for its answer.
+    _rights: Option<Task<()>>,
+    /// The cluster that got the last question.
+    rights_from: Option<Arc<Cluster>>,
     note: Option<SharedString>,
     scroll: ScrollHandle,
     _watch: Task<()>,
@@ -178,7 +182,13 @@ impl Drawer {
             }
         });
         // The buttons of the ports show which ones are forwarded.
-        let _forwards = cx.observe(&dock, |_, _, cx| cx.notify());
+        let _forwards = cx.observe(&dock, |this, _, cx| {
+            // A new cluster does not know the answers.
+            if !this.has_asked(cx) {
+                this.ask_rights(cx);
+            }
+            cx.notify();
+        });
         // The user can choose another range.
         let _store = cx.observe(&store(cx), |this, _, cx| this.follow_metrics(cx));
         Self {
@@ -203,12 +213,46 @@ impl Drawer {
             usages: Usages::new(),
             usages_asked: None,
             _usages: Task::ready(()),
+            _rights: None,
+            rights_from: None,
             note: Some("Loading ...".into()),
             scroll: ScrollHandle::new(),
             _watch,
             _forwards,
             _store,
         }
+    }
+
+    /// Whether the cluster of now got the question about the rights.
+    fn has_asked(&self, cx: &App) -> bool {
+        let now = self.dock.read(cx).link.as_ref().map(|link| &link.cluster);
+        now.zip(self.rights_from.as_ref()).is_some_and(|(now, asked)| Arc::ptr_eq(now, asked))
+    }
+
+    /// The buttons at the top need to know what the user may do.
+    fn ask_rights(&mut self, cx: &mut Context<Self>) {
+        // An object that changes often must not start its question again and again.
+        if self._rights.is_some() || self.uid.is_empty() {
+            return;
+        }
+        let Some(cluster) = self.dock.read(cx).link.as_ref().map(|link| link.cluster.clone()) else { return };
+        self.rights_from = Some(cluster.clone());
+        let (object, uid) = ((*self.object).clone(), self.uid.clone());
+        let work = ask(async move { Ok(cluster.ask_rights(&object).await) });
+        self._rights = Some(cx.spawn(async move |this, cx| {
+            let is_new = work.await.unwrap_or_default();
+            // The panel can be closed before the answer comes.
+            _ = this.update(cx, |this, cx| {
+                this._rights = None;
+                if is_new {
+                    cx.notify();
+                }
+                // The panel can have another object or another cluster now.
+                if this.uid != uid || (this.dock.read(cx).link.is_some() && !this.has_asked(cx)) {
+                    this.ask_rights(cx);
+                }
+            });
+        }));
     }
 
     fn show(&mut self, update: Result<Option<Value>, String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,6 +277,7 @@ impl Drawer {
                 self.follow_related(cx);
                 self.follow_metrics(cx);
                 self.find_sources(cx);
+                self.ask_rights(cx);
             }
             // The last known state stays on the screen.
             Ok(None) => {
@@ -304,7 +349,7 @@ impl Drawer {
                     self.tokens = Some(Vec::new());
                     let (Some(api), Some(namespace)) = (self.cluster.api("v1", "Secret").cloned(), self.target.namespace.clone()) else { continue };
                     let (client, account) = (self.cluster.client.clone(), account.clone());
-                    let work = run(async move { token_secrets(&client, &api, &namespace, &account).await });
+                    let work = ask(async move { token_secrets(&client, &api, &namespace, &account).await });
                     cx.spawn(async move |this, cx| {
                         // A user who may not list secrets sees no tokens.
                         let names = work.await.unwrap_or_default();
@@ -322,7 +367,7 @@ impl Drawer {
         wanted.retain(|object| self.asked.insert(object.clone()));
         for object in wanted {
             let Some(target) = self.source(&object) else { continue };
-            let work = run(async move { target.get_without_secrets().await });
+            let work = ask(async move { target.get_without_secrets().await });
             cx.spawn(async move |this, cx| {
                 // Without the object the panel shows its name.
                 let Ok(value) = work.await else { return };
@@ -348,7 +393,7 @@ impl Drawer {
             return;
         }
         let Some(target) = self.source(&place.0) else { return };
-        let work = run(async move { target.get().await });
+        let work = ask(async move { target.get().await });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             // The panel can be closed before the answer comes.
@@ -407,7 +452,7 @@ impl Drawer {
                 this.saving = false;
                 for (key, seen, _) in &values {
                     if let Some(field) = this.fields.get_mut(key) {
-                        field.value.done(seen, result.is_ok());
+                        field.value.done(seen.as_deref(), result.is_ok());
                     }
                 }
                 let note = match result {
@@ -501,10 +546,11 @@ impl Drawer {
                 fields: query.fields.clone(),
                 ..Query::default()
             };
-            let mut updates = watch::list(self.cluster.client.clone(), kind.clone(), list);
+            let mut updates = self.cluster.list(kind.clone(), list);
             let id = query.clone();
             let _watch = cx.spawn(async move |this, cx| {
-                while let Some(update) = updates.updates.next().await {
+                loop {
+                    let update = updates.next().await;
                     let shown = this.update(cx, |this: &mut Self, cx| {
                         if let Some(list) = this.related.iter_mut().find(|r| r.query == id) {
                             list.apply(update);
@@ -552,7 +598,7 @@ impl Drawer {
         if let Some(namespace) = pods.filter(|_| self.usages_asked.is_none_or(|t| t.elapsed() > USAGE_TIME)) {
             self.usages_asked = Some(Instant::now());
             let (client, fallback) = (self.cluster.client.clone(), self.cluster.namespaces.clone());
-            let work = run(async move { usage::pods(&client, namespace.as_slice(), &fallback).await });
+            let work = ask(async move { usage::pods(&client, namespace.as_slice(), &fallback).await });
             self._usages = cx.spawn(async move |this, cx| {
                 // Without metrics-server the cells say that there is no number.
                 let usages = work.await.unwrap_or_default();
@@ -597,9 +643,10 @@ impl Drawer {
         for (ix, detail) in list.iter().enumerate() {
             out.push(self.render_detail(detail, format!("{path}/{ix}"), now, cx));
             if last_value == Some(ix) {
-                let changed = !self.saving && !self.uid.is_empty() && !self.changed_fields(cx).is_empty();
+                let is_read_only = self.dock.read(cx).is_read_only(&self.object);
+                let changed = !is_read_only && !self.saving && !self.uid.is_empty() && !self.changed_fields(cx).is_empty();
                 let save = Button::new("save-values").primary().label("Save").disabled(!changed).on_click(cx.listener(|this, _, window, cx| this.save_fields(window, cx)));
-                out.push(div().flex().py(px(8.)).child(save).into_any_element());
+                out.push(div().flex().items_center().gap(px(8.)).py(px(8.)).child(save).when(is_read_only, |el| el.child(read_only(cx))).into_any_element());
             }
         }
         out
@@ -852,6 +899,10 @@ impl Drawer {
         let mut out = Vec::new();
         for item in self.dock.read(cx).items(&self.object) {
             let id = SharedString::from(format!("act-{}", item.title));
+            if item.denied {
+                out.push(denied_action(id, item.icon, item.title).into_any_element());
+                continue;
+            }
             if item.containers.len() < 2 {
                 out.push(action(id, item.icon, item.title).on_click(act(item.action)).test_support().into_any_element());
                 continue;
@@ -895,6 +946,9 @@ impl Drawer {
                     }))
                     .test_support(),
             );
+        }
+        if self.dock.read(cx).is_read_only(&self.object) {
+            return table.child(div().flex().justify_end().py(px(12.)).child(read_only(cx))).into_any_element();
         }
         let remove = (!self.marked.is_empty()).then(|| {
             round_button("remove-subjects", "remove", "Remove the selected bindings", p.color_error).on_click(cx.listener(|this, _, window, cx| this.remove_subjects(window, cx))).test_support()
@@ -1057,9 +1111,20 @@ pub fn title_bar(title: impl Into<SharedString>, cx: &App) -> Div {
 }
 
 /// An action as an icon in the head of the panel. The caller adds the click.
-pub fn action(id: impl Into<ElementId>, icon: &'static str, title: &'static str) -> Stateful<Div> {
-    let tip = move |window: &mut Window, cx: &mut App| gpui_kit::component::tooltip::Tooltip::new(title).build(window, cx);
-    div().id(id).cursor_pointer().role(Role::Button).aria_label(title).child(ui::glyph(icon, ui::ICON)).tooltip(tip)
+pub fn denied_action(id: impl Into<ElementId>, icon: &'static str, title: &str) -> Stateful<Div> {
+    action(id, icon, crate::act::denied(title)).cursor_default().opacity(0.4)
+}
+
+/// Why the buttons beside this text are off.
+pub fn read_only(cx: &App) -> Div {
+    div().text_color(pal(cx).text_color_secondary).child("Your role does not allow you to change this.")
+}
+
+pub fn action(id: impl Into<ElementId>, icon: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
+    let title = title.into();
+    let label = title.clone();
+    let tip = move |window: &mut Window, cx: &mut App| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx);
+    div().id(id).cursor_pointer().role(Role::Button).aria_label(label).child(ui::glyph(icon, ui::ICON)).tooltip(tip)
 }
 
 /// The panel with its head: the title, the actions and the button that closes it. A note stays over the content.
@@ -1210,10 +1275,12 @@ mod tests {
         (value.saved.as_deref(), value.question.as_ref().map(|q| (q.now.as_deref(), q.is_new_object)))
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the tests compare it with an option")]
     fn some(text: &str) -> Option<String> {
         Some(text.to_owned())
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the tests compare it with an option")]
     fn sent(text: &str) -> Option<(String, bool)> {
         Some((text.to_owned(), false))
     }
@@ -1320,14 +1387,14 @@ mod tests {
         // The watcher brings the saved value before the answer, while the user types more.
         value.sent = sent("mine");
         assert!(value.update("1", some("mine"), "mine more"));
-        value.done(&some("b"), true);
+        value.done(Some("b"), true);
         assert_eq!(seen(&value), (Some("mine"), None));
         // After an error the text is still a change.
         value.sent = sent("more");
-        value.done(&some("mine"), false);
+        value.done(Some("mine"), false);
         assert_eq!(seen(&value), (Some("mine"), None));
         value.sent = sent("more");
-        value.done(&some("mine"), true);
+        value.done(Some("mine"), true);
         assert_eq!(seen(&value), (Some("more"), None));
     }
 
@@ -1369,7 +1436,7 @@ mod tests {
                         is_deleted = true;
                     }
                     "answer" => {
-                        value.done(&some("a"), true);
+                        value.done(Some("a"), true);
                         is_waiting = false;
                     }
                     _ => {

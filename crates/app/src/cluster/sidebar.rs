@@ -270,7 +270,7 @@ impl ClusterPane {
         let open = self.expanded.get(&id).copied().unwrap_or_default();
         let (primary, bright) = (p.primary, p.sidebar_active_color);
         let has_children = !children.is_empty();
-        let target = page.clone();
+        let target = page;
         let head = div()
             .id(SharedString::from(id.clone()))
             .flex()
@@ -322,7 +322,7 @@ impl ClusterPane {
             .on_click(cx.listener(move |this, _, window, cx| {
                 if is_group { this.toggle_group(&target, cx) } else { this.navigate(target.clone(), window, cx) }
             }))
-            .child(div().flex_1().min_w_0().child(title.clone()))
+            .child(div().flex_1().min_w_0().child(title))
             .when(!is_group && id != favorites::PAGE, |el| {
                 let tip = if is_favorite { "Remove from Favorites" } else { "Add to Favorites" };
                 el.child(

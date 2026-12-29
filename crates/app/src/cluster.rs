@@ -27,17 +27,18 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Target, run};
-use rens_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
+use rens_core::actions::{Target, ask, run};
+use rens_core::cluster::{ApiResource, Cluster, connect};
 use rens_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
 use rens_core::kinds::{Kind, Menu, group_of};
 use rens_core::kubeconfig::Entry;
 use rens_core::model::{Cell, ObjectRef, Row};
-use rens_core::overview::{Pod, PodName, Requests, Warning, fill_node, fill_pod, fill_warning, pod_warnings, requests};
+use rens_core::overview::{Pod, PodWarnings, Requests, Warning, claim_pods, fill_node, fill_pod, fill_warning, pod_warnings, requests};
 use rens_core::prometheus::{Answer, Prometheus, Range, Scope};
+use rens_core::shared::Gather;
 use rens_core::state::Favorite;
 use rens_core::usage::{self, Usages};
-use rens_core::watch::{self, Items, Kept, Query, Update};
+use rens_core::watch::{Items, Kept, Query, Update};
 
 use crate::act;
 use crate::charts::{self, ChartDrawer};
@@ -221,7 +222,10 @@ impl ClusterPane {
 
     /// Loads the page again, or connects again after a failure.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_ready() { self.reopen(window, cx) } else { self.connect(window, cx) }
+        let Status::Ready(cluster) = &self.status else { return self.connect(window, cx) };
+        // The user does not trust the rows on the screen, so their watchers must not go on.
+        cluster.watches.forget();
+        self.reopen(window, cx);
     }
 
     pub fn open_shell(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -333,11 +337,11 @@ impl ClusterPane {
             self.open_kind(&cluster, kind, window, cx);
         } else if let Some(custom) = cluster.custom.iter().find(|c| c.api.group == group && c.api.kind == name).cloned() {
             self._watch = cx.spawn_in(window, async move |this, cx| {
-                let work = RUNTIME.spawn({
+                let kind = ask({
                     let cluster = cluster.clone();
                     async move { cluster.custom_kind(&custom).await }
-                });
-                let kind = work.await.map_err(|e| e.to_string()).and_then(|k| k.map_err(|e| e.to_string()));
+                })
+                .await;
                 _ = this.update_in(cx, |this, window, cx| match kind {
                     Ok(kind) => {
                         let kind = Arc::new(kind);
@@ -346,7 +350,7 @@ impl ClusterPane {
                     }
                     Err(error) => {
                         this.close_list(cx);
-                        this.log = vec![error.into()];
+                        this.log = vec![error.to_string().into()];
                         cx.notify();
                     }
                 });

@@ -174,8 +174,8 @@ All actions were tested through the UI on a kind cluster.
 
 - [x] Terminal (cluster shell with `kubectl`)
 - [~] Logs: container selection, timestamps, previous logs, follow mode, search, downloads and multiple pods. Tests covered file writes. The native file dialog remains untested.
-- [x] Create resources from templates. Rens runs `kubectl create` first. If an object already exists, Rens asks for confirmation before running `kubectl apply`.
-- [x] Edit resources, show managed fields, sort keys, Save and Save & Close. When someone else changes the same fields in the cluster, Rens pauses the save and offers to compare versions, reapply your edits or discard them. It matches containers, volumes and environment variables by `name`, `volumeMounts` by `mountPath` and ports by number and protocol. For other lists, it keeps your entire list. Rens identifies the places where your edits override someone else's changes.
+- [x] Create resources from templates. Rens creates the objects through the API. If an object already exists, Rens shows what your text changes and asks for confirmation. Then it uses the server-side apply. The Preview button shows the changes without making them.
+- [x] Edit resources, show managed fields, sort keys, Preview, Save and Save & Close. When someone else changes the same fields in the cluster, Rens pauses the save and offers to compare versions, reapply your edits or discard them. It matches containers, volumes and environment variables by `name`, `volumeMounts` by `mountPath` and ports by number and protocol. For other lists, it keeps your entire list. Rens identifies the places where your edits override someone else's changes.
 - [x] Install chart
 - [x] Upgrade chart
 - [~] Full screen, minimize, resize vertically and close tabs. Minimizing tabs remains untested in the UI.

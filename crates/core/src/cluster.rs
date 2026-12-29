@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use k8s_openapi::api::authorization::v1::{
-    ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec, SelfSubjectRulesReview, SelfSubjectRulesReviewSpec,
+    ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec, SelfSubjectRulesReview, SelfSubjectRulesReviewSpec, SubjectAccessReviewStatus,
 };
 use k8s_openapi::api::core::v1::Namespace;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
@@ -18,18 +18,20 @@ use kube::{Api, Client, ResourceExt};
 
 use crate::connection::Connection;
 use crate::kinds::{KINDS, Kind, Menu};
+use crate::rights::Rights;
+use crate::shared::Watches;
 use crate::shell_env::Env;
 use crate::state::ClusterSettings;
 use crate::{Error, Result};
 
 /// Network work runs here, away from the thread that draws.
+#[expect(clippy::expect_used, reason = "without threads or sockets at start-up nothing in the app can work")]
 pub static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("rens-net")
         .enable_all()
         .build()
-        // Without threads or sockets at start-up nothing in the app can work.
         .expect("the system refused to start threads")
 });
 
@@ -48,6 +50,10 @@ pub struct Cluster {
     /// Custom resources by group. Their columns are known only after `custom_kind`.
     pub custom: Vec<CustomResource>,
     pub connection: Connection,
+    pub watches: Watches,
+    /// `false` when the user does not want such questions.
+    pub(crate) asks_rights: bool,
+    pub(crate) rights: Arc<Rights>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,12 +77,13 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
     let version = timed(client.apiserver_version()).await?.git_version;
 
     progress("Checking permissions ...");
-    load(client, connection, version, settings, false).await
+    let watches = Watches::of(connection.span.clone());
+    load(client, connection, watches, version, settings, false).await
 }
 
 /// Reads what the cluster has and what the user may do.
 /// With `strict` a part that does not answer is an error. Without it that part stays empty, so the user can connect.
-async fn load(client: Client, connection: Connection, version: String, settings: &ClusterSettings, strict: bool) -> Result<Cluster> {
+async fn load(client: Client, connection: Connection, watches: Watches, version: String, settings: &ClusterSettings, strict: bool) -> Result<Cluster> {
     let context_namespace = &*connection.namespace;
     let namespaces = async {
         if !settings.accessible_namespaces.is_empty() {
@@ -105,7 +112,7 @@ async fn load(client: Client, connection: Connection, version: String, settings:
     };
     let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect()).unwrap_or_default();
     let (kinds, custom) = visible(&discovery, &rules, &crds);
-    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection })
+    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection, watches, asks_rights: !settings.preferences.skip_namespace_authorization_check, rights: Arc::default() })
 }
 
 /// `None` when the user may not read this, and without `strict` after each error.
@@ -140,12 +147,21 @@ async fn may_create_all(client: &Client, strict: bool) -> Result<bool> {
         verb: Some("create".into()),
         ..Default::default()
     };
+    Ok(optional(allowed(client, attributes).await, strict)?.unwrap_or_default())
+}
+
+/// Asks the API server whether the user has this right.
+pub(crate) async fn allowed(client: &Client, right: ResourceAttributes) -> Result<bool> {
+    Ok(review(client, right).await?.is_some_and(|s| s.allowed))
+}
+
+pub(crate) async fn review(client: &Client, right: ResourceAttributes) -> Result<Option<SubjectAccessReviewStatus>> {
     let review = SelfSubjectAccessReview {
-        spec: SelfSubjectAccessReviewSpec { resource_attributes: Some(attributes), ..Default::default() },
+        spec: SelfSubjectAccessReviewSpec { resource_attributes: Some(right), ..Default::default() },
         ..Default::default()
     };
-    let answer = timed(Api::<SelfSubjectAccessReview>::all(client.clone()).create(&PostParams::default(), &review)).await;
-    Ok(optional(answer, strict)?.and_then(|r| r.status).is_some_and(|s| s.allowed))
+    let answer = timed(Api::<SelfSubjectAccessReview>::all(client.clone()).create(&PostParams::default(), &review)).await?;
+    Ok(answer.status)
 }
 
 /// What the user may list, as the API server reports it.
@@ -222,7 +238,8 @@ impl Cluster {
     /// The cluster as it is now, through the same connection.
     pub async fn refresh(&self, settings: &ClusterSettings) -> Result<Self> {
         let version = timed(self.client.apiserver_version()).await?.git_version;
-        load(self.client.clone(), self.connection.clone(), version, settings, true).await
+        let new = load(self.client.clone(), self.connection.clone(), self.watches.clone(), version, settings, true).await?;
+        Ok(Self { rights: Arc::new(self.rights.renewed()), ..new })
     }
 
     /// The API of an object, when the cluster has it and the user may list it.
@@ -260,8 +277,25 @@ pub fn distribution(version: &str, server: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A cluster with all known kinds.
+    pub fn cluster(client: Client) -> Cluster {
+        Cluster {
+            connection: crate::connection::tests::connection(client.clone()),
+            client,
+            version: String::new(),
+            admin: false,
+            namespaces: Vec::new(),
+            namespaces_are_fixed: false,
+            kinds: KINDS.to_vec(),
+            custom: Vec::new(),
+            watches: Watches::default(),
+            asks_rights: true,
+            rights: Arc::default(),
+        }
+    }
 
     fn rule(groups: &[&str], resources: &[&str], verbs: &[&str]) -> ResourceRule {
         let texts = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();

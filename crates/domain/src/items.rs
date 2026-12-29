@@ -1,6 +1,6 @@
 //! The state of a list: its rows by uid, its errors, and the rows of closed lists.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::model::Row;
@@ -30,6 +30,18 @@ pub enum Update<T = Row> {
     Complete,
     /// The list of one namespace, or of the whole cluster. The watcher tries again by itself.
     Failed(Option<Arc<str>>, String),
+}
+
+// `derive` would ask for `T: Clone`.
+impl<T> Clone for Update<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Reset(scope, rows) => Self::Reset(scope.clone(), rows.clone()),
+            Self::Change(rows, deleted) => Self::Change(rows.clone(), deleted.clone()),
+            Self::Complete => Self::Complete,
+            Self::Failed(scope, text) => Self::Failed(scope.clone(), text.clone()),
+        }
+    }
 }
 
 /// The namespaces whose list cannot be read now. An answer of one does not hide the error of another.
@@ -63,11 +75,14 @@ impl Errors {
 pub struct Items<T> {
     rows: HashMap<Arc<str>, Arc<T>>,
     errors: Errors,
+    /// What was reset: namespaces, or the whole cluster.
+    scopes: BTreeSet<Option<Arc<str>>>,
+    complete: bool,
 }
 
 impl<T> Default for Items<T> {
     fn default() -> Self {
-        Self { rows: HashMap::new(), errors: Errors::default() }
+        Self { rows: HashMap::new(), errors: Errors::default(), scopes: BTreeSet::new(), complete: false }
     }
 }
 
@@ -77,11 +92,20 @@ impl<T: Item> Items<T> {
         self.errors.see(&update);
         let (rows, deleted) = match update {
             Update::Reset(scope, rows) => {
+                if scope.is_none() {
+                    self.scopes.clear();
+                }
+                if !self.scopes.contains(&None) {
+                    self.scopes.insert(scope.clone());
+                }
                 self.rows.retain(|_, row| scope.is_some() && row.namespace() != scope.as_ref());
                 (rows, Vec::new())
             }
             Update::Change(rows, deleted) => (rows, deleted),
-            Update::Complete => return Ok(()),
+            Update::Complete => {
+                self.complete = true;
+                return Ok(());
+            }
             Update::Failed(_, text) => return Err(text),
         };
         for uid in deleted {
@@ -89,6 +113,26 @@ impl<T: Item> Items<T> {
         }
         self.rows.extend(rows.into_iter().map(|row| (row.uid().clone(), row)));
         Ok(())
+    }
+
+    /// The updates that make the same state in another list.
+    pub fn replay(&self) -> Vec<Update<T>> {
+        let has = |scope: &Option<Arc<str>>| self.scopes.contains(&None) || self.scopes.contains(scope);
+        let of = |scope: &Option<Arc<str>>| self.rows.values().filter(|row| scope.is_none() || row.namespace() == scope.as_ref()).cloned().collect();
+        let mut out: Vec<_> = self.scopes.iter().map(|scope| Update::Reset(scope.clone(), of(scope))).collect();
+        // The first pages of a list that is not complete.
+        let pages: Vec<_> = self.rows.values().filter(|row| !has(&row.namespace().cloned())).cloned().collect();
+        if !pages.is_empty() {
+            out.push(Update::Change(pages, Vec::new()));
+        }
+        out.extend(self.complete.then_some(Update::Complete));
+        out.extend(self.errors.0.iter().map(|(scope, text)| Update::Failed(scope.clone(), text.clone())));
+        out
+    }
+
+    /// The first answer of the cluster is here: rows or an error.
+    pub fn is_loaded(&self) -> bool {
+        !self.scopes.is_empty() || !self.errors.0.is_empty()
     }
 
     /// Why the list is not complete now.
@@ -220,5 +264,31 @@ mod tests {
         assert!(items.apply(bad(None)).is_err());
         items.apply(Update::Reset(None, Vec::new())).unwrap();
         assert_eq!((items.error(), items.len()), (None, 0));
+    }
+
+    #[test]
+    fn a_replay_makes_the_same_list() {
+        let state = |items: &Items<Row>| {
+            let mut uids: Vec<_> = items.iter().map(|row| row.uid.to_string()).collect();
+            uids.sort_unstable();
+            (uids, items.scopes.clone(), items.complete, items.error(), items.is_loaded())
+        };
+        let mut items = Items::default();
+        assert!(items.replay().is_empty() && !items.is_loaded());
+        let updates = [
+            Update::Change(rows(1, "b"), Vec::new()),
+            Update::Reset(Some("a".into()), rows(2, "a")),
+            Update::Failed(Some("c".into()), "no".into()),
+            Update::Complete,
+            Update::Reset(None, rows(3, "a")),
+            Update::Change(rows(1, "b"), vec!["a1".into()]),
+            Update::Failed(None, "gone".into()),
+        ];
+        for update in updates {
+            _ = items.apply(update);
+            let mut copy = Items::default();
+            items.replay().into_iter().for_each(|update| _ = copy.apply(update));
+            assert_eq!(state(&copy), state(&items));
+        }
     }
 }

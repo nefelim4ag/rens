@@ -501,10 +501,11 @@ impl Drawer {
                 fields: query.fields.clone(),
                 ..Query::default()
             };
-            let mut updates = watch::list(self.cluster.client.clone(), kind.clone(), list);
+            let mut updates = self.cluster.list(kind.clone(), list);
             let id = query.clone();
             let _watch = cx.spawn(async move |this, cx| {
-                while let Some(update) = updates.updates.next().await {
+                loop {
+                    let update = updates.next().await;
                     let shown = this.update(cx, |this: &mut Self, cx| {
                         if let Some(list) = this.related.iter_mut().find(|r| r.query == id) {
                             list.apply(update);

@@ -61,9 +61,8 @@ impl ClusterPane {
 
     /// The CPU and the memory of the pods, from metrics-server, and the newest warning of each pod with issues.
     pub(super) fn follow_pods(&self, cluster: &Cluster, query: &Query, kind: &Kind, list: &Entity<ListView>, cx: &mut Context<Self>) -> Vec<Task<()>> {
-        type Texts = HashMap<Box<str>, (Arc<str>, i64)>;
         // There are no usages before the first answer.
-        type Known = Rc<RefCell<(Option<Rc<Usages>>, Rc<Texts>)>>;
+        type Known = Rc<RefCell<(Option<Arc<Usages>>, Arc<PodWarnings>)>>;
         let (Some(cpu), Some(memory), Some(warning)) = (kind.column("cpuUsage"), kind.column("memoryUsage"), kind.column("warning")) else { return Vec::new() };
         let fill = move |known: &Known, list: &WeakEntity<ListView>, cx: &mut AsyncApp| {
             let (usages, texts) = known.borrow().clone();
@@ -83,7 +82,7 @@ impl ClusterPane {
                     let (client, query) = (client.clone(), query.clone());
                     // Without metrics-server the cells say that there is no number.
                     let usages = run(async move { usage::pods(&client, &query.namespaces, &query.fallback).await }).await.unwrap_or_default();
-                    known.borrow_mut().0 = Some(Rc::new(usages));
+                    known.borrow_mut().0 = Some(Arc::new(usages));
                     if !fill(&known, &list, cx) || !Self::pause(&this, 10, cx).await {
                         return;
                     }
@@ -92,20 +91,15 @@ impl ClusterPane {
         });
         let Some(events) = cluster.kind("", "Event").cloned() else { return vec![poll] };
         let query = Query { fields: "type=Warning,involvedObject.kind=Pod".into(), ..query.clone() };
-        let mut updates = watch::follow(cluster.client.clone(), events, query, Warning::read);
+        // Without the right to read events, the tip has only what the pod says.
+        let mut texts = Gather::<Items<Warning>>::default().with(Some(cluster.follow(events, query, Warning::read)), |s| Some(s)).count(pod_warnings);
         let list = list.downgrade();
         let watch = cx.spawn(async move |_, cx| {
-            let mut warnings = Items::default();
-            while let Some(update) = updates.updates.next().await {
-                // Without the right to read events, the tip has only what the pod says.
-                if warnings.apply(update).is_err() {
-                    continue;
-                }
-                let texts = pod_warnings(&warnings);
+            while let Some(texts) = texts.updates.next().await {
                 if texts == *known.borrow().1 {
                     continue;
                 }
-                known.borrow_mut().1 = Rc::new(texts);
+                known.borrow_mut().1 = Arc::new(texts);
                 if !fill(&known, &list, cx) {
                     return;
                 }
@@ -117,7 +111,7 @@ impl ClusterPane {
     /// What the nodes have in use, and what their pods ask for.
     pub(super) fn follow_nodes(&mut self, cluster: &Cluster, list: &Entity<ListView>, cx: &mut Context<Self>) -> Vec<Task<()>> {
         const NAMES: [&str; 8] = ["memoryUsage", "workloadMemoryUsage", "memoryCapacity", "memoryAllocatableCapacity", "cpuUsage", "cpuCapacity", "fsUsage", "fsSize"];
-        type Numbers = Rc<RefCell<(Rc<(Usages, Answer)>, Option<Rc<HashMap<Box<str>, Requests>>>)>>;
+        type Numbers = Rc<RefCell<(Arc<(Usages, Answer)>, Option<Arc<HashMap<Box<str>, Requests>>>)>>;
         fn fill(numbers: &Numbers, list: &WeakEntity<ListView>, cx: &mut AsyncApp) -> bool {
             let (used, asked) = numbers.borrow().clone();
             list.update(cx, |list, cx| list.set_fill(move |row| fill_node(row, &used.0, &used.1, asked.as_deref()), cx)).is_ok()
@@ -135,7 +129,7 @@ impl ClusterPane {
                         let (usages, answer) = futures::join!(usage::nodes(&client), source.ask(&Scope::Nodes, &NAMES, times));
                         Ok((usages.unwrap_or_default(), answer.unwrap_or_default()))
                     });
-                    numbers.borrow_mut().0 = Rc::new(work.await.unwrap_or_default());
+                    numbers.borrow_mut().0 = Arc::new(work.await.unwrap_or_default());
                     if !fill(&numbers, &list, cx) || !Self::pause(&this, 30, cx).await {
                         return;
                     }
@@ -143,16 +137,14 @@ impl ClusterPane {
             }
         });
         let Some(pods) = cluster.kind("", "Pod").cloned() else { return vec![poll] };
-        let mut updates = watch::follow(cluster.client.clone(), pods, Query { fallback: cluster.namespaces.clone(), ..Query::default() }, Pod::read);
+        let pods = cluster.follow(pods, Query { fallback: cluster.namespaces.clone(), ..Query::default() }, Pod::read);
+        // Without any pods there is only an error, and the cells stay as they were.
+        let mut asked = Gather::<Items<Pod>>::default().with(Some(pods), |s| Some(s)).count(|pods| (!pods.is_empty() || pods.error().is_none()).then(|| requests(pods)));
         let list = list.downgrade();
         let watch = cx.spawn(async move |_, cx| {
-            let mut pods = Items::default();
-            while let Some(update) = updates.updates.next().await {
-                // After a failure the numbers stay as they were.
-                if pods.apply(update).is_err() {
-                    continue;
-                }
-                numbers.borrow_mut().1 = Some(Rc::new(requests(&pods)));
+            while let Some(asked) = asked.updates.next().await {
+                let Some(asked) = asked else { continue };
+                numbers.borrow_mut().1 = Some(Arc::new(asked));
                 if !fill(&numbers, &list, cx) {
                     return;
                 }
@@ -201,13 +193,13 @@ impl ClusterPane {
                     let asked = this.update(&mut cx, |this, cx| {
                         let Status::Ready(cluster) = &this.status else { return None };
                         let kind = cluster.kind(group, name)?.clone();
-                        (!this.is_open(&kind.table) && !this.kept.has(&kind.table)).then(|| (cluster.client.clone(), kind, this.query(cluster, cx)))
+                        (!this.is_open(&kind.table) && !this.kept.has(&kind.table)).then(|| (cluster.clone(), kind, this.query(cluster, cx)))
                     });
-                    let Ok(Some((client, kind, query))) = asked else { return };
+                    let Ok(Some((cluster, kind, query))) = asked else { return };
                     let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
                     let table = kind.table.to_string();
                     // A list that fails here shows its error when the user opens it.
-                    let Ok(Some(rows)) = RUNTIME.spawn(watch::rows(client, kind, query)).await else { return };
+                    let Ok(Some(rows)) = RUNTIME.spawn(async move { cluster.rows(kind, query).await }).await else { return };
                     _ = this.update(&mut cx, |this, _| {
                         // The user can be faster, and then has newer rows.
                         if !this.is_open(&table) && !this.kept.has(&table) {
@@ -244,11 +236,12 @@ impl ClusterPane {
             "nodes" => self.follow_nodes(cluster, &list, cx),
             _ => Vec::new(),
         };
-        let mut rows = watch::list_by_page(cluster.client.clone(), kind, query);
+        let mut rows = cluster.list(kind, query);
         self._watch = cx.spawn({
             let list = list.downgrade();
             async move |this, cx| {
-                while let Some(update) = rows.updates.next().await {
+                loop {
+                    let update = rows.next().await;
                     let is_complete = matches!(update, Update::Complete);
                     if list.update(cx, |list, cx| list.update_rows(update, cx)).is_err() {
                         return;
@@ -265,26 +258,14 @@ impl ClusterPane {
     pub(super) fn follow_claims(&self, cluster: &Cluster, query: Query, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
         let (Some(pods), Some(claims)) = (cluster.kind("", "Pod").cloned(), cluster.kind("", "PersistentVolumeClaim")) else { return Task::ready(()) };
         let Some(column) = claims.column("pods") else { return Task::ready(()) };
-        let mut updates = watch::follow(cluster.client.clone(), pods, query, PodName::read);
+        // After a failure the column stays as it was. The list of claims shows an error of its own.
+        let mut names = Gather::<Items<Pod>>::default().with(Some(cluster.follow(pods, query, Pod::read)), |s| Some(s)).count(claim_pods);
         let list = list.downgrade();
         cx.spawn(async move |_, cx| {
-            let mut pods = Items::default();
-            while let Some(update) = updates.updates.next().await {
-                // After a failure the column stays as it was. The list of claims shows an error of its own.
-                if pods.apply(update).is_err() {
-                    continue;
-                }
-                let mut names = BTreeMap::<_, Vec<_>>::new();
-                for pod in pods.iter() {
-                    for claim in &pod.claims {
-                        names.entry((pod.namespace.clone(), claim.clone())).or_default().push(pod.name.clone());
-                    }
-                }
-                names.values_mut().for_each(|pods| pods.sort());
+            while let Some(names) = names.updates.next().await {
                 let fill = move |row: &mut Row| {
                     if let Some(cell) = row.cells.get_mut(column) {
-                        let pods = names.get(&(row.namespace.clone(), row.name.clone()));
-                        *cell = Cell::text(pods.map(|p| p.join(", ")).unwrap_or_default());
+                        *cell = Cell::text(names.get(&(row.namespace.clone(), row.name.clone())).cloned().unwrap_or_default());
                     }
                 };
                 if list.update(cx, |list, cx| list.set_fill(fill, cx)).is_err() {

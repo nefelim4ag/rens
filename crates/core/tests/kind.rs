@@ -37,15 +37,19 @@ fn connects_and_lists_every_kind() {
         let missing: Vec<_> = KINDS.iter().filter(|k| cluster.kind(&k.api.group, &k.api.kind).is_none()).map(|k| &k.api.kind).collect();
         println!("version {}, kinds {}, missing {missing:?}", cluster.version, cluster.kinds.len());
         let lists = cluster.kinds.iter().map(|kind| {
-            let mut list = watch::list(cluster.client.clone(), kind.clone(), Query::default());
+            let mut list = cluster.list(kind.clone(), Query::default());
             async move {
-                match soon(list.updates.next()).await {
-                    Some(Update::Reset(None, rows)) => {
-                        assert!(rows.iter().all(|r| r.cells.len() == kind.columns.len()), "{kind:?}");
-                        (kind.clone(), rows)
+                loop {
+                    match soon(list.next()).await {
+                        // The rows of a page.
+                        Update::Change(..) => {}
+                        Update::Reset(None, rows) => {
+                            assert!(rows.iter().all(|r| r.cells.len() == kind.columns.len()), "{kind:?}");
+                            break (kind.clone(), rows);
+                        }
+                        Update::Failed(_, e) => panic!("{kind:?}: {e}"),
+                        _ => panic!("{kind:?}: no list"),
                     }
-                    Some(Update::Failed(_, e)) => panic!("{kind:?}: {e}"),
-                    _ => panic!("{kind:?}: no list"),
                 }
             }
         });
@@ -80,11 +84,16 @@ fn lists_by_namespace_and_follows_one_object() {
         assert!(cluster.namespaces_are_fixed);
         let pods = cluster.kind("", "Pod").unwrap().clone();
         let query = Query { namespaces: cluster.namespaces.clone(), ..Default::default() };
-        let mut list = watch::list(cluster.client.clone(), pods.clone(), query);
+        let mut list = cluster.list(pods.clone(), query);
         let mut found = Vec::new();
-        for _ in 0..2 {
-            match soon(list.updates.next()).await {
-                Some(Update::Reset(Some(_), rows)) => found.extend(rows),
+        let mut resets = 0;
+        while resets < 2 {
+            match soon(list.next()).await {
+                Update::Change(..) => {}
+                Update::Reset(Some(_), rows) => {
+                    found.extend(rows);
+                    resets += 1;
+                }
                 _ => panic!("no list of a namespace"),
             }
         }
@@ -160,20 +169,20 @@ fn pages_and_rows_have_the_same_objects() {
     RUNTIME.block_on(async {
         let cluster = cluster(&ClusterSettings::default()).await;
         let kind = cluster.kind("", "Pod").unwrap().clone();
-        let mut list = watch::list_by_page(cluster.client.clone(), kind.clone(), Query { page: 5, ..Query::default() });
+        let mut list = cluster.list(kind.clone(), Query { page: 5, ..Query::default() });
         let mut early = std::collections::HashSet::new();
         let all = loop {
-            match soon(list.updates.next()).await {
-                Some(Update::Change(rows, _)) => early.extend(rows.iter().map(|r| r.uid.clone())),
-                Some(Update::Reset(None, rows)) => break rows,
-                Some(Update::Failed(_, e)) => panic!("{e}"),
+            match soon(list.next()).await {
+                Update::Change(rows, _) => early.extend(rows.iter().map(|r| r.uid.clone())),
+                Update::Reset(None, rows) => break rows,
+                Update::Failed(_, e) => panic!("{e}"),
                 _ => panic!("no list"),
             }
         };
         assert!(!early.is_empty() && early.iter().all(|uid| all.iter().any(|r| r.uid == *uid)));
         // The other tests make and delete pods, but not in this namespace.
         let namespaces = vec!["local-path-storage".to_owned(), "no-such-namespace".to_owned()];
-        let rows = soon(watch::rows(cluster.client.clone(), kind, Query { namespaces, ..Query::default() })).await.unwrap();
+        let rows = soon(cluster.rows(kind, Query { namespaces, ..Query::default() })).await.unwrap();
         assert!(!rows.is_empty());
         assert_eq!(rows.len(), all.iter().filter(|r| r.namespace.as_deref() == Some("local-path-storage")).count());
     });

@@ -33,11 +33,12 @@ use rens_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
 use rens_core::kinds::{Kind, Menu, group_of};
 use rens_core::kubeconfig::Entry;
 use rens_core::model::{Cell, ObjectRef, Row};
-use rens_core::overview::{Pod, PodName, Requests, Warning, fill_node, fill_pod, fill_warning, pod_warnings, requests};
+use rens_core::overview::{Pod, PodWarnings, Requests, Warning, claim_pods, fill_node, fill_pod, fill_warning, pod_warnings, requests};
 use rens_core::prometheus::{Answer, Prometheus, Range, Scope};
+use rens_core::shared::Gather;
 use rens_core::state::Favorite;
 use rens_core::usage::{self, Usages};
-use rens_core::watch::{self, Items, Kept, Query, Update};
+use rens_core::watch::{Items, Kept, Query, Update};
 
 use crate::act;
 use crate::charts::{self, ChartDrawer};
@@ -221,7 +222,10 @@ impl ClusterPane {
 
     /// Loads the page again, or connects again after a failure.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_ready() { self.reopen(window, cx) } else { self.connect(window, cx) }
+        let Status::Ready(cluster) = &self.status else { return self.connect(window, cx) };
+        // The user does not trust the rows on the screen, so their watchers must not go on.
+        cluster.watches.forget();
+        self.reopen(window, cx);
     }
 
     pub fn open_shell(&self, window: &mut Window, cx: &mut Context<Self>) {

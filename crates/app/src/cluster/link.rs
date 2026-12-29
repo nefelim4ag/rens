@@ -163,12 +163,12 @@ impl ClusterPane {
     /// Keeps the names in the namespace filter up to date.
     pub(super) fn follow_names(&mut self, cluster: &Cluster, cx: &mut Context<Self>) {
         let Some(kind) = cluster.kind("", "Namespace").filter(|_| !cluster.namespaces_are_fixed).cloned() else { return };
-        let mut updates = watch::list(cluster.client.clone(), kind, Query::default());
+        let mut updates = cluster.list(kind, Query::default());
         self._names = cx.spawn(async move |this, cx| {
             let mut rows = Items::default();
-            while let Some(update) = updates.updates.next().await {
+            loop {
                 // After a failure the names stay as they were.
-                if rows.apply(update).is_err() {
+                if rows.apply(updates.next().await).is_err() {
                     continue;
                 }
                 let mut names: Vec<_> = rows.iter().map(|row| row.name.to_string()).collect();

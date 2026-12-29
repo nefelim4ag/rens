@@ -18,7 +18,7 @@ use rens_core::actions::run;
 use rens_core::json::Json;
 use rens_core::logs::{self, Line, PAGE, Source, Update};
 use rens_core::model::natural;
-use rens_core::overview::PodName;
+use rens_core::overview::Pod;
 use rens_core::theme::TerminalPalette;
 use rens_core::watch::{self, Item as _, Query};
 use rens_core::{details, files, format, menu};
@@ -223,11 +223,11 @@ impl LogView {
         };
         let by_owner = labels.is_empty();
         let query = Query { namespaces: vec![self.namespace.clone()], labels, ..Default::default() };
-        let mut updates = watch::follow(self.link.cluster.client.clone(), kind, query, PodName::read);
+        let mut updates = self.link.cluster.follow(kind, query, Pod::read);
         self._pods = cx.spawn(async move |this, cx| {
             let mut found: HashMap<_, String> = HashMap::new();
-            while let Some(update) = updates.updates.next().await {
-                let (rows, deleted) = match update {
+            loop {
+                let (rows, deleted) = match updates.next().await {
                     watch::Update::Reset(_, rows) => {
                         found.clear();
                         (rows, Vec::new())

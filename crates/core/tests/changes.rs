@@ -242,11 +242,11 @@ fn cron_job_and_node() {
 /// The last revision of a release, when it is as `test` wants it.
 async fn release(cluster: &Cluster, name: &str, test: impl Fn(&Release) -> bool) -> Option<Arc<Release>> {
     let query = Query { labels: helm::RELEASES.into(), page: 25, ..Query::default() };
-    let mut list = watch::follow(cluster.client.clone(), cluster.kind("", "Secret").unwrap().clone(), query, |object| Release::read("Secret", object));
+    let mut list = cluster.follow(cluster.kind("", "Secret").unwrap().clone(), query, |object| Release::read("Secret", object));
     let mut items = Items::default();
     let wait = async {
         loop {
-            items.apply(list.updates.next().await.unwrap()).unwrap();
+            items.apply(list.next().await).unwrap();
             if let Some(release) = helm::latest(items.iter()).into_iter().find(|r| &*r.name == name && test(r)) {
                 return release;
             }
@@ -384,8 +384,8 @@ fn streams_go_on_after_a_lost_connection() {
         until("the pod runs", &pod, |p| p["status"]["phase"] == "Running").await;
         let source = Source { pod: name.clone(), container: "a".into() };
         let mut log = logs::follow(cluster.client.clone(), "default", vec![source], 100, false);
-        let mut rows = watch::list(cluster.client.clone(), cluster.kind("", "ConfigMap").unwrap().clone(), Query { namespaces: vec!["default".into()], ..Query::default() });
-        assert!(matches!(rows.updates.next().await, Some(watch::Update::Reset(..))));
+        let mut rows = cluster.list(cluster.kind("", "ConfigMap").unwrap().clone(), Query { namespaces: vec!["default".into()], ..Query::default() });
+        while !matches!(rows.next().await, watch::Update::Reset(..)) {}
         let mut numbers: Vec<u32> = Vec::new();
         let mut read = async |least: usize| {
             while numbers.len() < least {
@@ -409,7 +409,7 @@ fn streams_go_on_after_a_lost_connection() {
 
         let found = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                match rows.updates.next().await.unwrap() {
+                match rows.next().await {
                     watch::Update::Change(rows, _) | watch::Update::Reset(_, rows) if rows.iter().any(|r| *r.name == *name) => return,
                     watch::Update::Failed(_, error) => panic!("{error}"),
                     _ => {}

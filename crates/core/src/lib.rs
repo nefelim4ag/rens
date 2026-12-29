@@ -15,6 +15,7 @@ pub mod logs;
 pub mod menu;
 pub mod programs;
 pub mod prometheus;
+pub mod shared;
 pub mod shell_env;
 pub mod state;
 pub mod theme;

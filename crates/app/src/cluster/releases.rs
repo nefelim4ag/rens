@@ -31,14 +31,14 @@ impl ClusterPane {
         if let (true, Some(hidden)) = (kinds.is_empty(), hidden) {
             return list.update(cx, |list, cx| list.set_error(Some(hidden.into()), cx));
         }
-        let lists: Vec<_> = kinds.into_iter().map(|(name, kind)| (name, watch::follow(cluster.client.clone(), kind, query.clone(), move |object| Release::read(name, object)))).collect();
+        let lists: Vec<_> = kinds.into_iter().map(|(name, kind)| (name, cluster.follow(kind, query.clone(), move |object| Release::read(name, object)))).collect();
         self._watch = cx.spawn_in(window, async move |this, cx| {
             // The first list has the default place of releases, so the screen waits for it.
             let mut lists: Vec<_> = lists.into_iter().map(|(_, list)| (list, Items::default(), false)).collect();
             loop {
-                let next = lists.iter_mut().enumerate().map(|(ix, (list, ..))| Box::pin(async move { (ix, list.updates.next().await) }));
+                let next = lists.iter_mut().enumerate().map(|(ix, (list, ..))| Box::pin(async move { (ix, list.next().await) }));
                 let ((ix, update), ..) = futures::future::select_all(next).await;
-                let (Some(update), Some((_, items, loaded))) = (update, lists.get_mut(ix)) else { return };
+                let Some((_, items, loaded)) = lists.get_mut(ix) else { return };
                 // Each list keeps its errors.
                 _ = items.apply(update);
                 *loaded = true;

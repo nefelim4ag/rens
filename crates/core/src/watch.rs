@@ -20,7 +20,6 @@ use serde_json::Value;
 use crate::cluster::RUNTIME;
 use crate::json::Json;
 use crate::kinds::Kind;
-use crate::model::Row;
 pub use rens_domain::items::{Errors, Item, Items, Kept, Update};
 
 /// An object as it came, with the few fields that the watcher reads.
@@ -160,6 +159,12 @@ pub struct Subscription<T> {
     task: tokio::task::AbortHandle,
 }
 
+impl<T> Subscription<T> {
+    pub(crate) fn new(updates: mpsc::Receiver<T>, task: tokio::task::AbortHandle) -> Self {
+        Self { updates, task }
+    }
+}
+
 impl<T> Drop for Subscription<T> {
     fn drop(&mut self) {
         self.task.abort();
@@ -168,11 +173,11 @@ impl<T> Drop for Subscription<T> {
 
 pub(crate) fn subscribe<T: Send + 'static, F: Future<Output = ()> + Send + 'static>(run: impl FnOnce(mpsc::Sender<T>) -> F) -> Subscription<T> {
     let (sender, updates) = mpsc::channel(16);
-    Subscription { updates, task: RUNTIME.spawn(run(sender)).abort_handle() }
+    Subscription::new(updates, RUNTIME.spawn(run(sender)).abort_handle())
 }
 
 /// Several changes in this time make one update of the screen.
-const BATCH: Duration = Duration::from_millis(150);
+const BATCH: Duration = Duration::from_millis(33);
 
 /// One namespace, or the whole cluster.
 type Scope = Option<Arc<str>>;
@@ -207,39 +212,9 @@ fn relisting<const WHOLE: bool>(api: Api<Object<WHOLE>>, config: watcher::Config
     })
 }
 
-pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Update> {
-    let row = kind.clone();
-    follow(client, kind, query, move |object| row.row(object))
-}
-
-/// The same as `list`, but the rows of each page come at once as a change. The reset with all rows comes after the last page.
-pub fn list_by_page(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Update> {
-    let row = kind.clone();
-    start_list(client, kind, query, true, move |object| row.row(object))
-}
-
-/// All rows as they are now. `None` when the cluster refuses, or does not answer in a minute.
-pub async fn rows(client: Client, kind: Arc<Kind>, query: Query) -> Option<Vec<Arc<Row>>> {
-    let mut list = list(client, kind, query);
-    let all = async {
-        let mut items = Items::default();
-        while let Some(update) = list.updates.next().await {
-            if matches!(update, Update::Complete) {
-                return Some(items.into_rows());
-            }
-            items.apply(update).ok()?;
-        }
-        None
-    };
-    tokio::time::timeout(Duration::from_secs(60), all).await.ok()?
-}
-
-/// A list that keeps what `project` makes of each object.
-pub fn follow<T: Item>(client: Client, kind: Arc<Kind>, query: Query, project: impl Fn(&Value) -> T + Send + 'static) -> Subscription<Update<T>> {
-    start_list(client, kind, query, false, project)
-}
-
-fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: bool, project: impl Fn(&Value) -> T + Send + 'static) -> Subscription<Update<T>> {
+/// The updates of a list that keeps what `project` makes of each object.
+/// With `by_page` the rows of each page come at once as a change. The reset with all rows comes after the last page.
+pub(crate) fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: bool, project: impl Fn(&Value) -> T + Send + 'static) -> Subscription<Update<T>> {
     subscribe(move |mut out| async move {
         let mut whole = !kind.namespaced || query.namespaces.is_empty();
         let per_namespace = |names: &[String]| {
@@ -457,6 +432,8 @@ mod tests {
 
     use super::*;
     use crate::connection::tests::server_with_status;
+    use crate::model::Row;
+    use crate::shared::Watches;
 
     #[test]
     fn a_list_skips_the_managed_fields() {
@@ -503,6 +480,15 @@ mod tests {
         })
     }
 
+    fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Update> {
+        let row = kind.clone();
+        start_list(client, kind, query, false, move |object| row.row(object))
+    }
+
+    async fn rows(client: Client, query: Query) -> Option<Vec<Arc<Row>>> {
+        crate::shared::rows(Watches::default().open(&client, pods(), query, true, |object| pods().row(object))).await
+    }
+
     fn pods() -> Arc<Kind> {
         crate::kinds::KINDS.iter().find(|k| k.api.kind == "Pod").unwrap().clone()
     }
@@ -521,7 +507,7 @@ mod tests {
                 assert!(matches!(list.updates.next().await, Some(Update::Complete)));
                 let start = Instant::now();
                 assert!(matches!(list.updates.next().await, Some(Update::Change(..))));
-                assert!(start.elapsed() < BATCH * 3, "{:?}", start.elapsed());
+                assert!(start.elapsed() < Duration::from_millis(450), "{:?}", start.elapsed());
             });
         }
     }
@@ -530,7 +516,7 @@ mod tests {
     fn a_list_is_complete_with_all_namespaces() {
         RUNTIME.block_on(async {
             let quiet = || server(|_| None);
-            assert_eq!(super::rows(quiet(), pods(), of(&["a", "b"])).await.unwrap().len(), 2);
+            assert_eq!(rows(quiet(), of(&["a", "b"])).await.unwrap().len(), 2);
             for other in ["slow", "bad"] {
                 let mut list = list(quiet(), pods(), of(&["a", other]));
                 let mut resets = 0;
@@ -546,7 +532,7 @@ mod tests {
                 }
                 assert_eq!(resets, 1);
             }
-            assert!(super::rows(quiet(), pods(), of(&["a", "bad"])).await.is_none());
+            assert!(rows(quiet(), of(&["a", "bad"])).await.is_none());
         });
     }
 
@@ -637,7 +623,7 @@ mod tests {
             let start = Instant::now();
             let mut open = object(client, pods().api.clone(), Some("a".into()), "0".into());
             assert!(matches!(open.updates.next().await, Some(Ok(Some(o))) if o.str("/metadata/name") == "0"));
-            assert!(start.elapsed() < BATCH * 3, "{:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_millis(450), "{:?}", start.elapsed());
             let mut count = 0;
             while let Some(Ok(Some(_))) = open.updates.next().await {
                 count += 1;

@@ -18,6 +18,7 @@ use kube::{Api, Client, ResourceExt};
 
 use crate::connection::Connection;
 use crate::kinds::{KINDS, Kind, Menu};
+use crate::shared::Watches;
 use crate::shell_env::Env;
 use crate::state::ClusterSettings;
 use crate::{Error, Result};
@@ -48,6 +49,7 @@ pub struct Cluster {
     /// Custom resources by group. Their columns are known only after `custom_kind`.
     pub custom: Vec<CustomResource>,
     pub connection: Connection,
+    pub watches: Watches,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,12 +73,12 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
     let version = timed(client.apiserver_version()).await?.git_version;
 
     progress("Checking permissions ...");
-    load(client, connection, version, settings, false).await
+    load(client, connection, Watches::default(), version, settings, false).await
 }
 
 /// Reads what the cluster has and what the user may do.
 /// With `strict` a part that does not answer is an error. Without it that part stays empty, so the user can connect.
-async fn load(client: Client, connection: Connection, version: String, settings: &ClusterSettings, strict: bool) -> Result<Cluster> {
+async fn load(client: Client, connection: Connection, watches: Watches, version: String, settings: &ClusterSettings, strict: bool) -> Result<Cluster> {
     let context_namespace = &*connection.namespace;
     let namespaces = async {
         if !settings.accessible_namespaces.is_empty() {
@@ -105,7 +107,7 @@ async fn load(client: Client, connection: Connection, version: String, settings:
     };
     let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect()).unwrap_or_default();
     let (kinds, custom) = visible(&discovery, &rules, &crds);
-    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection })
+    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection, watches })
 }
 
 /// `None` when the user may not read this, and without `strict` after each error.
@@ -222,7 +224,7 @@ impl Cluster {
     /// The cluster as it is now, through the same connection.
     pub async fn refresh(&self, settings: &ClusterSettings) -> Result<Self> {
         let version = timed(self.client.apiserver_version()).await?.git_version;
-        load(self.client.clone(), self.connection.clone(), version, settings, true).await
+        load(self.client.clone(), self.connection.clone(), self.watches.clone(), version, settings, true).await
     }
 
     /// The API of an object, when the cluster has it and the user may list it.

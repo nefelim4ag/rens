@@ -276,8 +276,25 @@ pub fn distribution(version: &str, server: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A cluster with all known kinds.
+    pub fn cluster(client: Client) -> Cluster {
+        Cluster {
+            connection: crate::connection::tests::connection(client.clone()),
+            client,
+            version: String::new(),
+            admin: false,
+            namespaces: Vec::new(),
+            namespaces_are_fixed: false,
+            kinds: KINDS.to_vec(),
+            custom: Vec::new(),
+            watches: Watches::default(),
+            asks_rights: true,
+            rights: Arc::default(),
+        }
+    }
 
     fn rule(groups: &[&str], resources: &[&str], verbs: &[&str]) -> ResourceRule {
         let texts = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();

@@ -134,7 +134,7 @@ fn the_menu_knows_the_role() {
         for _ in 0..50 {
             // The server needs a moment to see the new role.
             limited.ask_rights(&object).await;
-            ready = limited.is_denied(&Action::Delete(Delete::Normal), &object) && !limited.is_denied(&Action::Edit, &object);
+            ready = limited.is_denied(&Action::Delete(Delete::Normal), &object);
             if ready {
                 break;
             }

@@ -35,6 +35,11 @@ fn list(path: &Path) -> Option<Vec<PathBuf>> {
     (files.len() > 1 && !path.exists()).then_some(files)
 }
 
+/// The files whose clusters `scan` finds in this file or list.
+pub fn files(source: &Path) -> Vec<PathBuf> {
+    list(source).unwrap_or_else(|| vec![source.to_owned()])
+}
+
 /// `path` can be a list of files. Then the first file with a name wins, as in kubectl, and a file that does not exist is empty.
 pub fn read(path: &Path) -> Result<Kubeconfig> {
     let Some(files) = list(path) else { return parse(path, FILE_LIMIT) };

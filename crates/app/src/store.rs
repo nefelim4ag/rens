@@ -561,9 +561,10 @@ fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
         match kubeconfig::scan(source) {
             Ok(found) => entries.extend(found.into_iter().filter(|e| seen.insert(e.id.clone()))),
             Err(error) => {
-                // Also for a list of files.
-                if source.is_file() || !source.exists() {
-                    entries.extend(old.iter().filter(|e| e.path == *source && seen.insert(e.id.clone())).cloned());
+                // A context of a list has the path of the list or of its own file. A single file that is deleted has no clusters any more.
+                let files = kubeconfig::files(source);
+                if source.is_file() || files.len() > 1 {
+                    entries.extend(old.iter().filter(|e| (e.path == *source || files.contains(&e.path)) && seen.insert(e.id.clone())).cloned());
                 }
                 problems.push(match error {
                     Error::Invalid(text) => text,
@@ -583,7 +584,7 @@ mod tests {
     use futures::FutureExt as _;
     use gpui_kit::{Task, TestAppContext};
     use rens_core::shell_env::Env;
-    use super::{Notice, init_test_profile, store};
+    use super::{Notice, init_test_profile, scan, store};
 
     #[gpui_kit::test]
     fn a_failed_save_is_told_and_tried_again(cx: &mut TestAppContext) {
@@ -625,6 +626,24 @@ mod tests {
         assert!(sources(&files).contains(&files.clone().into()));
         // The folder of the app is not the one of the shell, so such a path has no meaning here.
         assert!(!sources("config").contains(&"config".into()));
+    }
+
+    #[test]
+    fn a_broken_file_keeps_its_clusters_and_a_deleted_one_does_not() {
+        let folder = tempfile::tempdir().unwrap();
+        let [one, two] = ["one", "two"].map(|name| folder.path().join(name));
+        std::fs::write(&one, "contexts: [{name: whole, context: {cluster: c, user: ''}}, {name: split, context: {cluster: d, user: ''}}]\nclusters: [{name: c, cluster: {server: 'https://c'}}]\n").unwrap();
+        std::fs::write(&two, "clusters: [{name: d, cluster: {server: 'https://d'}}]\n").unwrap();
+        let list = [std::path::PathBuf::from(std::env::join_paths([&one, &two]).unwrap())];
+        let (known, problems) = scan(&list, &[]);
+        assert_eq!((known.len(), problems.len()), (2, 0));
+        std::fs::write(&two, "a: [").unwrap();
+        let (now, problems) = scan(&list, &known);
+        assert_eq!((now, problems.len()), (known, 1));
+        let (known, _) = scan(std::slice::from_ref(&one), &[]);
+        assert_eq!(known.len(), 1);
+        std::fs::remove_file(&one).unwrap();
+        assert!(scan(&[one], &known).0.is_empty());
     }
 
     #[gpui_kit::test]

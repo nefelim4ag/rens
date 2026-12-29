@@ -234,7 +234,7 @@ impl Store {
         let env = load_env(&state.preferences.shell, cx);
         // shortcut: the files are checked every 3 s, use FSEvents if this shows up in a power report.
         let _sync = cx.spawn(async move |this, cx| {
-            let (mut last, mut last_themes) = (Vec::new(), Vec::new());
+            let (mut last, mut last_themes, mut is_first) = (Vec::new(), Vec::new(), true);
             loop {
                 let Ok((sources, old, themes)) = this.read_with(cx, |this, _| (this.sources(), this.found.clone(), this.theme_folder())) else { return };
                 let asked = sources.clone();
@@ -274,7 +274,12 @@ impl Store {
                         Err(_) => return,
                     }
                 }
-                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let pause = cx.background_executor().timer(Duration::from_secs(3));
+                // The clusters of `KUBECONFIG` come as soon as the login shell answers.
+                match this.read_with(cx, |this, _| this.env()) {
+                    Ok(env) if std::mem::take(&mut is_first) => _ = select(env, pause).await,
+                    _ => pause.await,
+                }
             }
         });
         for note in &notes {
@@ -399,9 +404,14 @@ impl Store {
         let own = self.state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| folders.iter().any(|folder| p.starts_with(folder)));
         let mut seen = HashSet::new();
         // The login shell can still be on its way. Then the next check of the files finds it.
-        let env = self.env.peek().and_then(|env| env.as_ref().ok()?.get("KUBECONFIG").cloned());
+        let env = self.env_now().and_then(|env| env.ok()?.get("KUBECONFIG").cloned());
         let env = env.map(PathBuf::from).filter(|p| std::env::split_paths(p).all(|p| p.is_absolute() || p.as_os_str().is_empty()) && !p.as_os_str().is_empty());
         synced.chain(own).chain(env).filter(|p| seen.insert(p.clone())).collect()
+    }
+
+    /// `None` while the shell runs. Without a reader the answer stays unseen, so this asks for it.
+    fn env_now(&self) -> Option<std::result::Result<Arc<Env>, Arc<str>>> {
+        self.env.clone().now_or_never()
     }
 
     pub fn env(&self) -> ShellEnv {
@@ -410,7 +420,7 @@ impl Store {
 
     /// Asks the login shell again if it failed. The reason can be gone now.
     pub fn retry_env(&mut self, cx: &mut Context<Self>) {
-        if self.shell_note.take().is_some() || matches!(self.env.peek(), Some(Err(_))) {
+        if self.shell_note.take().is_some() || matches!(self.env_now(), Some(Err(_))) {
             self.env = load_env(&self.state.preferences.shell.clone(), cx);
             cx.notify();
         }
@@ -568,8 +578,11 @@ fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
-    use gpui_kit::TestAppContext;
+    use futures::FutureExt as _;
+    use gpui_kit::{Task, TestAppContext};
+    use rens_core::shell_env::Env;
     use super::{Notice, init_test_profile, store};
 
     #[gpui_kit::test]
@@ -594,6 +607,24 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         assert!(!save(125));
         assert_eq!((told.get(), path.is_file()), (1, true));
+    }
+
+    #[gpui_kit::test]
+    fn the_clusters_of_the_shell_are_known(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|cx| init_test_profile(profile.path(), cx));
+        let files = std::env::join_paths([profile.path().join("one"), profile.path().join("two")]).unwrap().into_string().unwrap();
+        let sources = |list: &str| {
+            let env = Env::from([("KUBECONFIG".to_owned(), list.to_owned())]);
+            cx.update(|cx| store(cx).update(cx, |store, _| {
+                // Nobody has asked for this answer yet.
+                store.env = Task::ready(Ok(Arc::new(env))).shared();
+                store.sources()
+            }))
+        };
+        assert!(sources(&files).contains(&files.clone().into()));
+        // The folder of the app is not the one of the shell, so such a path has no meaning here.
+        assert!(!sources("config").contains(&"config".into()));
     }
 
     #[gpui_kit::test]

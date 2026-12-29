@@ -22,8 +22,10 @@ const QUESTIONS: usize = 1000;
 const TIME: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 /// The kinds that most roles in a namespace allow. The questions about them come first.
-/// The right to list one of them in the whole cluster opens all namespaces. The right to another kind, such as the events, does not.
 const MAIN: [(&str, &str); 5] = [("", "pods"), ("apps", "deployments"), ("", "configmaps"), ("", "services"), ("", "secrets")];
+
+/// The right to list one of these in the whole cluster opens all namespaces. Many roles allow another kind there, such as the services or the events, and the work of the user is still only in a few.
+const WORK: [(&str, &str); 2] = [("", "pods"), ("apps", "deployments")];
 
 /// The group and the plural name of a kind.
 type Name = (String, String);
@@ -44,7 +46,7 @@ struct Known {
     lists: HashMap<Name, Place>,
     /// The kinds of which the user may read single objects.
     gets: HashSet<Name>,
-    /// The namespaces where the role allows something. `None` when it allows a main kind in all of them.
+    /// The namespaces where the role allows more than in the whole cluster. `None` when all of them show.
     shown: Option<BTreeSet<String>>,
 }
 
@@ -168,7 +170,9 @@ impl Access {
             own.iter().any(|kind| rules.allow("list", kind)) || !rules.complete && (is_unknown() || own.iter().any(|kind| told(kind) == Some(true)))
         };
         let shown: BTreeSet<_> = by_namespace.iter().filter(|(n, rules)| is_shown(n, rules)).map(|(n, _)| n.clone()).collect();
-        let is_wide = |all: bool| kinds.iter().any(|(kind, namespaced)| *namespaced && (all || is_main(kind)) && everywhere(kind) == Some(true));
+        let opens = |kind: &Name| WORK.contains(&(kind.0.as_str(), kind.1.as_str()));
+        // Without a namespace of its own the user would see nothing, so then each kind opens all.
+        let is_wide = |all: bool| kinds.iter().any(|(kind, namespaced)| *namespaced && (all || opens(kind)) && everywhere(kind) == Some(true));
         let shown = Some(shown).filter(|shown| !is_wide(shown.is_empty()));
 
         let mut lists = HashMap::new();
@@ -371,6 +375,25 @@ pub(crate) mod tests {
         let access = load(&client, &["b", "c"]);
         assert!(access.shows("b") && access.shows("c"));
         assert_eq!(places(&access, "Event", &[]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_services_of_the_whole_cluster_open_no_namespace() {
+        // As on EKS: the rules are not complete, the services are everywhere, and the pods and the deployments only in `a`.
+        let kinds: Vec<_> = KINDS.iter().map(|k| (k.api.clone(), k.namespaced)).collect();
+        let load = |wide: &'static str| {
+            let rules = move |namespace: &str| if namespace == "a" { told(&[rule(&[wide, "pods", "deployments"], &["list"])], true) } else { told(&[rule(&[wide], &["list"])], true) };
+            let (client, _) = server(rules, move |_, resource, namespace| Some(resource == wide || namespace == "a" && ["pods", "deployments"].contains(&resource)));
+            RUNTIME.block_on(Access::load(&client, &["a".into(), "b".into()], &kinds, false)).unwrap()
+        };
+        for wide in ["services", "configmaps", "secrets"] {
+            let access = load(wide);
+            assert!(access.shows("a") && !access.shows("b"), "{wide}");
+            assert_eq!((places(&access, "Pod", &[]), places(&access, "Service", &[]).is_some()), (Some(vec!["a".into()]), wide == "services"));
+        }
+        for wide in ["pods", "deployments"] {
+            assert!(load(wide).shows("b"), "{wide}");
+        }
     }
 
     #[test]

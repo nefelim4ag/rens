@@ -84,6 +84,8 @@ After that, Rens opens the page, the cluster and the window where you stopped.
 Rens asks the cluster what your role allows and shows only that:
 
 - Namespaces, kinds and custom resources that you may not list are hidden. So are actions that your role refuses.
+- If you may list pods or deployments in the whole cluster, all namespaces show. A right to only other kinds there, such as
+  services, does not count: then you see the namespaces where your role allows more.
 - The Helm releases show only when you may list secrets, because Helm keeps them there. If your login shell sets
   `HELM_DRIVER=configmap`, the right to list config maps is enough.
 - Custom resources also show when you may not read their definitions. Then the list has only the usual columns.

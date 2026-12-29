@@ -11,7 +11,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::run;
+use rens_core::actions::ask;
 use rens_core::chart::{RANGES, field_time, range_title, read_range};
 use rens_core::details::Metrics;
 use rens_core::prometheus::{Answer, Prometheus, Range, Scope, Window as Times};
@@ -61,7 +61,7 @@ impl Feed {
         (self.range, self.asked) = (range, Some(Instant::now()));
         (self.waiting, self.asking) = (self.answer.is_none(), true);
         let (source, scope, names, times) = (self.source.clone(), self.scope.clone(), self.names.clone(), range.window(now()));
-        let work = run(async move { source.ask(&scope, &names, times).await });
+        let work = ask(async move { source.ask(&scope, &names, times).await });
         // This stops waiting for the answer to the question before.
         self._work = cx.spawn(async move |this, cx| {
             let answer = work.await;

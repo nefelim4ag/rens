@@ -375,7 +375,7 @@ impl Store {
         let net = self.net(cx);
         cx.spawn(async move |this, cx| {
             let found = match net.await {
-                Ok(net) => rens_core::actions::run(async move { update::newer(env!("CARGO_PKG_VERSION"), &net).await }).await.map_err(|e| e.to_string()),
+                Ok(net) => rens_core::actions::ask(async move { update::newer(env!("CARGO_PKG_VERSION"), &net).await }).await.map_err(|e| e.to_string()),
                 Err(error) => Err(error),
             };
             // Without the store the app has ended.

@@ -17,7 +17,7 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Selectable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, run, unique_name};
+use rens_core::actions::{Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, ask, run, unique_name};
 use rens_core::cli::{self, Cli};
 use rens_core::json::Json;
 use rens_core::menu::{self, Action, Debug};
@@ -332,7 +332,7 @@ impl Dock {
 
     fn kubeconfig_dialog(&mut self, target: Target, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         let title = format!("{} kubeconfig", target.name);
-        let work = run(async move { target.kubeconfig(&entry.context, &entry.server).await });
+        let work = ask(async move { target.kubeconfig(&entry.context, &entry.server).await });
         cx.spawn_in(window, async move |this, cx| {
             let text = work.await;
             // Without the cluster nobody waits for the answer.
@@ -366,7 +366,7 @@ impl Dock {
     }
 
     fn scale_dialog(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let work = run({
+        let work = ask({
             let target = target.clone();
             async move { target.replicas().await }
         });

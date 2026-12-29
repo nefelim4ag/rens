@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use image::{Frame, ImageReader, Limits};
-use rens_core::actions::run;
+use rens_core::actions::ask;
 use rens_core::http;
 use tokio::sync::Semaphore;
 
@@ -47,7 +47,7 @@ impl Icons {
         self.work.push(cx.spawn(async move |this, cx| {
             let Ok(net) = net.await else { return };
             let asked = url.clone();
-            let bytes = run(async move {
+            let bytes = ask(async move {
                 // It fails only for a closed semaphore, and this one stays open.
                 let _place = places.acquire().await;
                 http::get(&asked, &net, LIMIT, Duration::from_secs(20)).await

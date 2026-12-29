@@ -491,7 +491,22 @@ fn node_shell_pod(name: &str, mark: &str, node: &Value, images: [&str; 2], pull_
     })
 }
 
-/// Runs work for the UI on the network threads.
+/// Ends a task with the value that waits for it.
+struct Asked<T>(tokio::task::JoinHandle<Result<T>>);
+
+impl<T> Drop for Asked<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads something for the UI on the network threads. The request ends when nobody waits for the answer any more.
+pub fn ask<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> impl Future<Output = Result<T>> {
+    let mut task = Asked(RUNTIME.spawn(work));
+    async move { (&mut task.0).await.unwrap_or_else(|e| Err(Error::Kube(format!("the request stopped: {e}")))) }
+}
+
+/// Makes a change for the UI on the network threads. Once started it goes on to its end, also when the view that asked for it is closed.
 pub fn run<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> impl Future<Output = Result<T>> {
     let task = RUNTIME.spawn(work);
     async move { task.await.unwrap_or_else(|e| Err(Error::Kube(format!("the request stopped: {e}")))) }
@@ -513,6 +528,25 @@ fn account_config(secret: &Value, account: &str, context: &str, server: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_goes_on_without_its_view_and_a_question_does_not() {
+        RUNTIME.block_on(async {
+            let (sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
+            let work = |name: &'static str| {
+                let sender = sender.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    _ = sender.send(name);
+                    Ok(name)
+                }
+            };
+            assert_eq!(ask(work("answer")).await.unwrap(), "answer");
+            drop((ask(work("question")), run(work("change"))));
+            drop(sender);
+            assert_eq!((ended.recv().await, ended.recv().await, ended.recv().await), (Some("answer"), Some("change"), None));
+        });
+    }
 
     #[test]
     fn kubeconfig_of_an_account() {

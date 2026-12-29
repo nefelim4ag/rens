@@ -27,8 +27,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Target, run};
-use rens_core::cluster::{ApiResource, Cluster, RUNTIME, connect};
+use rens_core::actions::{Target, ask, run};
+use rens_core::cluster::{ApiResource, Cluster, connect};
 use rens_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
 use rens_core::kinds::{Kind, Menu, group_of};
 use rens_core::kubeconfig::Entry;
@@ -337,11 +337,11 @@ impl ClusterPane {
             self.open_kind(&cluster, kind, window, cx);
         } else if let Some(custom) = cluster.custom.iter().find(|c| c.api.group == group && c.api.kind == name).cloned() {
             self._watch = cx.spawn_in(window, async move |this, cx| {
-                let work = RUNTIME.spawn({
+                let kind = ask({
                     let cluster = cluster.clone();
                     async move { cluster.custom_kind(&custom).await }
-                });
-                let kind = work.await.map_err(|e| e.to_string()).and_then(|k| k.map_err(|e| e.to_string()));
+                })
+                .await;
                 _ = this.update_in(cx, |this, window, cx| match kind {
                     Ok(kind) => {
                         let kind = Arc::new(kind);
@@ -350,7 +350,7 @@ impl ClusterPane {
                     }
                     Err(error) => {
                         this.close_list(cx);
-                        this.log = vec![error.into()];
+                        this.log = vec![error.to_string().into()];
                         cx.notify();
                     }
                 });

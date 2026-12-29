@@ -81,7 +81,7 @@ impl ClusterPane {
                 loop {
                     let (client, query) = (client.clone(), query.clone());
                     // Without metrics-server the cells say that there is no number.
-                    let usages = run(async move { usage::pods(&client, &query.namespaces, &query.fallback).await }).await.unwrap_or_default();
+                    let usages = ask(async move { usage::pods(&client, &query.namespaces, &query.fallback).await }).await.unwrap_or_default();
                     known.borrow_mut().0 = Some(Arc::new(usages));
                     if !fill(&known, &list, cx) || !Self::pause(&this, 10, cx).await {
                         return;
@@ -123,7 +123,7 @@ impl ClusterPane {
             async move |this, cx| {
                 loop {
                     let (client, source) = (client.clone(), source.clone());
-                    let work = run(async move {
+                    let work = ask(async move {
                         let times = Range::Last(300).window(now());
                         // Each of them can be missing in a cluster.
                         let (usages, answer) = futures::join!(usage::nodes(&client), source.ask(&Scope::Nodes, &NAMES, times));
@@ -199,7 +199,7 @@ impl ClusterPane {
                     let namespaces = if kind.namespaced { query.namespaces.clone() } else { Vec::new() };
                     let table = kind.table.to_string();
                     // A list that fails here shows its error when the user opens it.
-                    let Ok(Some(rows)) = RUNTIME.spawn(async move { cluster.rows(kind, query).await }).await else { return };
+                    let Ok(Some(rows)) = ask(async move { Ok(cluster.rows(kind, query).await) }).await else { return };
                     _ = this.update(&mut cx, |this, _| {
                         // The user can be faster, and then has newer rows.
                         if !this.is_open(&table) && !this.kept.has(&table) {
@@ -401,7 +401,7 @@ impl ClusterPane {
 
     /// The menu depends on the state of the object, so the object is read first.
     pub(super) fn ask_menu(&mut self, target: Target, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let work = run(async move { target.get().await });
+        let work = ask(async move { target.get().await });
         self._menu = cx.spawn_in(window, async move |this, cx| {
             let object = work.await;
             // The cluster can be disconnected before the answer comes.

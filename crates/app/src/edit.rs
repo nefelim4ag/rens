@@ -10,7 +10,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Target, run};
+use rens_core::actions::{Target, ask, run};
 use rens_core::cli::Cli;
 use rens_core::edit::{self, Save};
 use rens_core::json::Json;
@@ -103,7 +103,7 @@ impl EditView {
     /// Reads the object once. A later change in the cluster does not touch the text of the user.
     fn load(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
-        let work = run(target.for_edit());
+        let work = ask(target.for_edit());
         self._work = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             // The tab can be closed before the answer comes.

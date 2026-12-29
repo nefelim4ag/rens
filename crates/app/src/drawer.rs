@@ -14,7 +14,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Target, run, token_secrets};
+use rens_core::actions::{Target, ask, run, token_secrets};
 use rens_core::cluster::{ApiResource, Cluster};
 use rens_core::details::{self, Detail, Part, Port, Related};
 use rens_core::kinds::Kind;
@@ -304,7 +304,7 @@ impl Drawer {
                     self.tokens = Some(Vec::new());
                     let (Some(api), Some(namespace)) = (self.cluster.api("v1", "Secret").cloned(), self.target.namespace.clone()) else { continue };
                     let (client, account) = (self.cluster.client.clone(), account.clone());
-                    let work = run(async move { token_secrets(&client, &api, &namespace, &account).await });
+                    let work = ask(async move { token_secrets(&client, &api, &namespace, &account).await });
                     cx.spawn(async move |this, cx| {
                         // A user who may not list secrets sees no tokens.
                         let names = work.await.unwrap_or_default();
@@ -322,7 +322,7 @@ impl Drawer {
         wanted.retain(|object| self.asked.insert(object.clone()));
         for object in wanted {
             let Some(target) = self.source(&object) else { continue };
-            let work = run(async move { target.get_without_secrets().await });
+            let work = ask(async move { target.get_without_secrets().await });
             cx.spawn(async move |this, cx| {
                 // Without the object the panel shows its name.
                 let Ok(value) = work.await else { return };
@@ -348,7 +348,7 @@ impl Drawer {
             return;
         }
         let Some(target) = self.source(&place.0) else { return };
-        let work = run(async move { target.get().await });
+        let work = ask(async move { target.get().await });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             // The panel can be closed before the answer comes.
@@ -553,7 +553,7 @@ impl Drawer {
         if let Some(namespace) = pods.filter(|_| self.usages_asked.is_none_or(|t| t.elapsed() > USAGE_TIME)) {
             self.usages_asked = Some(Instant::now());
             let (client, fallback) = (self.cluster.client.clone(), self.cluster.namespaces.clone());
-            let work = run(async move { usage::pods(&client, namespace.as_slice(), &fallback).await });
+            let work = ask(async move { usage::pods(&client, namespace.as_slice(), &fallback).await });
             self._usages = cx.spawn(async move |this, cx| {
                 // Without metrics-server the cells say that there is no number.
                 let usages = work.await.unwrap_or_default();

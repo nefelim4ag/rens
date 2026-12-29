@@ -86,14 +86,6 @@ impl Health {
     }
 }
 
-struct StopOnDrop(tokio::task::AbortHandle);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 impl ClusterPane {
     pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
@@ -121,16 +113,14 @@ impl ClusterPane {
         self._connect = cx.spawn_in(window, async move |this, cx| {
             let work = async move {
                 let env = env.await.map_err(|e| e.to_string())?;
-                let task = RUNTIME.spawn(async move {
+                let connected = ask(async move {
                     connect(&entry.path, &entry.context, &settings, &env, |text| {
                         // The screen can be closed before the connection is ready.
                         _ = progress.unbounded_send(text.to_owned());
                     })
                     .await
                 });
-                // Without this a closed screen would leave the request running.
-                let _stop = StopOnDrop(task.abort_handle());
-                task.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+                connected.await.map_err(|e| e.to_string())
             };
             let show = async {
                 while let Some(text) = texts.next().await {
@@ -260,7 +250,7 @@ impl ClusterPane {
             let mut result = Ok(());
             if !is_broken {
                 let link = link.clone();
-                result = run(async move { link.check().await }).await;
+                result = ask(async move { link.check().await }).await;
             }
             if is_broken || result.is_err() {
                 link.close();
@@ -304,7 +294,7 @@ impl ClusterPane {
                 });
                 let Ok(Some((cluster, settings))) = asked else { return };
                 // The next try can be better. Until then the old list stays.
-                let Ok(cluster) = run(async move { cluster.refresh(&settings).await }).await else { continue };
+                let Ok(cluster) = ask(async move { cluster.refresh(&settings).await }).await else { continue };
                 let cluster = Arc::new(cluster);
                 _ = this.update(cx, |this, cx| {
                     if let Some(dock) = &this.dock {

@@ -13,7 +13,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::{Target, run};
+use rens_core::actions::{Target, ask, run};
 use rens_core::cluster::Cluster;
 use rens_core::helm::{self, Change, Details, Helm, Release, Revision};
 use rens_core::kinds::{Column, group_of};
@@ -467,7 +467,7 @@ pub fn load(cluster: &Cluster, release: &Release) -> impl Future<Output = rens_c
     // Its list came from this kind, so the cluster has it.
     let api = cluster.kind("", &release.kind).map(|k| k.api.clone());
     let (client, namespace, name) = (cluster.client.clone(), Some(namespace(release)), release.object.to_string());
-    run(async move {
+    ask(async move {
         let api = api.ok_or_else(|| rens_core::Error::Invalid("the cluster does not have the kind of the release".into()))?;
         helm::details(Target { client, api, namespace, name, uid: None }).await
     })

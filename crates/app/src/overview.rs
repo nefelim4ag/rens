@@ -22,7 +22,7 @@ use crate::cards::{self, Capacity};
 use crate::chart::{Chart, Line, color, legend, rings};
 use crate::cluster::NamespaceFilter;
 use crate::list::{Layout, ListEvent, ListView, ROW_HEIGHT};
-use crate::metrics::{Feed, range, range_menu, switches};
+use crate::metrics::{Feed, range, range_menu, reason, switches};
 use crate::store::store;
 use crate::theme::{pal, tone};
 use crate::ui::{self, px};
@@ -84,7 +84,7 @@ impl ClusterOverview {
             // The user chose another resource or style. The next `tick` sees another range or role.
             cx.observe(&store(cx), |this, _, cx| this.show_chart(cx)),
         ];
-        let reader = |name: &str| cluster.kind("", name).and_then(|kind| Some((kind.clone(), cluster.query(kind, &[])?)));
+        let reader = |name: &str| cluster.kind("", name).and_then(|kind| Some((kind.clone(), cluster.own_query(kind, &[])?)));
         let warnings = |all: Query| Query { fields: "type=Warning".into(), ..all };
         let version = cluster.version.clone();
         let mut facts = Gather::<ClusterLists>::default()
@@ -245,7 +245,9 @@ impl ClusterOverview {
             ]))
     }
 
-    fn render_no_metrics(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    fn render_no_metrics(&self, part: usize, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let error = self.feeds.get(part).and_then(|f| f.read(cx).error.clone());
+        let text = error.unwrap_or_else(|| "Prometheus answers, but it does not have these metrics. Choose its provider in the settings.".into());
         div()
             .size_full()
             .flex()
@@ -255,7 +257,7 @@ impl ClusterOverview {
             .gap(px(8.))
             .text_center()
             .child(ui::material("info", ui::ICON))
-            .child("Metrics are not available due to missing or invalid Prometheus configuration.")
+            .child(reason(text))
             .child(
                 div()
                     .id(id)
@@ -286,7 +288,7 @@ impl ClusterOverview {
         let body = if self.is_waiting(part, cx) {
             div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
         } else if self.answer(part, cx).and_then(|a| last(a, PARTS[part][3])).is_none_or(|v| v == 0.) {
-            self.render_no_metrics("chart-settings", cx)
+            self.render_no_metrics(part, "chart-settings", cx)
         } else {
             self.chart.clone().into_any_element()
         };
@@ -297,7 +299,7 @@ impl ClusterOverview {
             .gap(px(16.))
             .p(px(16.))
             .bg(pal(cx).content_color)
-            .child(div().flex().flex_none().items_center().gap(px(8.)).child(roles).child(div().flex_1().flex().justify_center().child(range_menu(&id, cx))).child(resources))
+            .child(div().flex().flex_none().items_center().gap(px(8.)).child(roles).child(div().flex_1().flex().justify_center().child(range_menu(&id, None, cx))).child(resources))
             .child(div().flex_1().min_h_0().child(body))
     }
 
@@ -315,7 +317,7 @@ impl ClusterOverview {
         let number = |part: usize, name: &str| self.answer(part, cx).and_then(|a| last(a, name));
         let is_zero = |v: Option<f64>| v.is_none_or(|v| v == 0.);
         if waiting == [false; 3] && is_zero(number(0, "cpuCapacity")) && is_zero(number(1, "memoryCapacity")) {
-            return center(self.render_no_metrics("capacity-settings", cx));
+            return center(self.render_no_metrics(0, "capacity-settings", cx));
         }
         // GKE has no number for the capacity of pods, so the nodes give it.
         let (all_pods, free_pods) = self.role(cx).pods;
@@ -499,13 +501,13 @@ impl WorkloadsOverview {
             _ => {}
         });
         // The user can have the right to list some kinds in only some of the namespaces.
-        let reader = |group: &str, name: &str| cluster.kind(group, name).and_then(|kind| Some((kind.clone(), cluster.query(kind, namespaces)?)));
+        let reader = |group: &str, name: &str| cluster.kind(group, name).and_then(|kind| Some((kind.clone(), cluster.own_query(kind, namespaces)?)));
         let mut lists = Gather::<WorkloadLists>::default().with(reader("", "Pod").map(|(kind, query)| cluster.follow(kind, query, Pod::read)), |s| Some(&mut s.pods));
         for (n, (group, name, ..)) in WORKLOADS.into_iter().enumerate() {
             let read = if name == "Deployment" { Workload::read_deployment } else { Workload::read };
             lists = lists.with(reader(group, name).map(|(kind, query)| cluster.follow(kind, query, read)), move |s| s.workloads.get_mut(n));
         }
-        let known: Vec<_> = cluster.kinds.iter().filter(|kind| cluster.query(kind, namespaces).is_some()).map(|k| k.api.kind.clone()).collect();
+        let known: Vec<_> = cluster.kinds.iter().filter(|kind| cluster.own_query(kind, namespaces).is_some()).map(|k| k.api.kind.clone()).collect();
         let mut results = lists.count(counts);
         let mut _watches = vec![cx.spawn(async move |this, cx| {
             while let Some((mut counts, errors)) = results.updates.next().await {

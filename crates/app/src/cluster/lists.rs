@@ -32,6 +32,9 @@ impl ClusterPane {
             self.kept.put(table, namespaces, rows);
         }
         self.overview = None;
+        self.open = None;
+        self.place.clear();
+        self.waits = false;
         self.releases.clear();
         self.charts.clear();
         self._watch = Task::ready(());
@@ -42,10 +45,12 @@ impl ClusterPane {
     /// The metrics with the settings of now.
     pub(super) fn source(&mut self, cluster: &Cluster, cx: &App) -> Arc<Prometheus> {
         let settings = store(cx).read(cx).settings(&self.entry.id).preferences;
-        match &self.source {
+        let source = match &self.source {
             Some(source) if source.is_for(&settings) => source.clone(),
             _ => self.source.insert(Arc::new(Prometheus::new(cluster.client.clone(), settings))).clone(),
-        }
+        };
+        source.look_in(cluster);
+        source
     }
 
     /// The namespaces that the user chose.
@@ -90,7 +95,7 @@ impl ClusterPane {
                 }
             }
         });
-        let events = cluster.kind("", "Event").and_then(|events| Some((events.clone(), self.query(cluster, events, cx)?)));
+        let events = cluster.kind("", "Event").and_then(|events| Some((events.clone(), cluster.query(events, &query.namespaces)?)));
         let Some((events, query)) = events else { return vec![poll] };
         let query = Query { fields: "type=Warning,involvedObject.kind=Pod".into(), ..query };
         // Without the right to read events, the tip has only what the pod says.
@@ -153,6 +158,35 @@ impl ClusterPane {
             }
         });
         vec![poll, watch]
+    }
+
+    /// The used part of each volume.
+    fn follow_volumes(&mut self, cluster: &Cluster, kind: &Kind, list: &Entity<ListView>, cx: &mut Context<Self>) -> Vec<Task<()>> {
+        let [Some(usage), Some(claim), Some(status)] = ["usage", "claim", "status"].map(|id| kind.column(id)) else { return Vec::new() };
+        vec![self.follow_usage(cluster, list, cx, move |list, usages, cx| list.set_fill(move |row| fill_volume(row, [usage, status], Some(claim), &usages), cx))]
+    }
+
+    /// Asks for the used part of the volumes. The list has the column `usage` only when there are numbers.
+    fn follow_usage(&mut self, cluster: &Cluster, list: &Entity<ListView>, cx: &mut Context<Self>, fill: impl Fn(&mut ListView, Arc<ClaimUsage>, &mut Context<ListView>) + 'static) -> Task<()> {
+        list.update(cx, |list, _| list.missing = Some("usage"));
+        let (source, list) = (self.source(cluster, cx), list.downgrade());
+        cx.spawn(async move |this, cx| {
+            let mut had_numbers = false;
+            loop {
+                let source = source.clone();
+                let work = ask(async move { source.ask(&Scope::Claims, &["diskUsage", "diskCapacity"], Range::Last(300).window(now())).await });
+                // Without Prometheus there are no numbers.
+                let usages = Arc::new(claim_usage(&work.await.unwrap_or_default()));
+                had_numbers |= !usages.is_empty();
+                let show = |list: &mut ListView, cx: &mut Context<ListView>| {
+                    list.missing = None;
+                    fill(list, usages, cx);
+                };
+                if had_numbers && list.update(cx, show).is_err() || !Self::pause(&this, 60, cx).await {
+                    return;
+                }
+            }
+        })
     }
 
     /// A click on something that leads to another place.
@@ -224,9 +258,27 @@ impl ClusterPane {
             list.filters = filters;
             list
         });
-        self.show_list(list.clone(), table.clone(), Rows::Kind(kind.api.clone()), window, cx);
-        let Some(query) = self.query(cluster, &kind, cx) else {
-            let error = format!("Your role does not allow you to list {} in the chosen namespaces.", kind.title);
+        self.show_list(list.clone(), table, Rows::Kind(kind.api.clone()), window, cx);
+        self.open = Some(kind.clone());
+        self.follow_kind(cluster, kind, &list, cx);
+    }
+
+    /// Fills the open list from the namespaces where the role allows it now. Its rows from these namespaces stay.
+    pub(super) fn follow_kind(&mut self, cluster: &Cluster, kind: Arc<Kind>, list: &Entity<ListView>, cx: &mut Context<Self>) {
+        let table = kind.table.to_string();
+        self.place = self.place(cx);
+        self.show_names(cx);
+        let query = self.query(cluster, &kind, cx);
+        list.update(cx, |list, cx| list.restart(query.as_ref().map(|query| &*query.namespaces), cx));
+        let Some(query) = query else {
+            self._watch = Task::ready(());
+            self._extra.clear();
+            self.keeps = None;
+            let error = if cluster.checking().is_some() {
+                format!("Rens still checks where your role allows you to list {}.", kind.title)
+            } else {
+                format!("Your role does not allow you to list {} in the chosen namespaces.", kind.title)
+            };
             return list.update(cx, |list, cx| list.set_error(Some(error.into()), cx));
         };
         let namespaces = query.namespaces.clone();
@@ -236,13 +288,14 @@ impl ClusterPane {
         }
         self.keeps = Some((table.clone(), namespaces.clone()));
         self._extra = match &*table {
-            "storage_volume_claims" => vec![self.follow_claims(cluster, &list, cx)],
-            "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx),
-            "nodes" => self.follow_nodes(cluster, &list, cx),
+            "storage_volume_claims" => self.follow_claims(cluster, &kind, list, cx),
+            "workloads_pods" => self.follow_pods(cluster, &query, &kind, list, cx),
+            "nodes" => self.follow_nodes(cluster, list, cx),
+            "storage_volumes" => self.follow_volumes(cluster, &kind, list, cx),
             _ => Vec::new(),
         };
         if create::is_known(&kind.api.kind) {
-            self._extra.push(self.offer_create(cluster, kind.clone(), &list, cx));
+            self._extra.push(self.offer_create(cluster, kind.clone(), list, cx));
         }
         // The list of namespaces hides those that the user cannot use.
         let hides = (kind.api.group.is_empty() && kind.api.kind == "Namespace").then(|| cluster.clone());
@@ -287,24 +340,41 @@ impl ClusterPane {
     }
 
     /// The pods of each claim, for the list of claims. The API does not have them in the claim.
-    pub(super) fn follow_claims(&self, cluster: &Cluster, list: &Entity<ListView>, cx: &mut Context<Self>) -> Task<()> {
-        let (Some(pods), Some(claims)) = (cluster.kind("", "Pod").cloned(), cluster.kind("", "PersistentVolumeClaim")) else { return Task::ready(()) };
-        let (Some(column), Some(query)) = (claims.column("pods"), self.query(cluster, &pods, cx)) else { return Task::ready(()) };
+    pub(super) fn follow_claims(&mut self, cluster: &Cluster, kind: &Kind, list: &Entity<ListView>, cx: &mut Context<Self>) -> Vec<Task<()>> {
+        // There are no pods and no usages before the first answers.
+        type Known = Rc<RefCell<(Option<Arc<ClaimPods>>, Arc<ClaimUsage>)>>;
+        let [Some(column), Some(usage), Some(status)] = ["pods", "usage", "status"].map(|id| kind.column(id)) else { return Vec::new() };
+        let fill = move |known: &Known, list: &mut ListView, cx: &mut Context<ListView>| {
+            let (names, usages) = known.borrow().clone();
+            let fill = move |row: &mut Row| {
+                fill_volume(row, [usage, status], None, &usages);
+                if let (Some(names), Some(cell)) = (&names, row.cells.get_mut(column)) {
+                    *cell = Cell::text(names.get(&(row.namespace.clone(), row.name.clone())).cloned().unwrap_or_default());
+                }
+            };
+            list.set_fill(fill, cx);
+        };
+        let known = Known::default();
+        let poll = self.follow_usage(cluster, list, cx, {
+            let known = known.clone();
+            move |list, usages, cx| {
+                known.borrow_mut().1 = usages;
+                fill(&known, list, cx);
+            }
+        });
+        let Some((pods, query)) = cluster.kind("", "Pod").and_then(|pods| Some((pods.clone(), self.query(cluster, pods, cx)?))) else { return vec![poll] };
         // After a failure the column stays as it was. The list of claims shows an error of its own.
         let mut names = Gather::<Items<Pod>>::default().with(Some(cluster.follow(pods, query, Pod::read)), |s| Some(s)).count(claim_pods);
         let list = list.downgrade();
-        cx.spawn(async move |_, cx| {
+        let watch = cx.spawn(async move |_, cx| {
             while let Some(names) = names.updates.next().await {
-                let fill = move |row: &mut Row| {
-                    if let Some(cell) = row.cells.get_mut(column) {
-                        *cell = Cell::text(names.get(&(row.namespace.clone(), row.name.clone())).cloned().unwrap_or_default());
-                    }
-                };
-                if list.update(cx, |list, cx| list.set_fill(fill, cx)).is_err() {
+                known.borrow_mut().0 = Some(Arc::new(names));
+                if list.update(cx, |list, cx| fill(&known, list, cx)).is_err() {
                     return;
                 }
             }
-        })
+        });
+        vec![poll, watch]
     }
 
     pub(super) fn on_list_event(&mut self, table: &str, rows: &Rows, list: &Entity<ListView>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {

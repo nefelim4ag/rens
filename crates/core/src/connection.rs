@@ -130,6 +130,11 @@ impl Connection {
         async move { _ = changes.wait_for(|s| s.number != number).await }
     }
 
+    /// Another number means that the connection was lost since then.
+    pub(crate) fn number(&self) -> u64 {
+        self.state.borrow().number
+    }
+
     /// Whether the API server answers. An answer that says no is an answer too.
     pub async fn check(&self) -> Result<()> {
         let client = self.state.borrow().client.clone();

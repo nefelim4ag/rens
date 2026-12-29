@@ -48,7 +48,8 @@ fn pod() -> Value {
         "metadata": {"name": "web-0", "namespace": "shop", "uid": "u1", "creationTimestamp": "2026-01-01T00:00:00Z", "labels": {"app.io/name": "web"},
             "annotations": {"kubectl.kubernetes.io/last-applied-configuration": "{\"kind\":\"Pod\"}", "a": "b"},
             "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "n1"}],
-            "managedFields": [{"manager": "kubelet", "operation": "Update", "subresource": "status", "time": "2026-01-01T00:00:00Z", "fieldsV1": {"f:status": {}}}]},
+            "managedFields": [{"manager": "kubelet", "operation": "Update", "subresource": "status", "apiVersion": "v1", "time": "2026-01-01T00:00:00Z", "fieldsV1": {"f:status": {}}},
+                {"manager": "kubelet", "operation": "Update", "apiVersion": "v1"}, {"manager": "", "operation": "Update"}]},
         "spec": {
             "nodeName": "n1", "serviceAccountName": "default", "nodeSelector": {"disk": "ssd"},
             "tolerations": [{"key": "a", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}],
@@ -245,6 +246,15 @@ fn hostile_objects_do_not_panic() {
 }
 
 #[test]
+fn the_keys_of_managed_fields_have_no_quotes() {
+    let fields = json!({"f:spec": {"f:containers": {"k:{\"name\":\"web\"}": {".": {}, "f:image": {}}}, "f:finalizers": {"v:\"a: b\"": {}, "v:\"a #b\"": {}, "v:\"c\"": {}, "f:": {}}}});
+    let text = super::plain_keys(&super::yaml(&fields));
+    assert!(text.starts_with("f:spec:\n  f:containers:\n    k:{\"name\":\"web\"}:\n"), "{text}");
+    // It is still YAML with the same keys.
+    assert_eq!(serde_saphyr::from_str::<Value>(&text).unwrap(), fields, "{text}");
+}
+
+#[test]
 fn pod_panel() {
     let details = of(&pod());
     let at = |name: &str| shown(&details, name);
@@ -258,8 +268,14 @@ fn pod_panel() {
     let folds: Vec<_> = details.iter().filter_map(|d| if let Detail::Fold(name, _) = d { Some(name.as_str()) } else { None }).collect();
     assert_eq!(
         folds,
-        ["Last Applied Configuration", "Managed Fields of kubelet: Update (status)", "Tolerations (1)", "Affinities (1)", "Topology Spread Constraints (1)"]
+        ["Last Applied Configuration", "Tolerations (1)", "Affinities (1)", "Topology Spread Constraints (1)"]
     );
+    let managed: Vec<_> = details.iter().filter_map(|d| if let Detail::ManagedFields(all) = d { Some(all) } else { None }).flatten().collect();
+    assert_eq!(managed.iter().map(|m| (m.key.as_str(), m.label.as_str(), m.time)).collect::<Vec<_>>(), [
+        ("kubelet: Update (status) v1", "kubelet: Update (status)", Some(1_767_225_600)),
+        ("kubelet: Update v1", "kubelet: Update", None),
+    ]);
+    assert_eq!(managed[0].yaml.trim(), "f:status: {}");
     let Some(Detail::Item(_, conditions)) = details.iter().find(|d| matches!(d, Detail::Item(name, _) if name == "Conditions")) else { panic!() };
     assert!(matches!(&conditions[1], Part::Badge(_, Tone::Error, tip) if tip == "LastTransitionTime: 2026-01-01T00:00:00Z\nReason: NotYet\nStatus: False\nType: Ready"));
 
@@ -527,11 +543,30 @@ fn secret_values_stay_encoded() {
 }
 
 #[test]
+fn the_full_name_of_a_service() {
+    let of = |corefile: &str| super::dns_name("web.shop.svc", Some(&json!({"data": {"Corefile": corefile}})));
+    let known = |domain: &str| (format!("web.shop.svc.{domain}"), true);
+    assert_eq!(of(".:53 {\n    errors\n    kubernetes cluster.local in-addr.arpa ip6.arpa {\n    }\n}"), known("cluster.local"));
+    assert_eq!(of("# kubernetes old.zone\n.:53 {\n\tkubernetes k8s.example.com. {\n"), known("k8s.example.com"));
+    let default = ("web.shop.svc.cluster.local".to_owned(), false);
+    for corefile in ["", "kubernetes", "kubernetes {", "kubernetes {$ZONE} {", "kubernetes in-addr.arpa", "kubernetes ."] {
+        assert_eq!(of(corefile), default, "{corefile}");
+    }
+    assert_eq!(super::dns_name("web.shop.svc", None), default);
+}
+
+#[test]
 fn service_panel() {
     let mut object = service();
     let details = of(&object);
     assert_eq!(shown(&details, "Ports"), "<443:https: 30443 → 443 → tls/TCP>|53 → 53/UDP");
     assert_eq!(shown(&details, "External IPs"), "https://1.2.3.4");
+    let full = format!("{}.{}.svc", object["metadata"]["name"].as_str().unwrap(), object["metadata"]["namespace"].as_str().unwrap());
+    let is_named = |object: &Value| of(object).contains(&Detail::DnsName(full.clone()));
+    assert!(is_named(&object));
+    let mut other = object.clone();
+    other["apiVersion"] = json!("serving.knative.dev/v1");
+    assert!(!is_named(&other));
     assert_eq!(shown(&details, "Client IP Timeout"), "3h");
     assert_eq!(related(&details)[0].owner.as_deref(), Some("u2"));
     // Without a selector there are no pods to forward to.

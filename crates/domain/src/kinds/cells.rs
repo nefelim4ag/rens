@@ -733,8 +733,8 @@ fn phase(object: &Value) -> Cell {
 }
 
 pub fn pvc(p: &Value) -> Cells {
-    // The page adds the pods, which come from the pod list.
-    vec![storage_class_link(p), quantity(p.str("/spec/resources/requests/storage")), Cell::Empty, phase(p)]
+    // The page adds the usage, which comes from metrics, and the pods, which come from the pod list.
+    vec![storage_class_link(p), quantity(p.str("/spec/resources/requests/storage")), Cell::Meter(Box::default()), Cell::Empty, phase(p)]
 }
 
 pub fn pv(p: &Value) -> Cells {
@@ -742,6 +742,8 @@ pub fn pv(p: &Value) -> Cells {
     vec![
         storage_class_link(p),
         quantity(p.str("/spec/capacity/storage")),
+        // The page adds the usage, which comes from metrics.
+        Cell::Meter(Box::default()),
         link("v1", "PersistentVolumeClaim", Some(claim.str("/namespace")), claim.str("/name")),
         phase(p),
     ]

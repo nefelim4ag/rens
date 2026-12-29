@@ -391,13 +391,16 @@ impl Store {
         .detach();
     }
 
-    /// The synced files and folders, then the files that were added by hand.
+    /// The synced files and folders, then the files that were added by hand and those of `KUBECONFIG`.
     fn sources(&self) -> Vec<PathBuf> {
         let synced = self.state.preferences.sync_kubeconfig_entries.iter().map(|e| files::expand(&e.file_path));
         let folders = [self.kubeconfig_folder(), state::app_folder("Freelens").join("kubeconfigs")];
         let own = self.state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| folders.iter().any(|folder| p.starts_with(folder)));
         let mut seen = HashSet::new();
-        synced.chain(own).filter(|p| seen.insert(p.clone())).collect()
+        // The login shell can still be on its way. Then the next check of the files finds it.
+        let env = self.env.peek().and_then(|env| env.as_ref().ok()?.get("KUBECONFIG").cloned());
+        let env = env.map(PathBuf::from).filter(|p| std::env::split_paths(p).all(|p| p.is_absolute() || p.as_os_str().is_empty()) && !p.as_os_str().is_empty());
+        synced.chain(own).chain(env).filter(|p| seen.insert(p.clone())).collect()
     }
 
     pub fn env(&self) -> ShellEnv {
@@ -547,7 +550,8 @@ fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
         match kubeconfig::scan(source) {
             Ok(found) => entries.extend(found.into_iter().filter(|e| seen.insert(e.id.clone()))),
             Err(error) => {
-                if source.is_file() {
+                // Also for a list of files.
+                if source.is_file() || !source.exists() {
                     entries.extend(old.iter().filter(|e| e.path == *source && seen.insert(e.id.clone())).cloned());
                 }
                 problems.push(match error {

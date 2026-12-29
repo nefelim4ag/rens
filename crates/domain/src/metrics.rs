@@ -19,6 +19,8 @@ pub enum Scope {
     /// `selector` has the labels that each series is for. An empty one makes one series.
     Pods { pods: String, namespace: String, selector: &'static str },
     Claim { name: String, namespace: String },
+    /// A series for each claim of the cluster.
+    Claims,
     Ingress { name: String, namespace: String },
 }
 

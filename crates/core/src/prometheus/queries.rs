@@ -116,6 +116,15 @@ fn objects(scope: &Scope, name: &str, rate: &str, operator: bool) -> Option<Stri
             };
             format!(r#"sum(kubelet_volume_stats_{metric}_bytes{{persistentvolumeclaim="{claim}"{comma}namespace="{namespace}"}}) by (persistentvolumeclaim, namespace)"#)
         }
+        Scope::Claims => {
+            let metric = match name {
+                "diskUsage" => "used",
+                "diskCapacity" => "capacity",
+                _ => return None,
+            };
+            // Each node that mounts the claim has a series for the same disk.
+            format!("max(kubelet_volume_stats_{metric}_bytes) by (persistentvolumeclaim, namespace)")
+        }
         Scope::Ingress { name: ingress, namespace } => {
             let sent = |status: char| format!(r#"bytes_sent_sum{{ingress="{ingress}",namespace="{namespace}",status=~"^{status}\\d*"}}"#);
             let inner = match name {
@@ -274,6 +283,16 @@ fn gke(cluster: Option<&str>, scope: &Scope, name: &str) -> Option<String> {
             let of = [format!("persistentvolumeclaim_name={}", quote(claim)), format!("persistentvolumeclaim_namespace={}", quote(namespace))];
             Some(format!("max({})", series(metric, "k8s_pod", &of)))
         }
+        Scope::Claims => {
+            let metric = match name {
+                "diskUsage" => "pod_volume_used_bytes",
+                "diskCapacity" => "pod_volume_total_bytes",
+                _ => return None,
+            };
+            let of = series(metric, "k8s_pod", &[r#"persistentvolumeclaim_name!="""#.into()]);
+            let labels = [("persistentvolumeclaim", "persistentvolumeclaim_name"), ("namespace", "persistentvolumeclaim_namespace")];
+            Some(sum_by(&format!("max by (persistentvolumeclaim_name, persistentvolumeclaim_namespace) ({of})"), &labels))
+        }
         Scope::Ingress { .. } => None,
     }
 }
@@ -309,6 +328,20 @@ mod tests {
             "5" => (pods(".*", ""), ""),
             "6" => (Scope::Claim { name: name("data"), namespace }, ""),
             _ => (Scope::Ingress { name: name("site"), namespace }, ""),
+        }
+    }
+
+    #[test]
+    fn all_claims_at_once() {
+        for provider in Provider::ALL {
+            let text = |name| text(provider, None, &Scope::Claims, name, "").unwrap_or_default();
+            if provider == Provider::Gke {
+                assert_eq!(text("diskUsage"), r#"sum by (persistentvolumeclaim, namespace) (label_replace(label_replace(sum by (persistentvolumeclaim_name, persistentvolumeclaim_namespace) (max by (persistentvolumeclaim_name, persistentvolumeclaim_namespace) (kubernetes_io:pod_volume_used_bytes{monitored_resource="k8s_pod",persistentvolumeclaim_name!=""})), "persistentvolumeclaim", "$1", "persistentvolumeclaim_name", "(.*)"), "namespace", "$1", "persistentvolumeclaim_namespace", "(.*)"))"#);
+            } else {
+                assert_eq!(text("diskUsage"), "max(kubelet_volume_stats_used_bytes) by (persistentvolumeclaim, namespace)");
+                assert_eq!(text("diskCapacity"), "max(kubelet_volume_stats_capacity_bytes) by (persistentvolumeclaim, namespace)");
+            }
+            assert_eq!(text("cpuUsage"), "");
         }
     }
 

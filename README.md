@@ -84,6 +84,7 @@ After that, Rens opens the page, the cluster and the window where you stopped.
 Rens asks the cluster what your role allows and shows only that:
 
 - Namespaces, kinds and custom resources that you may not list are hidden. So are actions that your role refuses.
+- The Helm releases show only when you may list secrets, because Helm keeps them there.
 - Custom resources also show when you may not read their definitions. Then the list has only the usual columns.
 - Without the right to watch, Rens reads a list again every 10 seconds. The list says so.
 - If you may not list the namespaces, add their names to **Accessible Namespaces** in the settings of the cluster.

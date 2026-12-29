@@ -71,7 +71,8 @@ pub(super) fn own_pages(cluster: &Cluster, menu: Menu) -> impl Iterator<Item = (
     pages.iter().copied().filter(move |(page, _)| match *page {
         WORKLOADS => has_workloads(cluster),
         FORWARDS => has("Pod"),
-        RELEASES => has("Secret") || has("ConfigMap"),
+        // Helm keeps its releases in secrets, unless the user chose another place for them.
+        RELEASES => has("Secret"),
         _ => true,
     })
 }

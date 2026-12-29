@@ -380,7 +380,7 @@ impl ClusterPane {
         let page = cx.new(|cx| ClusterOverview::new(cluster, entry, source, window, cx));
         self._list_events = vec![
             cx.subscribe_in(&page, window, |this, _, event: &ListEvent, window, cx| this.on_link(event, window, cx)),
-            cx.subscribe(&page, |_, _, _: &OpenSettings, cx| cx.emit(OpenSettings)),
+            cx.subscribe(&page, |_, _, _: &OpenSettings, cx| cx.emit(OpenSettings::Top)),
         ];
         self.overview = Some(Overview::Cluster(page));
     }
@@ -458,7 +458,7 @@ impl ClusterPane {
             .child(ui::material("lock", 70.))
             .child(div().text_size(px(16.)).text_color(p.text_color_accent).child("You have no access here yet"))
             .child(div().max_w(px(560.)).text_center().text_color(p.text_color_secondary).child(text))
-            .child(Button::new("access-settings").primary().label("Open Settings").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSettings))))
+            .child(Button::new("access-settings").primary().label("Open Settings").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSettings::Namespaces))))
     }
 
     fn render_status(&self, error: Option<&SharedString>, cx: &mut Context<Self>) -> impl IntoElement {

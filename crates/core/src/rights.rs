@@ -225,7 +225,7 @@ impl Cluster {
     pub fn deny(&self, items: &mut Vec<Item>, object: &Value) {
         items.retain(|item| item.action == Action::Edit || !self.is_denied(&item.action, object));
         if self.is_denied(&Action::Edit, object) {
-            items.iter_mut().filter(|item| item.action == Action::Edit).for_each(|item| (item.icon, item.title) = ("visibility", "View YAML"));
+            items.iter_mut().filter(|item| item.action == Action::Edit).for_each(|item| (item.icon, item.title) = ("pageview", "View YAML"));
         }
     }
 

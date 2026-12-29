@@ -28,7 +28,11 @@ use crate::theme::{pal, tone};
 use crate::ui::{self, px};
 
 /// The user wants to change how the cluster finds its metrics.
-pub struct OpenSettings;
+pub enum OpenSettings {
+    Top,
+    /// The part with the accessible namespaces.
+    Namespaces,
+}
 
 fn has_cards(cx: &App) -> bool {
     store(cx).read(cx).state.preferences.overview_style == "cards"
@@ -259,7 +263,7 @@ impl ClusterOverview {
                     .cursor_pointer()
                     .role(Role::Link)
                     .aria_label("Open cluster settings")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSettings)))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSettings::Top)))
                     .child("Open cluster settings")
                     .test_support(),
             )
@@ -471,6 +475,8 @@ pub struct WorkloadsOverview {
     counts: Vec<Count>,
     errors: Vec<String>,
     events: Entity<ListView>,
+    /// Without the right to list the events the page does not show them.
+    has_events: bool,
     _watches: Vec<Task<()>>,
     _events: Subscription,
 }
@@ -513,7 +519,9 @@ impl WorkloadsOverview {
                 }
             }
         })];
-        if let Some((kind, query)) = reader("", "Event") {
+        let own = reader("", "Event");
+        let has_events = own.is_some();
+        if let Some((kind, query)) = own {
             let mut rows = cluster.list(kind, query);
             let list = events.downgrade();
             _watches.push(cx.spawn(async move |this, cx| {
@@ -525,10 +533,8 @@ impl WorkloadsOverview {
                     }
                 }
             }));
-        } else {
-            events.update(cx, |list, cx| list.set_error(Some("Your role does not allow you to list the events.".into()), cx));
         }
-        Self { filter, chosen, counts: Vec::new(), errors: Vec::new(), events, _watches, _events }
+        Self { filter, chosen, counts: Vec::new(), errors: Vec::new(), events, has_events, _watches, _events }
     }
 
     pub fn tick(&self, cx: &mut Context<Self>) {
@@ -628,6 +634,6 @@ impl Render for WorkloadsOverview {
             .gap(px(16.))
             .child(head)
             .child(statuses.children(items).children(fill))
-            .child(div().flex_none().bg(p.content_color).child(title).child(div().h(px((rows + 1.) * ROW_HEIGHT + 24.)).child(self.events.clone())))
+            .when(self.has_events, |el| el.child(div().flex_none().bg(p.content_color).child(title).child(div().h(px((rows + 1.) * ROW_HEIGHT + 24.)).child(self.events.clone()))))
     }
 }

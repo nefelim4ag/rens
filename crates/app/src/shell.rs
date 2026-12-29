@@ -350,7 +350,12 @@ impl Shell {
                 cx.notify();
             }));
             let own = id.clone();
-            self._subscriptions.push(cx.subscribe_in(&pane, window, move |this, _, _: &OpenSettings, window, cx| this.go(Page::Settings(own.clone()), window, cx)));
+            self._subscriptions.push(cx.subscribe_in(&pane, window, move |this, _, place: &OpenSettings, window, cx| {
+                this.go(Page::Settings(own.clone()), window, cx);
+                if let (OpenSettings::Namespaces, Some(Ok(form))) = (place, this.form.clone().map(AnyView::downcast::<ClusterForm>)) {
+                    form.read(cx).show_namespaces();
+                }
+            }));
             self.clusters.insert(id, pane);
         }
         true

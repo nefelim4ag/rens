@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::{Method, Request, Response, Uri, header};
 use kube::client::Body;
-use kube::config::KubeConfigOptions;
+use kube::config::{AuthInfo, KubeConfigOptions};
 pub use kube::config::Kubeconfig;
 use kube::{Client, Config};
 use tokio::net::TcpStream;
@@ -49,8 +49,23 @@ struct Recipe {
     context: String,
     settings: ClusterSettings,
     env: Env,
-    /// Held while a program gets the credentials. Nobody can stop it, so the next try waits for its end.
-    login: Arc<Mutex<()>>,
+}
+
+/// Held while a program gets the credentials. Nobody can stop it, so the next try waits for its end.
+/// All clusters with the same program and the same arguments share it. The second one then finds the answer in the cache of the program,
+/// and the user does not get one page of the browser for each cluster.
+fn login(user: Option<&AuthInfo>) -> Arc<Mutex<()>> {
+    static ALL: std::sync::Mutex<Vec<(String, Weak<Mutex<()>>)>> = std::sync::Mutex::new(Vec::new());
+    let Some(exec) = user.and_then(|user| user.exec.as_ref()) else { return Arc::default() };
+    let key = format!("{:?} {:?} {:?}", exec.command, exec.args, exec.env);
+    let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|(_, login)| login.strong_count() > 0);
+    if let Some(login) = all.iter().find(|(own, _)| *own == key).and_then(|(_, login)| login.upgrade()) {
+        return login;
+    }
+    let login = Arc::default();
+    all.push((key, Arc::downgrade(&login)));
+    login
 }
 
 #[derive(Clone)]
@@ -63,7 +78,7 @@ pub struct Connection {
 impl Connection {
     /// `progress` gets short texts for the connection screen.
     pub async fn open(path: &Path, context: &str, settings: &ClusterSettings, env: &Env, progress: impl Fn(&str)) -> Result<Self> {
-        let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone(), login: Arc::default() };
+        let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone() };
         let Made { client, file, server, namespace } = new_client(&recipe, None, progress).await?;
         let state = Arc::new(Sender::new(State { client: Some(client), number: 0, file, server }));
         Ok(Self { state, recipe: Arc::new(recipe), namespace })
@@ -123,6 +138,8 @@ async fn new_client(recipe: &Recipe, known: Option<&Uri>, progress: impl Fn(&str
     progress("Reading kubeconfig ...");
     let mut file = kubeconfig::read(&recipe.path)?;
     let original = Arc::new(file.clone());
+    let user = file.contexts.iter().find(|c| c.name == recipe.context).and_then(|c| c.context.as_ref()?.user.clone());
+    let login = login(file.auth_infos.iter().find(|a| Some(&a.name) == user.as_ref()).and_then(|a| a.auth_info.as_ref()));
     kubeconfig::prepare(&mut file, &recipe.env);
     let options = KubeConfigOptions { context: Some(recipe.context.clone()), ..Default::default() };
     let mut config = Config::from_custom_kubeconfig(file, &options).await.map_err(|e| Error::Kubeconfig(e.to_string()))?;
@@ -150,7 +167,7 @@ async fn new_client(recipe: &Recipe, known: Option<&Uri>, progress: impl Fn(&str
 
     progress("Getting credentials ...");
     // A credential plugin is a program, and kube waits for it on the calling thread.
-    let login = recipe.login.clone().lock_owned().await;
+    let login = login.lock_owned().await;
     let work = move || {
         let _login = login;
         Client::try_from(config)
@@ -226,7 +243,7 @@ pub mod tests {
     use crate::cluster::RUNTIME;
 
     pub fn connection(client: Client) -> Connection {
-        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new(), login: Arc::default() };
+        let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new() };
         Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), namespace: String::new() }
     }
 
@@ -272,6 +289,15 @@ pub mod tests {
 
     fn replace(connection: &Connection, client: Client) {
         connection.state.send_modify(|s| (s.client, s.number) = (Some(client), s.number + 1));
+    }
+
+    #[test]
+    fn clusters_with_one_program_log_in_one_after_another() {
+        let user = |command: &str, args: &str| -> AuthInfo { serde_json::from_value(serde_json::json!({"exec": {"command": command, "args": [args]}})).unwrap() };
+        let (first, same, other) = (login(Some(&user("oidc", "a"))), login(Some(&user("oidc", "a"))), login(Some(&user("oidc", "b"))));
+        assert!(Arc::ptr_eq(&first, &same) && !Arc::ptr_eq(&first, &other));
+        // Users without a program do not wait for each other.
+        assert!(!Arc::ptr_eq(&login(None), &login(Some(&AuthInfo::default()))));
     }
 
     #[test]

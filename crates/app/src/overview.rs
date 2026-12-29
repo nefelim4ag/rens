@@ -297,7 +297,7 @@ impl ClusterOverview {
             .gap(px(16.))
             .p(px(16.))
             .bg(pal(cx).content_color)
-            .child(div().flex().flex_none().items_center().gap(px(8.)).child(roles).child(div().flex_1().flex().justify_center().child(range_menu(&id, cx))).child(resources))
+            .child(div().flex().flex_none().items_center().gap(px(8.)).child(roles).child(div().flex_1().flex().justify_center().child(range_menu(&id, None, cx))).child(resources))
             .child(div().flex_1().min_h_0().child(body))
     }
 

@@ -33,7 +33,7 @@ use rens_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
 use rens_core::kinds::{Kind, Menu, group_of};
 use rens_core::kubeconfig::Entry;
 use rens_core::model::{Cell, ObjectRef, Row};
-use rens_core::overview::{Pod, PodWarnings, Requests, Warning, claim_pods, fill_node, fill_pod, fill_warning, pod_warnings, requests};
+use rens_core::overview::{ClaimPods, ClaimUsage, Pod, PodWarnings, Requests, WORKLOADS as WORKLOAD_KINDS, Warning, claim_pods, claim_usage, fill_node, fill_pod, fill_volume, fill_warning, pod_warnings, requests};
 use rens_core::prometheus::{Answer, Prometheus, Range, Scope};
 use rens_core::shared::Gather;
 use rens_core::state::{ClusterSettings, Favorite};
@@ -115,6 +115,12 @@ pub struct ClusterPane {
     /// `group/Kind` of the open list.
     page: String,
     list: Option<Entity<ListView>>,
+    /// The kind of `list`.
+    open: Option<Arc<Kind>>,
+    /// Where the open page looks for its objects. See `place`.
+    place: Vec<Place>,
+    /// The page cannot open before Rens knows more about the role of the user.
+    waits: bool,
     /// The table and the namespaces of `list`, when its rows are worth to keep.
     keeps: Option<(String, Vec<String>)>,
     kept: Kept,
@@ -141,8 +147,15 @@ pub struct ClusterPane {
     wanted: Option<String>,
     drawer_width: f32,
     namespaces: Entity<NamespaceFilter>,
+    /// The names of all namespaces. The filter has only those that the page can show.
+    names: Vec<String>,
     expanded: BTreeMap<String, bool>,
     sidebar_width: f32,
+    _check: Task<()>,
+    /// `_check` runs.
+    checks: bool,
+    /// When the page started, and how long it goes on before it can start again with more namespaces.
+    pace: (Instant, Duration),
     _connect: Task<()>,
     _refresh: Task<()>,
     _names: Task<()>,
@@ -159,6 +172,9 @@ pub struct ClusterPane {
 struct ResizeSidebar;
 
 struct ResizeDrawer;
+
+/// The namespaces of a list. An empty list means the whole cluster, and `None` means nowhere.
+type Place = Option<Vec<String>>;
 
 fn key(group: &str, kind: &str) -> String {
     format!("{group}/{kind}")
@@ -185,6 +201,9 @@ impl ClusterPane {
             log: Vec::new(),
             page: if view.last_page.is_empty() { CLUSTER.into() } else { view.last_page },
             list: None,
+            open: None,
+            place: Vec::new(),
+            waits: false,
             keeps: None,
             kept: Kept::default(),
             customs: HashMap::new(),
@@ -202,6 +221,10 @@ impl ClusterPane {
             wanted: None,
             drawer_width: DRAWER_WIDTH,
             namespaces,
+            names: Vec::new(),
+            _check: Task::ready(()),
+            checks: false,
+            pace: (Instant::now(), link::PACE),
             expanded: view.expanded,
             sidebar_width: if view.sidebar_width < 100. { SIDEBAR_WIDTH } else { view.sidebar_width.min(600.) },
             _connect: Task::ready(()),
@@ -340,17 +363,18 @@ impl ClusterPane {
         } else if let Some(kind) = self.customs.get(&page).cloned() {
             self.open_kind(&cluster, kind, window, cx);
         } else if let Some(custom) = cluster.custom.iter().find(|c| c.api.group == group && c.api.kind == name).cloned() {
+            // The list of the page before must not start again while the columns are on their way.
+            self.close_list(cx);
+            self.log = vec!["Loading ...".into()];
             self._watch = cx.spawn_in(window, async move |this, cx| {
-                let kind = ask({
-                    let cluster = cluster.clone();
-                    async move { cluster.custom_kind(&custom).await }
-                })
-                .await;
+                let kind = ask(async move { cluster.custom_kind(&custom).await }).await;
                 _ = this.update_in(cx, |this, window, cx| match kind {
                     Ok(kind) => {
                         let kind = Arc::new(kind);
                         this.customs.insert(this.page.clone(), kind.clone());
-                        this.open_kind(&cluster, kind, window, cx);
+                        // The rights can be newer now.
+                        let Status::Ready(cluster) = &this.status else { return };
+                        this.open_kind(&cluster.clone(), kind, window, cx);
                     }
                     Err(error) => {
                         this.close_list(cx);
@@ -359,6 +383,10 @@ impl ClusterPane {
                     }
                 });
             });
+        } else if cluster.checking().is_some() && ([CLUSTER, WORKLOADS, RELEASES].contains(&&*page) || cluster.served(group, name).is_some()) {
+            // The role can still turn out to allow it.
+            self.close_list(cx);
+            self.waits = true;
         } else if let Some(first) = cluster.kinds.iter().map(|k| &k.api).chain(cluster.custom.iter().map(|c| &c.api)).next() {
             // The saved page is of a kind that this cluster does not have now, or that the role does not allow.
             return self.open_page(key(&first.group, &first.kind), window, cx);
@@ -370,6 +398,10 @@ impl ClusterPane {
             store(cx).update(cx, |store, cx| store.change_view(&self.entry.id, cx, |view| view.last_page.clone_from(&page)));
             self.page = page;
         }
+        self.place = self.place(cx);
+        self.pace = (Instant::now(), link::PACE);
+        self.show_names(cx);
+        self.check_rights(window, cx);
         cx.notify();
     }
 
@@ -436,6 +468,21 @@ impl ClusterPane {
             list.update(cx, |list, cx| list.set_open(None, cx));
         }
         cx.notify();
+    }
+
+    /// Rens does not know yet whether the role of the user allows the page.
+    fn render_wait(cluster: &Cluster, cx: &App) -> impl IntoElement + use<> {
+        let checked = cluster.checking().map(|(checked, all)| format!("{checked} of {all} namespaces are checked."));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .text_color(pal(cx).text_color_secondary)
+            .child("Rens checks what your role allows...")
+            .children(checked)
     }
 
     /// The role of the user allows no list, or Rens does not know where.
@@ -541,6 +588,7 @@ impl Render for ClusterPane {
                                     (Some(list), _) => div().flex_1().min_h_0().p(px(16.)).child(list.clone()).into_any_element(),
                                     (None, Some(Overview::Cluster(page))) => div().flex_1().min_h_0().child(page.clone()).into_any_element(),
                                     (None, Some(Overview::Workloads(page))) => div().flex_1().min_h_0().child(page.clone()).into_any_element(),
+                                    (None, None) if self.waits => Self::render_wait(&cluster, cx).into_any_element(),
                                     (None, None) if cluster.kinds.is_empty() && cluster.custom.is_empty() => self.render_nothing(&cluster, cx).into_any_element(),
                                     (None, None) => div().flex_1().p(px(16.)).children(self.log.last().cloned()).into_any_element(),
                                 })

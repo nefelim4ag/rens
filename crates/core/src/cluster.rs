@@ -1,6 +1,6 @@
 //! Connects to a cluster and finds what the user may see in it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use kube::api::{DynamicObject, ListParams, PartialObjectMeta};
 use kube::discovery::{Discovery, Scope, verbs};
 use kube::{Api, Client, ResourceExt};
 
-use crate::access::{Access, may};
+use crate::access::{Access, Check, WAIT, may};
 use crate::connection::Connection;
 use crate::kinds::{KINDS, Kind, Menu};
 use crate::rights::Rights;
@@ -51,11 +51,25 @@ pub struct Cluster {
     pub connection: Connection,
     pub watches: Watches,
     pub(crate) access: Access,
+    /// All that the cluster has, also what the role does not allow.
+    pub(crate) served: Arc<Served>,
+    /// The questions about the rights. `None` when there are none.
+    pub(crate) check: Option<Arc<tokio::sync::Mutex<Check>>>,
     /// The kinds that the user may not list, but whose objects can be open one by one.
     pub(crate) single: Vec<ApiResource>,
     /// `false` when the user does not want such questions.
     pub(crate) asks_rights: bool,
     pub(crate) rights: Arc<Rights>,
+}
+
+/// What the cluster has, without a look at the rights.
+#[derive(Default)]
+pub(crate) struct Served {
+    kinds: Vec<Arc<Kind>>,
+    custom: Vec<CustomResource>,
+    namespaces: Vec<String>,
+    /// The namespace of the context, when nobody tells the names. Rens uses it only when the rights are by namespace.
+    guess: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,12 +94,14 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
 
     progress("Checking permissions ...");
     let watches = Watches::of(connection.span.clone());
-    load(client, connection, watches, version, settings, false).await
+    load(client, connection, watches, version, settings, None, false).await
 }
 
 /// Reads what the cluster has and what the user may do.
-/// With `strict` a part that does not answer is an error. Without it that part stays empty, so the user can connect.
-async fn load(client: Client, connection: Connection, watches: Watches, version: String, settings: &ClusterSettings, strict: bool) -> Result<Cluster> {
+/// With `strict` a part that does not answer is an error, and all answers are there at the end.
+/// Without it that part stays empty, so the user can connect, and `Cluster::check` brings the late answers.
+/// `focus` is the kind that the user looks at.
+async fn load(client: Client, connection: Connection, watches: Watches, version: String, settings: &ClusterSettings, focus: Option<&ApiResource>, strict: bool) -> Result<Cluster> {
     let context_namespace = &*connection.namespace;
     let namespaces = async {
         if !settings.accessible_namespaces.is_empty() {
@@ -101,36 +117,53 @@ async fn load(client: Client, connection: Connection, watches: Watches, version:
     };
     let all = ListParams::default();
     let crds = Api::<PartialObjectMeta<CustomResourceDefinition>>::all(client.clone());
-    let (admin, (mut namespaces, namespaces_are_fixed), discovery, crds) = tokio::try_join!(
+    let (admin, (namespaces, namespaces_are_fixed), discovery, crds) = tokio::try_join!(
         may_create_all(&client, strict),
         namespaces,
         discover(&client),
         async { optional(timed(crds.list_metadata(&all)).await, strict) },
     )?;
     let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect());
-    let (mut kinds, mut custom) = served(&discovery, crds.as_ref());
+    let (kinds, custom) = served(&discovery, crds.as_ref());
     let asks_rights = !settings.preferences.skip_namespace_authorization_check;
-    let mut access = Access::default();
+    // Many users who may not list the namespaces have a role in this one.
+    let guess = namespaces.is_empty().then(|| context_namespace.to_owned());
+    let mut check = None;
     if asks_rights {
-        // Many users who may not list the namespaces have a role in this one.
-        let guess = [context_namespace.to_owned()];
-        let names = if namespaces.is_empty() { &guess[..] } else { &namespaces };
-        let all: Vec<_> = kinds.iter().map(|k| (k.api.clone(), k.namespaced)).chain(custom.iter().map(|c| (c.api.clone(), c.namespaced))).collect();
-        access = Access::load(&client, names, &all, strict).await?;
-        if namespaces.is_empty() && access.is_by_namespace() {
-            namespaces = guess.to_vec();
-        }
+        let names = guess.iter().chain(&namespaces).cloned().collect();
         // The user named these, so they stay.
-        if settings.accessible_namespaces.is_empty() {
-            namespaces.retain(|name| access.shows(name));
-        } else {
-            access.show(&namespaces);
-        }
+        let named = settings.accessible_namespaces.iter().cloned().collect::<BTreeSet<_>>();
+        let all: Vec<_> = kinds.iter().map(|k| (k.api.clone(), k.namespaced)).chain(custom.iter().map(|c| (c.api.clone(), c.namespaced))).collect();
+        check = Check::start(&client, &connection, names, named, &all, strict).await?;
     }
-    let single = kinds.iter().map(|k| &k.api).chain(custom.iter().map(|c| &c.api)).filter(|api| !access.may_list(api) && access.may_get(api)).cloned().collect();
-    kinds.retain(|kind| access.may_list(&kind.api));
-    custom.retain(|custom| access.may_list(&custom.api));
-    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection, watches, access, single, asks_rights, rights: Arc::default() })
+    if let Some(check) = &mut check {
+        if strict {
+            check.run(focus, None).await?;
+        } else {
+            // What has no answer by then comes with `Cluster::check`.
+            _ = tokio::time::timeout(WAIT, check.run(focus, None)).await;
+        }
+        check.strict = false;
+    }
+    let access = check.as_ref().map(Check::access).unwrap_or_default();
+    let cluster = Cluster {
+        client,
+        version,
+        admin,
+        namespaces: Vec::new(),
+        namespaces_are_fixed,
+        kinds: Vec::new(),
+        custom: Vec::new(),
+        connection,
+        watches,
+        access: Access::default(),
+        served: Arc::new(Served { kinds, custom, namespaces, guess }),
+        check: check.map(|check| Arc::new(tokio::sync::Mutex::new(check))),
+        single: Vec::new(),
+        asks_rights,
+        rights: Arc::default(),
+    };
+    Ok(cluster.with(access))
 }
 
 /// `None` when the user may not read this, and without `strict` after each error.
@@ -204,10 +237,54 @@ fn served(discovery: &Discovery, crds: Option<&HashSet<String>>) -> (Vec<Arc<Kin
 
 impl Cluster {
     /// The cluster as it is now, through the same connection.
-    pub async fn refresh(&self, settings: &ClusterSettings) -> Result<Self> {
+    /// `focus` is the kind that the user looks at.
+    pub async fn refresh(&self, settings: &ClusterSettings, focus: Option<&ApiResource>) -> Result<Self> {
         let version = timed(self.client.apiserver_version()).await?.git_version;
-        let new = load(self.client.clone(), self.connection.clone(), self.watches.clone(), version, settings, true).await?;
+        let new = load(self.client.clone(), self.connection.clone(), self.watches.clone(), version, settings, focus, true).await?;
         Ok(Self { rights: Arc::new(self.rights.renewed()), ..new })
+    }
+
+    /// The same cluster with what `access` allows.
+    fn with(&self, access: Access) -> Self {
+        let served = &self.served;
+        let single = served.kinds.iter().map(|k| &k.api).chain(served.custom.iter().map(|c| &c.api)).filter(|api| !access.may_list(api) && access.may_get(api));
+        let mut new = Self {
+            kinds: served.kinds.iter().filter(|kind| access.may_list(&kind.api)).cloned().collect(),
+            custom: served.custom.iter().filter(|custom| access.may_list(&custom.api)).cloned().collect(),
+            single: single.cloned().collect(),
+            access,
+            ..self.clone()
+        };
+        new.namespaces = new.all_namespaces();
+        new.namespaces.retain(|name| new.access.shows(name));
+        new
+    }
+
+    /// Goes on with the questions about the rights for a second, and returns the cluster with the new answers. `None` when nothing is left to ask.
+    /// `focus` is the kind that the user looks at. The questions about it come first.
+    pub async fn check(&self, focus: Option<&ApiResource>) -> Option<Self> {
+        let mut check = self.check.as_ref()?.lock().await;
+        if !check.is_needed(focus) {
+            return None;
+        }
+        let second = Duration::from_secs(1);
+        // Without `strict` there are no errors.
+        if !check.run(focus, Some(tokio::time::Instant::now() + second)).await.unwrap_or_default() {
+            // The app connects again. Until then each question fails at once.
+            tokio::time::sleep(second).await;
+        }
+        Some(self.with(check.access()))
+    }
+
+    /// How many namespaces are checked, and how many there are. `None` when Rens knows all that the role allows.
+    pub fn checking(&self) -> Option<(usize, usize)> {
+        self.access.checking()
+    }
+
+    /// The API of a kind that the cluster has, also when the role does not allow it.
+    pub fn served(&self, group: &str, kind: &str) -> Option<&ApiResource> {
+        let all = self.served.kinds.iter().map(|k| &k.api).chain(self.served.custom.iter().map(|c| &c.api));
+        all.into_iter().find(|api| api.group == group && api.kind == kind)
     }
 
     /// The API of an object, when the cluster has it and the user may list it or read single objects.
@@ -222,6 +299,22 @@ impl Cluster {
     pub fn query(&self, kind: &Kind, selected: &[String]) -> Option<Query> {
         let namespaces = if kind.namespaced { self.access.narrow(&kind.api, selected)? } else { Vec::new() };
         Some(Query { namespaces, fallback: self.namespaces.clone(), ..Query::default() })
+    }
+
+    /// The same for a page with many kinds. Without a choice of the user it has only the namespaces that `shows` allows.
+    pub fn own_query(&self, kind: &Kind, selected: &[String]) -> Option<Query> {
+        let namespaces = if kind.namespaced { self.access.narrow_own(&kind.api, selected)? } else { Vec::new() };
+        Some(Query { namespaces, fallback: self.namespaces.clone(), ..Query::default() })
+    }
+
+    /// The names of all namespaces that Rens knows, also those that `shows` hides.
+    pub fn all_namespaces(&self) -> Vec<String> {
+        self.served.guess.iter().filter(|_| self.access.is_by_namespace()).chain(&self.served.namespaces).cloned().collect()
+    }
+
+    /// Whether the list of this kind can have objects of this namespace.
+    pub fn shows_in(&self, api: &ApiResource, namespace: &str) -> bool {
+        self.access.shows_in(api, namespace)
     }
 
     /// Whether the user can see something in this namespace.
@@ -290,6 +383,8 @@ pub mod tests {
             custom: Vec::new(),
             watches: Watches::default(),
             access: Access::default(),
+            served: Arc::default(),
+            check: None,
             single: Vec::new(),
             asks_rights: true,
             rights: Arc::default(),

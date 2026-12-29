@@ -6,6 +6,8 @@ use super::*;
 pub struct NamespaceFilter {
     pub(super) all: Vec<String>,
     pub(super) selected: Vec<String>,
+    /// How many namespaces are checked, and how many there are. `None` when `all` is complete.
+    pub(super) checked: Option<(usize, usize)>,
     menu: Entity<NamespaceMenu>,
 }
 
@@ -21,7 +23,7 @@ impl NamespaceFilter {
             let _subscriptions = vec![cx.observe(&search, |_, _, cx| cx.notify()), cx.observe(&filter, |_, _, cx| cx.notify())];
             NamespaceMenu { filter: filter.downgrade(), search, _subscriptions }
         });
-        Self { all: Vec::new(), selected, menu }
+        Self { all: Vec::new(), selected, checked: None, menu }
     }
 
     pub(super) fn select(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
@@ -43,7 +45,11 @@ impl NamespaceFilter {
 
 impl Render for NamespaceFilter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = if self.selected.is_empty() { "All namespaces".into() } else { format!("Namespaces: {}", self.selected.join(", ")) };
+        let label = match self.checked {
+            Some((checked, all)) if self.selected.is_empty() => format!("All namespaces ({checked} of {all} checked)"),
+            _ if self.selected.is_empty() => "All namespaces".into(),
+            _ => format!("Namespaces: {}", self.selected.join(", ")),
+        };
         let menu = self.menu.clone();
         let search = menu.read(cx).search.focus_handle(cx);
         div()
@@ -64,12 +70,12 @@ impl Render for NamespaceMenu {
         let Some(filter) = self.filter.upgrade() else { return div() };
         let p = pal(cx);
         let needle = self.search.read(cx).value().trim().to_lowercase();
-        let (names, selected) = {
+        let (names, selected, checked) = {
             let filter = filter.read(cx);
             // A selected namespace can be deleted. It stays in the list, so the user can clear it.
             let mut names: Vec<_> = filter.selected.iter().filter(|n| !filter.all.contains(n)).chain(&filter.all).cloned().collect();
             names.retain(|n| n.contains(&needle));
-            (names, filter.selected.clone())
+            (names, filter.selected.clone(), filter.checked)
         };
         let hover = p.table_bgc_selected;
         let line = |id: SharedString, title: String, icon: &'static str| {
@@ -99,6 +105,10 @@ impl Render for NamespaceMenu {
                     .on_click(move |_, _, cx| all.update(cx, |filter, cx| filter.select(Vec::new(), cx)))
                     .test_support(),
             )
+            .children(checked.map(|(checked, all)| {
+                let text = SharedString::from(format!("{checked} of {all} namespaces are checked. More can come."));
+                div().id("checked").px(px(8.)).text_color(p.text_color_secondary).aria_label(text.clone()).child(text).test_support()
+            }))
             .child(div().id("names").max_h(px(320.)).overflow_y_scroll().children(names.into_iter().map(|name| {
                 let (filter, own) = (filter.clone(), name.clone());
                 let icon = if selected.contains(&name) { "check_box" } else { "check_box_outline_blank" };

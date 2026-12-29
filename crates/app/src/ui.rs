@@ -110,6 +110,32 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, tip: &'static s
         .child(material(name, size))
 }
 
+/// An icon that copies a text and shows for a few seconds that it did.
+#[derive(IntoElement)]
+pub struct CopyButton(pub SharedString, pub String);
+
+impl RenderOnce for CopyButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let copied = window.use_keyed_state(self.0.clone(), cx, |_, _| None::<Task<()>>);
+        let (icon, tip) = if copied.read(cx).is_some() { ("done", "Copied!") } else { ("content_copy", "Copy") };
+        let text = self.1;
+        icon_button(self.0, icon, tip, ICON_SMALL, cx).test_support().on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            copied.update(cx, |copied, cx| {
+                *copied = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                    // The button can be gone by now.
+                    _ = this.update(cx, |copied, cx| {
+                        *copied = None;
+                        cx.notify();
+                    });
+                }));
+                cx.notify();
+            });
+        })
+    }
+}
+
 /// A line of a menu with one of `assets/icons`.
 pub fn menu_item(icon: &str, title: impl Into<SharedString>) -> PopupMenuItem {
     PopupMenuItem::new(title).icon(drawing(icon))
@@ -235,6 +261,23 @@ pub fn selectable(id: impl Into<ElementId>, text: impl Into<SharedString>) -> St
     div().id(id).child(SelectableText::new("text", text).in_paint_order())
 }
 
+/// A box that scrolls inside a page that scrolls too. Without this the wheel moves both.
+#[derive(IntoElement)]
+pub struct InnerScroll(pub SharedString, pub Div);
+
+impl RenderOnce for InnerScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window.use_keyed_state(self.0.clone(), cx, |_, _| ScrollHandle::new()).read(cx).clone();
+        let own = handle.clone();
+        self.1.id(self.0).overflow_y_scroll().track_scroll(&handle).test_support().on_scroll(move |_, _, cx| {
+            // A box that shows everything leaves the wheel to the page.
+            if own.max_offset().y > px(0.) {
+                cx.stop_propagation();
+            }
+        })
+    }
+}
+
 /// Asks before something closes that has text of the user in it.
 pub fn ask_discard(text: String, window: &mut Window, cx: &mut App, then: impl Fn(&mut Window, &mut App) + 'static) {
     let (text, then) = (SharedString::from(text), Rc::new(then));
@@ -269,9 +312,10 @@ pub fn yaml_editor(window: &mut Window, cx: &mut Context<EditorState>) -> Editor
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::base::TestSupportExt as _;
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{Context, TestAppContext, Window, div, point, px};
+    use gpui_kit::{Context, ScrollDelta, ScrollHandle, TestAppContext, Window, div, point, px};
 
     struct Lines;
 
@@ -330,5 +374,27 @@ mod tests {
         assert_eq!(super::css_color("hsl(0, 0%, 100%)"), super::css_color("#ffffff"));
         assert!(["hsl(1, 2%)", "hsl(a, b, c)", "red", ""].iter().all(|text| super::css_color(text).is_none()));
         assert!(["data:image/png;base64,AAAA", "data:,", "#ffffff"].iter().all(|icon| super::data_picture(icon).is_none()));
+    }
+
+    struct Boxes(ScrollHandle);
+
+    impl Render for Boxes {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let line = div().id("line").h(px(900.)).test_support();
+            div().id("page").size(px(300.)).overflow_y_scroll().track_scroll(&self.0).child(super::InnerScroll("box".into(), div().h(px(200.)).child(line))).child(div().h(px(900.)))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_wheel_moves_the_inner_box_and_not_the_page(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (view, window) = crate::store::test_window(profile.path(), cx, |_, _| Boxes(ScrollHandle::new()));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let top = window.find("line").bounds().top();
+            window.scroll("box", ScrollDelta::Pixels(point(px(0.), px(-50.))), cx);
+            window.render_frame(cx);
+            assert_eq!((window.find("line").bounds().top() - top, view.read(cx).0.offset().y), (px(-50.), px(0.)));
+        }).unwrap();
     }
 }

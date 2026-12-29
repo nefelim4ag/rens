@@ -103,6 +103,8 @@ pub struct ListView {
     loaded: bool,
     /// The user may not watch the list.
     polled: bool,
+    /// The id of a column that has nothing to show, such as numbers without metrics.
+    pub missing: Option<&'static str>,
     /// See `set_fill`.
     fill: Option<Fill>,
     /// The rows do not have the cells of the newest `fill`.
@@ -158,6 +160,7 @@ impl ListView {
             open: None,
             loaded: false,
             polled: false,
+            missing: None,
             fill: None,
             is_unfilled: false,
             errors: Errors::default(),
@@ -252,6 +255,19 @@ impl ListView {
         self.search.update(cx, |search, cx| search.set_placeholder(text, window, cx));
     }
 
+    /// The rows come from another place now. Those of `namespaces` stay. An empty list means the whole cluster.
+    pub fn restart(&mut self, namespaces: Option<&[String]>, cx: &mut Context<Self>) {
+        (self.loaded, self.polled, self.errors, self.error) = (false, false, Errors::default(), None);
+        let stays = |row: &Row| namespaces.is_some_and(|all| all.is_empty() || row.namespace.as_deref().is_some_and(|own| all.iter().any(|n| n == own)));
+        let before = self.rows.len();
+        self.rows.retain(|_, row| stays(row));
+        if self.rows.len() != before {
+            self.selected.retain(|uid| self.rows.contains_key(uid));
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
     pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         (self.loaded, self.error) = (true, error);
         cx.notify();
@@ -334,7 +350,7 @@ impl ListView {
 
     /// The name of the object cannot be hidden.
     fn is_shown(&self, ix: usize) -> bool {
-        self.columns.get(ix).is_some_and(|c| c.id == "name" || c.hidden == self.layout.toggled.iter().any(|id| *id == c.id))
+        self.columns.get(ix).is_some_and(|c| c.id == "name" || self.missing.is_none_or(|id| c.id != id) && c.hidden == self.layout.toggled.iter().any(|id| *id == c.id))
     }
 
     fn toggle_column(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -396,7 +412,7 @@ impl ListView {
             move |mut menu, _, cx| {
                 let Some(list) = this.upgrade() else { return menu };
                 let list = list.read(cx);
-                for (ix, column) in list.columns.iter().enumerate().filter(|(_, c)| c.id != "name") {
+                for (ix, column) in list.columns.iter().enumerate().filter(|(_, c)| c.id != "name" && list.missing.is_none_or(|id| c.id != id)) {
                     let (this, id) = (this.clone(), column.id.to_string());
                     let title = if column.title.is_empty() { column.id.to_string() } else { column.title.to_string() };
                     menu = menu.item(PopupMenuItem::new(title).checked(list.is_shown(ix)).on_click(move |_, _, cx| {
@@ -662,7 +678,7 @@ pub fn render_meter(id: &str, meter: &Meter, cx: &App) -> AnyElement {
     let color = match id {
         "cpu" => p.blue,
         "memory" => p.magenta,
-        "disk" => p.golden,
+        "disk" | "usage" => p.golden,
         _ => p.primary,
     };
     let part = |value: f64| relative((value / meter.max).clamp(0., 1.) as f32);
@@ -774,6 +790,23 @@ mod tests {
 
     fn names(list: &Entity<ListView>, cx: &mut TestAppContext) -> Vec<String> {
         cx.update(|cx| list.read(cx).visible.iter().map(|r| r.name.to_string()).collect())
+    }
+
+    #[gpui_kit::test]
+    fn a_column_without_numbers_is_not_shown(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let kind = KINDS.iter().find(|k| k.api.kind == "PersistentVolume").unwrap();
+        let (list, _window) = crate::store::test_window(profile.path(), cx, |window, cx| ListView::new("Volumes", kind.columns.to_vec().into(), Layout::default(), window, cx));
+        list.update(cx, |list, _| {
+            let (usage, claim) = (kind.column("usage").unwrap(), kind.column("claim").unwrap());
+            list.missing = Some("usage");
+            assert_eq!((list.is_shown(usage), list.is_shown(claim)), (false, true));
+            list.missing = None;
+            assert!(list.is_shown(usage));
+            // The user can hide it too.
+            list.layout.toggled = vec!["usage".into()];
+            assert!(!list.is_shown(usage));
+        });
     }
 
     /// The changes during a sort in the background are not lost, and the search and the order of now win.

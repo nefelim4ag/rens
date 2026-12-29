@@ -24,6 +24,12 @@ impl ClusterPane {
             list
         });
         self.show_list(list.clone(), helm::TABLE.into(), Rows::Releases, window, cx);
+        self.follow_releases(cluster, &list, window, cx);
+    }
+
+    /// Fills the open list from the namespaces where the role allows it now.
+    pub(super) fn follow_releases(&mut self, cluster: &Cluster, list: &Entity<ListView>, window: &mut Window, cx: &mut Context<Self>) {
+        self.place = self.place(cx);
         let storage = cluster.helm_storage();
         let other = if storage == "Secret" { "ConfigMap" } else { "Secret" };
         // A release can have a megabyte.

@@ -17,7 +17,8 @@ use rens_core::helm::{self, Change, Helm, NewRepository, Release};
 use rens_core::logs::{self, Source};
 use rens_core::shell_env::Env;
 use rens_core::menu::{Action, Debug};
-use rens_core::state::{ClusterSettings, Preferences};
+use rens_core::prometheus::{Prometheus, Provider};
+use rens_core::state::{ClusterPreferences, ClusterSettings, Preferences};
 use rens_core::watch::{self, Items, Query};
 use rens_core::Error;
 use serde_json::{Value, json};
@@ -127,7 +128,7 @@ fn the_menu_knows_the_role() {
         // The same cluster for a user with this role.
         let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
         config.auth_info.impersonate = Some(name.clone());
-        let mut limited = cluster.refresh(&ClusterSettings::default()).await.unwrap();
+        let mut limited = cluster.refresh(&ClusterSettings::default(), None).await.unwrap();
         limited.client = kube::Client::try_from(config).unwrap();
         let object = map.get().await.unwrap();
         let mut ready = false;
@@ -165,11 +166,11 @@ fn a_role_for_one_kind_needs_no_namespaces() {
         let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
         config.auth_info.impersonate = Some(name.clone());
         let settings = ClusterSettings::default();
-        let mut limited = cluster.refresh(&settings).await.unwrap();
+        let mut limited = cluster.refresh(&settings, None).await.unwrap();
         limited.client = kube::Client::try_from(config).unwrap();
         for _ in 0..50 {
             // The server needs a moment to see the new role.
-            if let Ok(new) = limited.refresh(&settings).await {
+            if let Ok(new) = limited.refresh(&settings, None).await {
                 limited = new;
             }
             if limited.kinds.len() == 1 {
@@ -185,6 +186,53 @@ fn a_role_for_one_kind_needs_no_namespaces() {
         for target in [role, bound] {
             target.delete(Delete::Normal).await.unwrap();
         }
+    });
+}
+
+/// A user who has rights only in the namespace of Prometheus. It needs the chart `prometheus-community/prometheus` in `monitoring`.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn a_limited_role_finds_prometheus() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let (name, rbac) = (unique_name("live"), "rbac.authorization.k8s.io");
+        let who = json!([{"kind": "User", "name": name, "apiGroup": rbac}]);
+        let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
+        config.auth_info.impersonate = Some(name.clone());
+        let settings = ClusterSettings { accessible_namespaces: vec!["demo".into(), "monitoring".into()], ..Default::default() };
+        let mut limited = cluster.refresh(&ClusterSettings::default(), None).await.unwrap();
+        limited.client = kube::Client::try_from(config).unwrap();
+        // The server needs a moment to see the new role, so each search is a new one.
+        let (mut results, mut made) = (Vec::new(), Vec::new());
+        for (resource, verb) in [("services", "list"), ("services/proxy", "create")] {
+            let own = format!("{name}-{verb}");
+            let role = target(&cluster, rbac, "Role", Some("monitoring"), &own);
+            role.create(json!({"rules": [{"apiGroups": [""], "resources": [resource], "verbs": [verb]}]})).await.unwrap();
+            let binding = target(&cluster, rbac, "RoleBinding", Some("monitoring"), &own);
+            binding.create(json!({"roleRef": {"apiGroup": rbac, "kind": "Role", "name": own}, "subjects": who})).await.unwrap();
+            made.extend([role, binding]);
+            let mut result = Err(String::new());
+            for _ in 0..50 {
+                if let Ok(new) = limited.refresh(&settings, None).await {
+                    limited = new;
+                }
+                let source = Prometheus::new(limited.client.clone(), ClusterPreferences::default());
+                source.look_in(&limited);
+                result = source.provider().await.map_err(|error| error.to_string());
+                let is_done = if verb == "list" { result.as_ref().is_err_and(|text| text.contains("does not work")) } else { result.is_ok() };
+                if is_done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            results.push(result);
+        }
+        for one in made {
+            one.delete(Delete::Normal).await.unwrap();
+        }
+        println!("{results:?}");
+        assert!(results[0].as_ref().is_err_and(|text| text.starts_with("Prometheus monitoring/prometheus-server does not work") && text.contains("services/proxy")));
+        assert_eq!(results[1], Ok(Provider::Helm));
     });
 }
 
@@ -218,11 +266,11 @@ fn a_limited_role_sees_only_its_own() {
         let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
         config.auth_info.impersonate = Some(name.clone());
         let settings = ClusterSettings::default();
-        let mut limited = cluster.refresh(&settings).await.unwrap();
+        let mut limited = cluster.refresh(&settings, None).await.unwrap();
         limited.client = kube::Client::try_from(config).unwrap();
         for _ in 0..50 {
             // The server needs a moment to see the new roles.
-            if let Ok(new) = limited.refresh(&settings).await {
+            if let Ok(new) = limited.refresh(&settings, None).await {
                 limited = new;
             }
             if limited.namespaces.len() == 2 && limited.custom.len() == 1 {
@@ -233,9 +281,11 @@ fn a_limited_role_sees_only_its_own() {
         assert_eq!(limited.namespaces, ["demo", &name]);
         assert!(!limited.namespaces_are_fixed && !limited.shows("kube-system") && cluster.shows("kube-system"));
         assert_eq!(limited.kinds.iter().map(|k| &*k.api.kind).collect::<Vec<_>>(), ["Job", "CronJob", "ConfigMap", "Namespace", "Event"]);
-        // The role allows these kinds in the whole cluster, but that opens no other namespace.
+        // The role allows these kinds in the whole cluster, but only their own pages show the other namespaces.
         for (group, kind) in [("", "Event"), ("batch", "Job"), ("batch", "CronJob")] {
-            assert_eq!(limited.query(limited.kind(group, kind).unwrap(), &[]).unwrap().namespaces, ["demo", &name]);
+            let kind = limited.kind(group, kind).unwrap();
+            assert_eq!(limited.own_query(kind, &[]).unwrap().namespaces, ["demo", &name]);
+            assert!(limited.query(kind, &[]).unwrap().namespaces.is_empty() && limited.shows_in(&kind.api, "kube-system"));
         }
 
         // The custom resource shows without the right to read its CRD.

@@ -640,6 +640,38 @@ pub fn fill_node(row: &mut Row, usages: &Usages, metrics: &Answer, requests: Opt
     }
 }
 
+/// The used and all bytes of the volume of each claim. The key is `namespace/name`.
+pub type ClaimUsage = HashMap<String, (f64, f64)>;
+
+pub fn claim_usage(metrics: &Answer) -> ClaimUsage {
+    let read = |query: &str| {
+        let key = |s: &crate::metrics::Series| Some((format!("{}/{}", s.labels.get("namespace")?, s.labels.get("persistentvolumeclaim")?), s.points.last()?.1));
+        metrics.get(query).into_iter().flatten().filter_map(key).collect::<HashMap<_, _>>()
+    };
+    let sizes = read("diskCapacity");
+    read("diskUsage").into_iter().filter_map(|(claim, used)| Some((sizes.get(&claim).copied().filter(|size| *size > 0.)?, claim, used))).map(|(size, claim, used)| (claim, (used, size))).collect()
+}
+
+/// Fills the usage of a claim, or of a volume with its claim in the column `claim`.
+/// The metrics know only the claim, so a volume that lost its claim has no number.
+pub fn fill_volume(row: &mut Row, [usage, status]: [usize; 2], claim: Option<usize>, claims: &ClaimUsage) {
+    let is_bound = row.cells.get(status).is_some_and(|s| s.plain() == "Bound");
+    let of_claim = match claim.map(|ix| row.cells.get(ix)) {
+        Some(Some(Cell::Link(name, target))) => Some((&target.namespace, name)),
+        Some(_) => None,
+        None => Some((&row.namespace, &row.name)),
+    };
+    let found = of_claim.filter(|_| is_bound).and_then(|(namespace, name)| claims.get(&format!("{}/{name}", namespace.as_deref().unwrap_or_default())));
+    let meter = found.map(|(used, size)| {
+        let share = used * 100. / size;
+        // The list sorts by `used`, so it is the share and not the bytes.
+        Meter { used: Some(share), max: 100., text: format!("{share:.1}%").into(), tip: format!("Usage: {} of {}", bytes_with(*used, 3), bytes_with(*size, 3)).into(), ..Meter::default() }
+    });
+    if let Some(cell) = row.cells.get_mut(usage) {
+        *cell = Cell::Meter(Box::new(meter.unwrap_or_default()));
+    }
+}
+
 /// Fills the columns CPU and Memory of a pod.
 pub fn fill_pod(row: &mut Row, cpu: usize, memory: usize, usages: &Usages) {
     let usage = usages.get(&(row.namespace.clone(), row.name.clone()));
@@ -804,6 +836,39 @@ mod tests {
         let one = items(&[node("n1", "control-plane", "v1")], Node::read);
         assert!(nodes_of_role(&one, true).is_empty() && nodes_of_role(&one, false).is_empty());
         assert_eq!(pod_capacity(&one, false), (110., 100.));
+    }
+
+    #[test]
+    fn the_usage_of_a_volume() {
+        let kind = crate::kinds::find("", "PersistentVolume").unwrap();
+        let [usage, claim_column, status] = ["usage", "claim", "status"].map(|id| kind.column(id).unwrap());
+        let volume = |claim: &str, phase: &str| kind.row(&json!({"metadata": {"name": "v", "uid": claim}, "spec": {"claimRef": {"namespace": "a", "name": claim}}, "status": {"phase": phase}}));
+        let series = |claim: &str, value| Series { labels: BTreeMap::from([("namespace".to_owned(), "a".to_owned()), ("persistentvolumeclaim".to_owned(), claim.to_owned())]), points: vec![(0, 1.), (60, value)] };
+        let claims = claim_usage(&Answer::from([
+            ("diskUsage", vec![series("small", 512.), series("big", 2048.), series("empty", 0.), series("no-size", 1.)]),
+            ("diskCapacity", vec![series("small", 1024.), series("big", 8192.), series("empty", 0.)]),
+        ]));
+        let cell = |claim: &str, phase: &str| {
+            let mut row = volume(claim, phase);
+            fill_volume(&mut row, [usage, status], Some(claim_column), &claims);
+            row.cells[usage].clone()
+        };
+        assert_eq!((cell("small", "Bound").plain(), cell("big", "Bound").plain()), ("50.0%".into(), "25.0%".into()));
+        // The order is that of the share and not that of the bytes.
+        assert!(cell("small", "Bound").compare(&cell("big", "Bound")).is_gt());
+        // Another volume can have the claim now.
+        for (claim, phase) in [("small", "Released"), ("empty", "Bound"), ("no-size", "Bound"), ("other", "Bound")] {
+            assert_eq!(cell(claim, phase), Cell::Meter(Box::default()), "{claim} {phase}");
+        }
+        // The claim has the same number as its volume.
+        let kind = crate::kinds::find("", "PersistentVolumeClaim").unwrap();
+        let [usage, status] = ["usage", "status"].map(|id| kind.column(id).unwrap());
+        let of = |namespace: &str| {
+            let mut row = kind.row(&json!({"metadata": {"name": "small", "namespace": namespace, "uid": "c"}, "status": {"phase": "Bound"}}));
+            fill_volume(&mut row, [usage, status], None, &claims);
+            row.cells[usage].clone()
+        };
+        assert_eq!((of("a"), of("b")), (cell("small", "Bound"), Cell::Meter(Box::default())));
     }
 
     #[test]

@@ -179,6 +179,14 @@ fn start_log() {
     }
 }
 
+fn init_keys(cx: &mut App) {
+    dock::bind_keys(cx);
+    logs::bind_keys(cx);
+    commands::init(cx);
+    // The last one wins when a shortcut of the app has the same keys.
+    terminal::bind_keys(cx);
+}
+
 fn main() {
     start_log();
     // mimalloc keeps the freed memory of a closed list until a later call gives it back. Without this thread it kept 63 MB, not 31 MB.
@@ -203,10 +211,7 @@ fn main() {
     });
     app.run(|cx| {
         gpui_kit::init(cx);
-        terminal::bind_keys(cx);
-        dock::bind_keys(cx);
-        logs::bind_keys(cx);
-        commands::init(cx);
+        init_keys(cx);
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             warn!(%error, "cannot load the fonts");
         }

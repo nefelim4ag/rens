@@ -1,5 +1,7 @@
 //! Asks for the numbers of a cluster and shows them over time. Only what is on the screen asks.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,8 @@ pub struct Feed {
     range: Range,
     asked: Option<Instant>,
     pub answer: Option<(Times, Answer)>,
+    /// Why there is no answer.
+    pub error: Option<SharedString>,
     /// The first answer for this range is not here yet.
     pub waiting: bool,
     asking: bool,
@@ -38,7 +42,7 @@ pub struct Feed {
 
 impl Feed {
     pub fn new(source: Arc<Prometheus>, scope: Scope, names: Vec<&'static str>) -> Self {
-        Self { source, scope, names, range: Range::default(), asked: None, answer: None, waiting: true, asking: false, _work: Task::ready(()) }
+        Self { source, scope, names, range: Range::default(), asked: None, answer: None, error: None, waiting: true, asking: false, _work: Task::ready(()) }
     }
 
     pub fn is_for(&self, scope: &Scope, names: &[&'static str]) -> bool {
@@ -48,18 +52,20 @@ impl Feed {
     /// Runs each second while the numbers are on the screen, and asks for new ones each minute.
     pub fn tick(&mut self, range: Range, cx: &mut Context<Self>) {
         let same = self.range == range;
-        if same && self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        // The reason of a failure can be gone soon, for example when Rens learns more about the role.
+        let pause = Duration::from_secs(if self.error.is_some() { 20 } else { 60 });
+        if same && self.asked.is_some_and(|t| t.elapsed() < pause) {
             return;
         }
         if !same {
-            self.answer = None;
+            (self.answer, self.error) = (None, None);
             cx.notify();
         } else if self.asking {
             // A slow Prometheus gets one question at a time.
             return;
         }
         (self.range, self.asked) = (range, Some(Instant::now()));
-        (self.waiting, self.asking) = (self.answer.is_none(), true);
+        (self.waiting, self.asking) = (self.answer.is_none() && self.error.is_none(), true);
         let (source, scope, names, times) = (self.source.clone(), self.scope.clone(), self.names.clone(), range.window(now()));
         let work = ask(async move { source.ask(&scope, &names, times).await });
         // This stops waiting for the answer to the question before.
@@ -67,8 +73,11 @@ impl Feed {
             let answer = work.await;
             // The page can be closed before the answer comes.
             _ = this.update(cx, |this, cx| {
-                // The page says that there are no numbers. A cluster without Prometheus is not a fault.
-                this.answer = answer.ok().map(|a| (times, a));
+                // The page says why there are no numbers. A cluster without Prometheus is not a fault.
+                (this.answer, this.error) = match answer {
+                    Ok(answer) => (Some((times, answer)), None),
+                    Err(error) => (None, Some(error.to_string().into())),
+                };
                 (this.waiting, this.asking) = (false, false);
                 cx.notify();
             });
@@ -85,13 +94,18 @@ fn set_range(cluster: &str, range: Range, cx: &mut App) {
     store(cx).update(cx, |store, cx| store.change_view(cluster, cx, |view| view.metrics_range = range));
 }
 
-/// The menu of the ranges.
-pub fn range_menu(cluster: &str, cx: &App) -> Div {
+/// The menu of the ranges. `wide` makes the button and its menu fill the line, and keeps the width of the last frame.
+pub fn range_menu(cluster: &str, wide: Option<&Rc<Cell<Pixels>>>, cx: &App) -> Div {
     let current = range(cluster, cx);
     let own = matches!(current, Range::Between(..));
     let cluster = cluster.to_owned();
-    let button = Button::new("metrics-range").outline().compact().label(if own { "Custom".into() } else { range_title(current) }).dropdown_caret(true);
+    let label = if own && wide.is_none() { "Custom".into() } else { range_title(current) };
+    let button = Button::new("metrics-range").outline().compact().label(label).dropdown_caret(true).when(wide.is_some(), |el| el.w_full());
+    let width = wide.cloned();
     let menu = button.dropdown_menu(move |mut menu, _, _| {
+        if let Some(width) = &width {
+            menu = menu.min_w(width.get()).max_w(width.get());
+        }
         for (seconds, title) in RANGES {
             let cluster = cluster.clone();
             menu = menu.item(PopupMenuItem::new(title).checked(current == Range::Last(seconds)).on_click(move |_, _, cx| set_range(&cluster, Range::Last(seconds), cx)));
@@ -99,6 +113,9 @@ pub fn range_menu(cluster: &str, cx: &App) -> Div {
         let cluster = cluster.clone();
         menu.item(PopupMenuItem::new("Custom").checked(own).on_click(move |_, window, cx| ask_range(cluster.clone(), current, window, cx)))
     });
+    if let Some(width) = wide.cloned() {
+        return div().flex().flex_col().child(menu).on_children_prepainted(move |bounds, _, _| width.set(bounds.first().map_or(px(0.), |b| b.size.width)));
+    }
     let times = own.then(|| div().text_size(px(12.)).text_color(pal(cx).text_color_secondary).child(range_title(current)));
     div().flex().items_center().gap(px(8.)).child(menu).children(times)
 }
@@ -152,7 +169,7 @@ pub fn switches<T: PartialEq + Copy + 'static>(
 ) -> Div {
     let p = pal(cx);
     let (bright, line, background) = (p.text_color_accent, p.border_faint_color, p.radio_active_background);
-    let set = std::rc::Rc::new(set);
+    let set = Rc::new(set);
     div().flex().gap(px(8.)).children(items.into_iter().map(|(value, title, enabled)| {
         let set = set.clone();
         div()
@@ -175,8 +192,14 @@ pub fn switches<T: PartialEq + Copy + 'static>(
     }))
 }
 
-pub fn no_metrics() -> Div {
-    div().size_full().flex().items_center().justify_center().gap(px(8.)).child(ui::material("info", ui::ICON)).child("Metrics not available at the moment")
+pub fn no_metrics(error: Option<SharedString>) -> Div {
+    let text = error.unwrap_or_else(|| "Metrics not available at the moment".into());
+    div().size_full().flex().items_center().justify_center().gap(px(8.)).p(px(8.)).overflow_hidden().child(ui::material("info", ui::ICON)).child(reason(text))
+}
+
+/// Why there are no numbers. The text of a server can be long.
+pub fn reason(text: SharedString) -> impl IntoElement {
+    div().id("no-metrics").min_w_0().max_w(px(560.)).line_clamp(6).aria_label(text.clone()).child(text).test_support()
 }
 
 /// The charts of an object or of a container in the details panel.
@@ -186,13 +209,15 @@ pub struct Charts {
     pub feed: Entity<Feed>,
     tab: usize,
     chart: Entity<Chart>,
+    /// The width of the menu of the ranges.
+    width: Rc<Cell<Pixels>>,
     _answers: Subscription,
 }
 
 impl Charts {
     pub fn new(cluster: String, metrics: Metrics, feed: Entity<Feed>, cx: &mut Context<Self>) -> Self {
         let _answers = cx.observe(&feed, |this, _, cx| this.show(cx));
-        let mut this = Self { cluster, metrics, feed, tab: 0, chart: cx.new(|_| Chart::new(true)), _answers };
+        let mut this = Self { cluster, metrics, feed, tab: 0, chart: cx.new(|_| Chart::new(true)), width: Rc::default(), _answers };
         this.show(cx);
         this
     }
@@ -239,7 +264,7 @@ impl Render for Charts {
         let graph = if self.feed.read(cx).waiting {
             div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
         } else if self.chart.read(cx).is_empty() {
-            no_metrics().into_any_element()
+            no_metrics(self.feed.read(cx).error.clone()).into_any_element()
         } else {
             self.chart.clone().into_any_element()
         };
@@ -248,8 +273,73 @@ impl Render for Charts {
             .flex_col()
             .gap(px(16.))
             .py(px(16.))
-            .child(range_menu(&self.cluster, cx))
+            .child(range_menu(&self.cluster, Some(&self.width), cx))
             .child(switches(self.metrics.tabs.iter().enumerate().map(|(n, t)| (n, t.title, true)), self.tab, true, cx, set))
             .child(div().h(px(240.)).child(graph))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Context, Pixels, TestAppContext, Window, div, point};
+    use rens_core::prometheus::Range;
+
+    use crate::ui::px;
+
+    struct Page(Rc<Cell<Pixels>>);
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tabs = ["CPU", "Memory", "Network", "Filesystem"].into_iter().enumerate().map(|(n, title)| (n, title, true));
+            div().w(px(600.)).flex().flex_col().child(super::range_menu("c", Some(&self.0), cx)).child(super::switches(tabs, 0, true, cx, |_, _, _| ()))
+        }
+    }
+
+    struct Reason;
+
+    impl Render for Reason {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(400.)).h(px(240.)).child(super::no_metrics(Some("the server does not answer ".repeat(100).into())))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_long_reason_stays_in_the_place_of_the_chart(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_, window) = crate::store::test_window(profile.path(), cx, |_, _| Reason);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let text = window.find("no-metrics").bounds();
+            assert!(text.right() <= px(400.) && text.bottom() <= px(240.) && text.size.height > px(40.), "{text:?}");
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_the_ranges_is_as_wide_as_the_tabs(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (view, window) = crate::store::test_window(profile.path(), cx, |_, _| Page(Rc::default()));
+        for range in [Range::default(), Range::Between(1_767_225_600, 1_767_229_200)] {
+            cx.update(|cx| super::set_range("c", range, cx));
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let (button, first, last) = (window.find("metrics-range").bounds(), window.find("CPU").bounds(), window.find("Filesystem").bounds());
+                assert_eq!((button.left(), button.right()), (first.left(), last.right()));
+                assert_eq!(view.read(cx).0.get(), button.size.width);
+            }).unwrap();
+        }
+        // The right end of the button opens the menu, and the right end of the first line chooses it.
+        for y in [14., 50.] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.drag(point(px(570.), px(y)), point(px(570.), px(y)), cx);
+            }).unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(cx.update(|cx| super::range("c", cx)), Range::Last(300));
     }
 }

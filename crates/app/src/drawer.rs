@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rens_core::actions::{Target, ask, run, token_secrets};
 use rens_core::cluster::{ApiResource, Cluster};
-use rens_core::details::{self, Detail, Part, Port, Related};
+use rens_core::details::{self, Detail, ManagedFields, Part, Port, Related};
 use rens_core::kinds::Kind;
 use rens_core::model::{Cell, Meter, ObjectRef, Row, Tone};
 use rens_core::overview::fill_pod;
@@ -345,6 +345,7 @@ impl Drawer {
                     _ => None,
                 })),
                 Detail::Mounted(secret) => wanted.push(secret.clone()),
+                Detail::DnsName(_) => wanted.push(details::dns_config()),
                 Detail::Tokens(account) if self.tokens.is_none() => {
                     self.tokens = Some(Vec::new());
                     let (Some(api), Some(namespace)) = (self.cluster.api("v1", "Secret").cloned(), self.target.namespace.clone()) else { continue };
@@ -720,31 +721,33 @@ impl Drawer {
                 let lines = [("Name", name), ("Value", value), ("Created at", created), ("Type", kind)];
                 div().pb(px(16.)).children(lines.map(|(title, value)| item(title, value, cx))).into_any_element()
             }
+            Detail::DnsName(name) => {
+                let (name, is_known) = details::dns_name(name, self.found.get(&details::dns_config()));
+                let text = ui::selectable(id.clone(), name.clone()).min_w_0().when(!is_known, |el| {
+                    let tip = "Rens cannot read the domain of this cluster. This is the default domain.";
+                    el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                });
+                item("DNS Name", div().flex().items_center().gap(px(8.)).child(text).child(ui::CopyButton(format!("{id}/copy").into(), name)), cx).into_any_element()
+            }
             Detail::Subjects(rows) => self.render_subjects(rows, &id, now, cx),
             Detail::Related(query) => self.render_related(query, now, cx),
             Detail::Metrics(metrics) => self.charts.iter().find(|c| c.read(cx).metrics == *metrics).cloned().map_or_else(|| Empty.into_any_element(), IntoElement::into_any_element),
+            Detail::ManagedFields(entries) => {
+                let rows = entries.iter().map(|entry| {
+                    // The place in the list changes when a program comes or goes. Then another entry would be open.
+                    let id = format!("managed-fields/{}", entry.key);
+                    let (shown, key) = (self.open.contains(&id), id.clone());
+                    managed_fields(id, entry, shown, now, cx.listener(move |this, _, _, cx| this.toggle(&key, cx)), cx)
+                });
+                item("Managed Fields", div().flex().flex_col().gap(px(4.)).children(rows), cx).into_any_element()
+            }
             Detail::Fold(title, inner) => {
                 let shown = self.open.contains(&id);
                 let key = id.clone();
+                let toggle = cx.listener(move |this, _, _, cx| this.toggle(&key, cx));
                 div()
                     .py(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .child(div().flex_1().min_w_0().child(title.clone()))
-                            .child(
-                                div()
-                                    .id(SharedString::from(id.clone()))
-                                    .flex()
-                                    .cursor_pointer()
-                                    .role(Role::Button)
-                                    .aria_label(SharedString::from(format!("{} {title}", if shown { "Hide" } else { "Show" })))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&key, cx)))
-                                    .child(div().underline().text_color(p.blue).child(if shown { "Hide" } else { "Show" }))
-                                    .child(ui::material(if shown { "arrow_drop_up" } else { "arrow_drop_down" }, ui::ICON_SMALL))
-                                    .test_support(),
-                            ),
-                    )
+                    .child(div().flex().child(div().flex_1().min_w_0().child(title.clone())).child(show_or_hide(id.clone(), title, shown, toggle, cx)))
                     .when(shown, |el| el.children(self.render_details(inner, &id, now, cx)))
                     .into_any_element()
             }
@@ -1114,9 +1117,13 @@ pub fn action(id: impl Into<ElementId>, icon: &'static str, title: impl Into<Sha
     div().id(id).cursor_pointer().role(Role::Button).aria_label(label).child(ui::glyph(icon, ui::ICON)).tooltip(tip)
 }
 
-/// The panel with its head: the title, the actions and the button that closes it. A note stays over the content.
+/// The panel with its head: the title with a button that copies the name, the actions and the button that closes it. A note stays over the content.
 pub fn frame<V: EventEmitter<ListEvent>>(title: String, actions: Vec<AnyElement>, note: Option<SharedString>, scroll: &ScrollHandle, content: Vec<AnyElement>, cx: &mut Context<V>) -> Div {
     let p = pal(cx);
+    // The kind is in front of the name. A name can have a colon too, such as `system:node`.
+    let name = title.split_once(": ").map_or(&*title, |(_, name)| name).to_owned();
+    // With the title in it, the next object does not show that its name was copied.
+    let copy = ui::CopyButton(format!("copy-name/{title}").into(), name);
     div()
         .size_full()
         .flex()
@@ -1135,7 +1142,7 @@ pub fn frame<V: EventEmitter<ListEvent>>(title: String, actions: Vec<AnyElement>
                 .py(px(8.))
                 .bg(p.blue)
                 .text_color(p.drawer_title_text)
-                .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(title))
+                .child(div().flex_1().min_w_0().flex().items_center().gap(px(8.)).font_weight(FontWeight::BOLD).child(div().min_w_0().child(title)).child(copy))
                 .children(actions)
                 .child(ui::icon_button("close-drawer", "close", "Close", ui::ICON, cx).on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::Close))).test_support()),
         )
@@ -1199,6 +1206,37 @@ fn annotation(id: SharedString, text: &str, is_open: bool, toggle: impl Fn(&Clic
     chip(el.bg(pal(cx).color_vague), text)
 }
 
+/// The switch of something that is collapsed. `title` is its name for a screen reader.
+fn show_or_hide(id: String, title: &str, shown: bool, toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement {
+    let (text, icon) = if shown { ("Hide", "arrow_drop_up") } else { ("Show", "arrow_drop_down") };
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .flex_none()
+        .cursor_pointer()
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!("{text} {title}")))
+        .on_click(toggle)
+        .child(div().underline().text_color(pal(cx).blue).child(text))
+        .child(ui::material(icon, ui::ICON_SMALL))
+        .test_support()
+}
+
+/// Who owns fields of the object, with the time of the last change in the tooltip. A click on the switch shows the fields.
+fn managed_fields(id: String, entry: &ManagedFields, shown: bool, now: i64, toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> Div {
+    let tip = entry.time.map(|at| SharedString::from(format!("{} ago ({})", format::age(now - at), format::local_time(at))));
+    let label = div()
+        .id(SharedString::from(format!("{id}/label")))
+        .child(entry.label.clone())
+        .when_some(tip, |el, tip| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)));
+    let fields = shown.then(|| {
+        let copy = ui::CopyButton(format!("{id}/copy").into(), entry.yaml.clone());
+        let text = text_block(format!("{id}/text"), &entry.yaml, cx).flex_1().min_w_0().max_h(px(200.));
+        div().flex().items_start().gap(px(8.)).py(px(4.)).child(ui::InnerScroll(format!("{id}/fields").into(), text)).child(copy)
+    });
+    div().child(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(label)).child(show_or_hide(id, &entry.label, shown, toggle, cx))).children(fields)
+}
+
 /// The start of a text, with one space for each line break and indent. The panel cuts what does not fit.
 fn one_line(text: &str) -> SharedString {
     let start = text.char_indices().nth(500).and_then(|(at, _)| text.get(..at));
@@ -1249,7 +1287,7 @@ impl Render for Drawer {
 mod tests {
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{Context, TestAppContext, Window, div, point, px};
+    use gpui_kit::{Context, ScrollDelta, ScrollHandle, TestAppContext, Window, div, point, px};
     use rens_core::model::Tone;
 
     use super::Seen;
@@ -1338,6 +1376,92 @@ mod tests {
         // A click in the open text does not close it.
         assert_eq!(act(&|window, cx| window.click_at("note", point(px(20.), px(12.)), cx)), (true, true));
         assert_eq!(act(&|window, cx| window.click("less", cx)), (false, false));
+    }
+
+    struct Head(&'static str);
+
+    impl gpui_kit::EventEmitter<super::ListEvent> for Head {}
+
+    impl Render for Head {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            super::frame(self.0.into(), Vec::new(), None, &ScrollHandle::new(), Vec::new(), cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_head_of_the_panel_copies_the_name(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (view, window) = crate::store::test_window(profile.path(), cx, |_, _| Head(""));
+        for (title, name) in [("Service: web", "web"), ("ClusterRole: system:node", "system:node"), ("my-release", "my-release")] {
+            view.update(cx, |view, cx| {
+                view.0 = title;
+                cx.notify();
+            });
+            let id = gpui_kit::SharedString::from(format!("copy-name/{title}"));
+            let label = |cx: &mut TestAppContext, click: bool| {
+                let label = cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    if click {
+                        window.click(id.clone(), cx);
+                        window.render_frame(cx);
+                    }
+                    window.find(id.clone()).label().map(ToOwned::to_owned)
+                }).unwrap();
+                cx.run_until_parked();
+                label
+            };
+            assert_eq!(label(cx, false).as_deref(), Some("Copy"));
+            assert_eq!(label(cx, true).as_deref(), Some("Copied!"));
+            assert_eq!(cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()).as_deref(), Some(name));
+            cx.executor().advance_clock(std::time::Duration::from_secs(4));
+            cx.run_until_parked();
+            assert_eq!(label(cx, false).as_deref(), Some("Copy"));
+        }
+    }
+
+    struct Managed {
+        open: Option<String>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for Managed {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let rows = [("a", 100), ("b", 1)].map(|(id, lines)| {
+                let yaml = (0..lines).map(|n| format!("f:{n}: {{}}\n")).collect();
+                let entry = super::ManagedFields { key: id.into(), label: format!("{id}: Update"), time: Some(0), yaml };
+                let toggle = cx.listener(move |this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
+                    this.open = if this.open.is_some() { None } else { Some(id.into()) };
+                    cx.notify();
+                });
+                super::managed_fields(id.into(), &entry, self.open.as_deref() == Some(id), 60, toggle, cx)
+            });
+            div().id("panel").w(px(300.)).h(px(300.)).overflow_y_scroll().track_scroll(&self.scroll).children(rows).child(div().h(px(900.)))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn managed_fields_open_in_a_box_that_scrolls_alone(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (view, window) = crate::store::test_window(profile.path(), cx, |_, _| Managed { open: None, scroll: ScrollHandle::new() });
+        let mut act = |step: &dyn Fn(&mut Window, &mut gpui_kit::App)| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                step(window, cx);
+                window.render_frame(cx);
+            }).unwrap();
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| (view.open.clone(), view.scroll.offset().y))
+        };
+        let wheel = |id: &'static str, y: f32| move |window: &mut Window, cx: &mut gpui_kit::App| window.scroll(id, ScrollDelta::Pixels(point(px(0.), px(y))), cx);
+        assert_eq!(act(&|window, cx| window.click("a", cx)), (Some("a".into()), px(0.)));
+        act(&|window, _| assert_eq!(window.find("a/fields").bounds().size.height, px(200.)));
+        assert_eq!(act(&wheel("a/fields", -50.)).1, px(0.));
+        act(&|window, cx| window.click("a/copy", cx));
+        act(&|window, cx| window.click("a", cx));
+        // A short box does not stop the wheel of the panel.
+        assert_eq!(act(&|window, cx| window.click("b", cx)).0, Some("b".into()));
+        assert_eq!(act(&wheel("b/fields", -50.)).1, px(-50.));
+        assert!(cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()).is_some_and(|text| text.starts_with("f:0: {}\nf:1: {}")));
     }
 
     #[test]

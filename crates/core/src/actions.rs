@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
+use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions, ValidationDirective};
 use kube::{Api, Client};
 use serde_json::{Value, json};
 
@@ -215,14 +215,7 @@ impl Target {
                 return Ok(now);
             }
             let (part, patch) = make(&now)?;
-            let (api, params) = (self.api(), PatchParams::default());
-            let request = async {
-                match part {
-                    Some(part) => api.patch_subresource(part, &self.name, &params, &patch).await,
-                    None => api.patch(&self.name, &params, &patch).await,
-                }
-            };
-            let lost = match tokio::time::timeout(Duration::from_secs(30), request).await {
+            let lost = match tokio::time::timeout(Duration::from_secs(30), self.send(part, &patch, false)).await {
                 Ok(Ok(object)) => return Ok(object.value),
                 Ok(Err(kube::Error::Api(status))) if status.code == 409 => {
                     refused = status.message;
@@ -258,32 +251,51 @@ impl Target {
 
     /// `save` is what the user changed in `first`. A change of the same places by somebody else is a conflict.
     pub async fn save(&self, first: &Value, save: &Save) -> Result<()> {
-        let make = |now: &Value| {
-            let places = edit::conflicts(first, now, save);
-            if !places.is_empty() {
-                return Err(Error::Conflict(format!("The cluster has other changes in {} since you opened the object. Rens did not save your text.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
-            }
-            let version = now.at("/metadata/resourceVersion").clone();
-            Ok(match save.clone() {
-                Save::Patch(patch) => {
-                    let mut patch = edit::patch_for(now, &patch)?;
-                    // With an old version the server answers 409. A `test` operation would give the code of any wrong patch.
-                    let path = json_patch::jsonptr::PointerBuf::from_tokens(["metadata", "resourceVersion"]);
-                    patch.0.push(json_patch::PatchOperation::Add(json_patch::AddOperation { path, value: version }));
-                    (None, Patch::Json(patch))
-                }
-                Save::Resize(mut value) => {
-                    if let Some(fields) = value.as_object_mut() {
-                        fields.insert("metadata".into(), json!({ "resourceVersion": version }));
-                    }
-                    (Some("resize"), Patch::Strategic(value))
-                }
-            })
-        };
-        let answer = self.change(make, |now| edit::is_saved(first, now, save)).await?;
+        let answer = self.change(|now| request(first, now, save), |now| edit::is_saved(first, now, save)).await?;
         let kept = edit::not_removed(first, &answer, save);
         if kept.is_empty() { Ok(()) } else { Err(Error::Invalid(format!("The cluster accepted the request, but it did not remove {}.", kept.join(", ")))) }
     }
+
+    /// The object of now, and what a save would make of it. The server makes all its checks and keeps nothing.
+    pub async fn preview(&self, first: &Value, save: &Save) -> Result<(Value, Value)> {
+        let now = self.get().await?;
+        let (part, patch) = request(first, &now, save)?;
+        let after = timed(self.send(part, &patch, true)).await?;
+        Ok((now, after.value))
+    }
+
+    async fn send(&self, part: Option<&str>, patch: &Patch<Value>, dry_run: bool) -> kube::Result<Object> {
+        // Without this the server drops a field that it does not know, and says that all is well.
+        let params = PatchParams { dry_run, field_validation: Some(ValidationDirective::Strict), ..PatchParams::default() };
+        match part {
+            Some(part) => self.api().patch_subresource(part, &self.name, &params, patch).await,
+            None => self.api().patch(&self.name, &params, patch).await,
+        }
+    }
+}
+
+/// The patch that makes the change of the user in the object of now.
+fn request(first: &Value, now: &Value, save: &Save) -> Result<(Option<&'static str>, Patch<Value>)> {
+    let places = edit::conflicts(first, now, save);
+    if !places.is_empty() {
+        return Err(Error::Conflict(format!("The cluster has other changes in {} since you opened the object. Rens did not save your text.", places.iter().map(|keys| keys.join(".")).collect::<Vec<_>>().join(", "))));
+    }
+    let version = now.at("/metadata/resourceVersion").clone();
+    Ok(match save.clone() {
+        Save::Patch(patch) => {
+            let mut patch = edit::patch_for(now, &patch)?;
+            // With an old version the server answers 409. A `test` operation would give the code of any wrong patch.
+            let path = json_patch::jsonptr::PointerBuf::from_tokens(["metadata", "resourceVersion"]);
+            patch.0.push(json_patch::PatchOperation::Add(json_patch::AddOperation { path, value: version }));
+            (None, Patch::Json(patch))
+        }
+        Save::Resize(mut value) => {
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("metadata".into(), json!({ "resourceVersion": version }));
+            }
+            (Some("resize"), Patch::Strategic(value))
+        }
+    })
 }
 
 fn new_object(target: &Target, mut body: Value) -> Value {

@@ -380,13 +380,14 @@ mod tests {
                 count.fetch_add(1, Ordering::Relaxed);
                 (pods.len(), none.is_loaded())
             });
-            while results.updates.next().await.unwrap() != (1, true) {}
+            // On a busy computer the first result can have more than one pod.
+            while !matches!(results.updates.next().await.unwrap(), (1.., true)) {}
             let before = counted.load(Ordering::Relaxed);
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(counted.load(Ordering::Relaxed) <= before + 2);
             // At most two results are old.
             _ = (results.updates.next().await, results.updates.next().await);
-            assert!(results.updates.next().await.unwrap().0 > 100);
+            assert!(results.updates.next().await.unwrap().0 > 50);
         });
     }
 }

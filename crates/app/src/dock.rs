@@ -154,6 +154,14 @@ impl Dock {
         }
     }
 
+    /// The cluster, and the namespace for an object without one.
+    pub fn place(&self, cx: &App) -> Option<(Arc<Cluster>, String)> {
+        let Link { entry, cluster } = self.link.as_ref()?;
+        let own = store(cx).read(cx).settings(&entry.id).preferences.default_namespace;
+        let own = own.trim();
+        Some((cluster.clone(), if own.is_empty() { cluster.connection.namespace.clone() } else { own.to_owned() }))
+    }
+
     /// The command line tools of the cluster. The first call writes their kubeconfig.
     pub fn cli(&self, cx: &mut Context<Self>) -> Task<Result<Arc<Cli>, String>> {
         let Some(Link { entry, cluster }) = self.link.clone() else { return Task::ready(Err("This terminal has no cluster.".into())) };

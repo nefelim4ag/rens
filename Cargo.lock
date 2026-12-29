@@ -6624,6 +6624,7 @@ dependencies = [
  "serde-saphyr 2.2.0",
  "serde_json",
  "sha2",
+ "similar",
  "tokio",
  "tokio-tungstenite",
  "tower",

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use kube::api::{Patch, PatchParams, PostParams};
 use rens_core::actions::{names, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_name};
+use rens_core::apply;
 use rens_core::cli::{self, Cli};
 use rens_core::forward::{Forward, Wanted};
 use rens_core::cluster::{Cluster, RUNTIME, connect};
@@ -16,6 +18,7 @@ use rens_core::shell_env::Env;
 use rens_core::menu::Debug;
 use rens_core::state::{ClusterSettings, Preferences};
 use rens_core::watch::{self, Items, Query};
+use rens_core::Error;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -47,6 +50,11 @@ fn target(cluster: &Cluster, group: &str, kind: &str, namespace: Option<&str>, n
     Target { client: cluster.client.clone(), api: kind.api.clone(), namespace: namespace.map(Into::into), name: name.into(), uid: None }
 }
 
+/// An object from the text of the user.
+async fn text(cluster: &Cluster, object: Value) -> apply::Wanted {
+    apply::Wanted::find(&cluster.client, "default", object).await.unwrap()
+}
+
 async fn until(what: &str, target: &Target, test: impl Fn(&Value) -> bool) -> Value {
     let start = Instant::now();
     loop {
@@ -67,16 +75,13 @@ fn containers(command: &str) -> Value {
 #[ignore = "changes the kind cluster rens-test"]
 fn a_deployment_from_apply_to_delete() {
     RUNTIME.block_on(async {
-        let (cluster, cli) = test_cluster().await;
+        let (cluster, _) = test_cluster().await;
         let name = unique_name("live");
         let labels = json!({"app": name});
         let object = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": "demo", "resourceVersion": "1"},
             "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels},
                 "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("sleep 600")}}}, "status": {"x": 1}});
-        let made = cli.create(object.clone()).await.unwrap();
-        assert!(matches!(cli.create(object.clone()).await, Err(rens_core::Error::Conflict(_))));
-        // Without a warning about a missing configuration.
-        cli.apply(object.clone()).await.unwrap();
+        let made = text(&cluster, object.clone()).await.create().await.unwrap();
         assert_eq!(made["metadata"]["name"], name.as_str());
         let deployment = target(&cluster, "apps", "Deployment", Some("demo"), &name);
         assert_eq!(deployment.replicas().await.unwrap(), 1);
@@ -97,12 +102,93 @@ fn a_deployment_from_apply_to_delete() {
         let now = deployment.get().await.unwrap();
         assert_eq!((&now["spec"]["replicas"], &now["metadata"]["annotations"][edit::VERSION_ANNOTATION]), (&json!(1), &json!("v1")));
 
-        let mut bad = object;
-        bad["spec"]["replicas"] = json!("many");
-        assert!(cli.apply(bad).await.unwrap_err().to_string().contains("replicas"));
         deployment.delete(Delete::Normal).await.unwrap();
         until("delete", &deployment, Value::is_null).await;
         assert!(deployment.delete(Delete::Normal).await.is_err());
+    });
+}
+
+/// It needs only an API server, without nodes.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn an_apply_changes_only_what_the_text_says() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        // The fields that `kubectl apply` made have another owner than those that Rens made.
+        for made_by_kubectl in [false, true] {
+            let name = unique_name("live");
+            let map = target(&cluster, "", "ConfigMap", Some("demo"), &name);
+            let object = |data: Value, labels: Value| json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "demo", "labels": labels}, "data": data});
+            let mut first = object(json!({"a": "1", "b": "1"}), json!({"old": "1"}));
+            if made_by_kubectl {
+                first["metadata"]["annotations"] = json!({"kubectl.kubernetes.io/last-applied-configuration": first.to_string()});
+                let maps = watch::api(&cluster.client, &map.api, Some("demo"));
+                let params = PostParams { field_manager: Some("kubectl-client-side-apply".into()), ..Default::default() };
+                maps.create(&params, &serde_json::from_value(first.clone()).unwrap()).await.unwrap();
+            } else {
+                let new = text(&cluster, first.clone()).await;
+                assert_eq!((new.plan().await.unwrap().before, map.get().await.is_err()), (Value::Null, true));
+                new.create().await.unwrap();
+                assert!(matches!(new.create().await, Err(Error::Conflict(_))));
+            }
+            // Somebody else adds a key and changes one of ours.
+            let maps = watch::api(&cluster.client, &map.api, Some("demo"));
+            let params = PatchParams { field_manager: Some("other".into()), ..Default::default() };
+            maps.patch(&name, &params, &Patch::Merge(json!({"data": {"b": "2", "c": "2"}}))).await.unwrap();
+
+            let new = text(&cluster, object(json!({"a": "3", "b": "3"}), json!({}))).await;
+            let plan = new.plan().await.unwrap();
+            assert_eq!(plan.before["data"], json!({"a": "1", "b": "2", "c": "2"}));
+            assert_eq!(plan.after["data"], json!({"a": "3", "b": "3", "c": "2"}));
+            assert!(matches!(&plan.taken[..], [one] if one.starts_with("data.b ") && one.contains("other")), "{:?}", plan.taken);
+            assert_eq!((&plan.before["metadata"]["labels"], &plan.after["metadata"]["labels"], &plan.removed), (&json!({"old": "1"}), &json!({}), &vec![]));
+            assert_eq!(map.get().await.unwrap(), plan.before);
+
+            assert!(matches!(new.apply(Some("other")).await, Err(Error::Conflict(_))));
+            new.apply(plan.before["metadata"]["uid"].as_str()).await.unwrap();
+            let now = map.get().await.unwrap();
+            assert_eq!((&now["data"], &now["metadata"]["labels"]), (&plan.after["data"], &Value::Null));
+            let last = now["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"].as_str();
+            assert_eq!(last.map(|text| serde_json::from_str::<Value>(text).unwrap()["data"]["a"].clone()), made_by_kubectl.then(|| "3".into()));
+
+            // The same text again changes nothing.
+            let plan = new.plan().await.unwrap();
+            assert_eq!((&plan.taken, &plan.removed, &plan.after["data"]), (&vec![], &vec![], &now["data"]));
+
+            let mut wrong = object(json!({"a": "3"}), json!({}));
+            wrong["dataa"] = json!({});
+            let wrong = text(&cluster, wrong).await;
+            assert!(wrong.plan().await.unwrap_err().to_string().contains("dataa"));
+            assert!(wrong.apply(now["metadata"]["uid"].as_str()).await.unwrap_err().to_string().contains("dataa"));
+            map.delete(Delete::Normal).await.unwrap();
+            assert!(matches!(new.apply(Some("x")).await, Err(Error::Gone(_))));
+        }
+        // The editor shows a save before it makes it, and a field that the server does not know is an error.
+        let name = unique_name("live");
+        let map = target(&cluster, "", "ConfigMap", Some("demo"), &name);
+        map.create(json!({"data": {"a": "1"}})).await.unwrap();
+        let first = map.get().await.unwrap();
+        let changed = |field: &str| {
+            let mut now = first.clone();
+            now[field] = json!({"a": "2"});
+            edit::changes(&first, &now).unwrap().unwrap()
+        };
+        let (before, after) = map.preview(&first, &changed("data")).await.unwrap();
+        assert_eq!((&before["data"]["a"], &after["data"]["a"], &map.get().await.unwrap()["data"]["a"]), (&json!("1"), &json!("2"), &json!("1")));
+        for error in [map.preview(&first, &changed("dataa")).await.unwrap_err(), map.save(&first, &changed("dataa")).await.unwrap_err()] {
+            assert!(error.to_string().contains("dataa"), "{error}");
+        }
+        map.save(&first, &changed("data")).await.unwrap();
+        map.delete(Delete::Normal).await.unwrap();
+
+        let find = async |object: Value| apply::Wanted::find(&cluster.client, "demo", object).await;
+        assert!(find(json!({"apiVersion": "v2", "kind": "Pod"})).await.is_err() && find(json!({"kind": "Pod"})).await.is_err());
+        let named = find(json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"generateName": "live-", "uid": "x"}})).await.unwrap().create().await.unwrap();
+        assert!(named["metadata"]["name"].as_str().unwrap().len() > 5 && named["metadata"]["namespace"] == "demo");
+        target(&cluster, "", "ConfigMap", Some("demo"), named["metadata"]["name"].as_str().unwrap()).delete(Delete::Normal).await.unwrap();
+        let class = find(json!({"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass", "metadata": {"name": "x", "namespace": "demo"}, "value": 1})).await.unwrap();
+        assert_eq!((&class.namespace, class.title()), (&None, "PriorityClass x".into()));
+        assert_eq!(class.plan().await.unwrap().after["value"], 1);
     });
 }
 
@@ -113,8 +199,8 @@ fn a_pod_with_logs_resize_and_forward() {
         let (cluster, cli) = test_cluster().await;
         let name = unique_name("live");
         let script = "for i in 1 2 3; do echo old $i; done; (while true; do echo tick; sleep 1; done) & while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\nhello' | nc -l -p 8080; done";
-        cli.apply(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo", "finalizers": ["example.com/hold"]},
-            "spec": {"containers": containers(script)}})).await.unwrap();
+        text(&cluster, json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo", "finalizers": ["example.com/hold"]},
+            "spec": {"containers": containers(script)}})).await.create().await.unwrap();
         let pod = target(&cluster, "", "Pod", Some("demo"), &name);
         until("start", &pod, |p| p["status"]["containerStatuses"][0]["ready"] == true).await;
 
@@ -192,8 +278,8 @@ fn a_debug_container_stops_and_the_app_goes_on() {
     RUNTIME.block_on(async {
         let (cluster, cli) = test_cluster().await;
         let name = unique_name("live");
-        cli.apply(json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo"},
-            "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("trap 'exit 1' HUP; while true; do sleep 1; done")}})).await.unwrap();
+        text(&cluster, json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "demo"},
+            "spec": {"terminationGracePeriodSeconds": 0, "containers": containers("trap 'exit 1' HUP; while true; do sleep 1; done")}})).await.create().await.unwrap();
         let pod = target(&cluster, "", "Pod", Some("demo"), &name);
         until("start", &pod, |p| p["status"]["containerStatuses"][0]["ready"] == true).await;
         let debug = Debug { name: unique_name("debugger"), image: "docker.io/library/busybox:1.37".into(), target: "main".into(), ..Debug::default() };
@@ -213,10 +299,10 @@ fn a_debug_container_stops_and_the_app_goes_on() {
 #[ignore = "changes the kind cluster rens-test"]
 fn cron_job_and_node() {
     RUNTIME.block_on(async {
-        let (cluster, cli) = test_cluster().await;
+        let (cluster, _) = test_cluster().await;
         let name = unique_name("live");
-        cli.apply(json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": name, "namespace": "demo"}, "spec": {"schedule": "0 0 1 1 *",
-            "jobTemplate": {"spec": {"template": {"spec": {"restartPolicy": "Never", "containers": containers("true")}}}}}})).await.unwrap();
+        text(&cluster, json!({"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": name, "namespace": "demo"}, "spec": {"schedule": "0 0 1 1 *",
+            "jobTemplate": {"spec": {"template": {"spec": {"restartPolicy": "Never", "containers": containers("true")}}}}}})).await.create().await.unwrap();
         let cron = target(&cluster, "batch", "CronJob", Some("demo"), &name);
         cron.suspend(true).await.unwrap();
         assert_eq!(cron.get().await.unwrap()["spec"]["suspend"], true);

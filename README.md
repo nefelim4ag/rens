@@ -49,7 +49,7 @@ Rens keeps the layout, the themes and the keyboard shortcuts of
 | Memory, see the note | 78 to 92 MB | about 554 MB in five processes |
 | Size on disk, macOS | 36 MB | 587 MB, with `kubectl` and `helm` |
 | Connection to the cluster | Directly to the Kubernetes API | Through a local proxy program |
-| `kubectl` and `helm` | Uses the programs in `PATH`, or downloads them where supported. To view a cluster you need neither. `kubectl` runs terminals, new objects, debug containers, drain and port forwarding | Included |
+| `kubectl` and `helm` | Uses the programs in `PATH`, or downloads them where supported. To view a cluster you need neither. `kubectl` runs terminals, debug containers and drain | Included |
 | Lost connection | Status bar with a countdown and `Try now` | No such bar |
 | Somebody else changed the same field | Shows both versions and asks | Sends your change without a question |
 | Extensions and marketplace | No | Yes |

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kube::config::Kubeconfig;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
@@ -17,7 +17,7 @@ use crate::programs::Loaded;
 use crate::cluster::RUNTIME;
 use crate::shell_env::Env;
 use crate::state::{self, ClusterSettings, Preferences};
-use crate::{Error, Result, edit, files};
+use crate::{Error, Result, files};
 
 /// A running program that is found with the environment of the login shell. Its kubeconfig is deleted when this is dropped.
 pub struct Cli {
@@ -33,7 +33,7 @@ pub struct Cli {
 }
 
 /// All that Rens runs kubectl for. It reads the cluster through the `kube` library, so there is no `get`, `describe` or `logs`.
-const VERBS: [&str; 7] = ["apply", "attach", "create", "debug", "drain", "exec", "port-forward"];
+const VERBS: [&str; 5] = ["attach", "debug", "drain", "exec", "port-forward"];
 
 pub fn is_allowed(args: &[impl AsRef<str>]) -> bool {
     args.first().is_some_and(|verb| VERBS.contains(&verb.as_ref()))
@@ -130,36 +130,6 @@ impl Cli {
         let mut command = Command::new(&self.kubectl);
         command.args(args).env_clear().envs(&self.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         command
-    }
-
-    /// Creates one object. It is a conflict when the object exists already.
-    pub async fn create(&self, object: Value) -> Result<Value> {
-        // A later `apply` needs the saved configuration.
-        self.send(&["create", "--save-config", "-o", "json", "-f", "-"], object).await
-    }
-
-    /// Creates or changes one object. Returns it as the API server keeps it.
-    pub async fn apply(&self, object: Value) -> Result<Value> {
-        self.send(&["apply", "-o", "json", "-f", "-"], object).await
-    }
-
-    async fn send(&self, args: &[&str], object: Value) -> Result<Value> {
-        let input = serde_json::to_vec(&edit::for_apply(object)).map_err(|e| Error::Invalid(e.to_string()))?;
-        let mut child = self.command(args).stdin(Stdio::piped()).spawn().map_err(|e| self.not_started(&e))?;
-        let mut stdin = child.stdin.take();
-        let write = async move {
-            if let Some(stdin) = &mut stdin {
-                // When kubectl stops early this fails, and its own message says why.
-                let _ = stdin.write_all(&input).await;
-            }
-        };
-        let work = async { tokio::join!(write, child.wait_with_output()).1 };
-        let output = tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| Error::Command(format!("kubectl {} did not finish in 60 s", args[0])))??;
-        if !output.status.success() {
-            let text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(if text.contains("(AlreadyExists)") { Error::Conflict(text) } else { Error::Command(text) });
-        }
-        serde_json::from_slice(&output.stdout).map_err(|e| Error::Command(format!("kubectl gave no object: {e}")))
     }
 
     /// The folders of the programs that the `PATH` of the user does not lead to.

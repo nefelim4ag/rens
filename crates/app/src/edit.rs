@@ -1,9 +1,13 @@
 //! The tabs that change an object as YAML and that create new ones.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -11,14 +15,16 @@ use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rens_core::actions::{Target, ask, run};
-use rens_core::cli::Cli;
+use rens_core::apply::{Plan, Wanted};
+use rens_core::cluster::Cluster;
 use rens_core::edit::{self, Save};
 use rens_core::json::Json;
 use rens_core::Error;
 use serde_json::Value;
 
 use crate::dock::Dock;
-use crate::theme::{ActiveTheme, pal};
+use crate::store::store;
+use crate::theme::{self, ActiveTheme, pal};
 use crate::ui::{self, px};
 
 macro_rules! templates {
@@ -226,45 +232,49 @@ impl EditView {
     }
 
     fn create_all(&mut self, text: &str, close: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        let objects = edit::parse_all(text).map_err(|e| e.to_string())?;
-        if objects.is_empty() {
-            return Err("There is nothing to create.".into());
-        }
-        let Some(cli) = self.dock.update(cx, |dock, cx| dock.cli(cx)).ok() else { return Err("The cluster is disconnected.".into()) };
-        self.send(objects, false, cli, close, window, cx);
+        let objects = objects(text)?;
+        let place = self.place(cx)?;
+        let steps = objects.into_iter().map(|object| {
+            let (cluster, namespace) = place.clone();
+            run(async move {
+                let wanted = Wanted::find(&cluster.client, &namespace, object).await?;
+                match wanted.create().await {
+                    Err(Error::Conflict(_)) => wanted.plan().await.map(|plan| Step::Exists(Box::new((wanted, plan)))),
+                    made => made.map(|made| Step::Made(made, "created")),
+                }
+            })
+            .boxed()
+        });
+        self.send(steps.collect(), close, window, cx);
         Ok(())
     }
 
-    /// Creates the objects. With `change` it changes the ones that exist.
-    fn send(&mut self, objects: Vec<Value>, change: bool, cli: Task<Result<Arc<Cli>, String>>, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn place(&self, cx: &App) -> Result<(Arc<Cluster>, String), String> {
+        self.dock.upgrade().and_then(|dock| dock.read(cx).place(cx)).ok_or_else(|| "The cluster is disconnected.".into())
+    }
+
+    /// Makes the objects one after another, because one can need the one before it. Then it asks about those that exist.
+    fn send(&mut self, steps: Vec<BoxFuture<'static, rens_core::Result<Step>>>, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
         cx.notify();
         let sent = self.editor.read(cx).value().to_string();
         self._work = cx.spawn_in(window, async move |this, cx| {
             let (mut problems, mut existing) = (Vec::new(), Vec::new());
-            let cli = cli.await;
-            match &cli {
-                Err(error) => problems.push(error.clone()),
-                Ok(cli) => {
-                    for object in objects {
-                        let (cli, sent) = (cli.clone(), object.clone());
-                        match run(async move { if change { cli.apply(sent).await } else { cli.create(sent).await } }).await {
-                            Ok(made) => {
-                                let verb = if change { "updated" } else { "created" };
-                                let text = format!("{} {} successfully {verb}.", made.str("/kind"), made.str("/metadata/name"));
-                                _ = this.update_in(cx, |_, window, cx| window.push_notification(Notification::success(text), cx));
-                            }
-                            Err(Error::Conflict(_)) => existing.push(object),
-                            Err(error) => problems.push(error.to_string()),
-                        }
+            for step in steps {
+                match step.await {
+                    Ok(Step::Made(made, verb)) => {
+                        let text = format!("{} {} successfully {verb}.", made.str("/kind"), made.str("/metadata/name"));
+                        _ = this.update_in(cx, |_, window, cx| window.push_notification(Notification::success(text), cx));
                     }
+                    Ok(Step::Exists(found)) => existing.push(*found),
+                    Err(error) => problems.push(error.to_string()),
                 }
             }
             _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                let names: Vec<_> = existing.iter().map(|o| format!("{} {}", o.str("/kind"), [o.str("/metadata/namespace"), o.str("/metadata/name")].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("/"))).collect();
+                let is_wrong = !problems.is_empty();
                 if !existing.is_empty() {
-                    problems.push(format!("These objects exist already, and nothing changed them: {}", names.join(", ")));
+                    problems.push(format!("These objects exist already, and nothing changed them: {}", existing.iter().map(|(wanted, _)| wanted.title()).collect::<Vec<_>>().join(", ")));
                 }
                 this.error = (!problems.is_empty()).then(|| problems.join("\n").into());
                 if problems.is_empty() {
@@ -273,24 +283,75 @@ impl EditView {
                         cx.emit(TabEvent::Saved);
                     }
                 }
-                if let (Ok(cli), false) = (cli, existing.is_empty()) {
+                if !existing.is_empty() {
                     let view = cx.entity().downgrade();
-                    let mut text = format!("These objects exist already: {}. Do you want to change them to your text?", names.join(", "));
-                    if existing.iter().any(|o| o.str("/metadata/namespace").is_empty()) {
-                        text += &format!(" If the text of an object has no namespace, kubectl uses {}.", cli.namespace);
-                    }
-                    // The tab closes only when no other problem is left.
-                    let close = close && problems.len() == 1;
-                    _ = this.dock.update(cx, |dock, cx| {
-                        dock.confirm(text, "Apply", window, cx, move |_, window, cx| {
-                            // The tab can be closed while the dialog is open.
-                            _ = view.update(cx, |view, cx| view.send(existing.clone(), true, Task::ready(Ok(cli.clone())), close, window, cx));
+                    let reviews = existing.iter().map(|(wanted, plan)| Review::of_plan(wanted, Ok(plan))).collect();
+                    review("These objects exist already. Do you want to change them to your text?", reviews, window, cx, Some(("Apply", Rc::new(move |window, cx| {
+                        let steps = existing.iter().map(|(wanted, plan)| {
+                            let (wanted, uid) = (wanted.clone(), plan.before.str("/metadata/uid").to_owned());
+                            run(async move { wanted.apply(Some(&uid)).await.map(|made| Step::Made(made, "updated")) }).boxed()
                         });
-                    });
+                        // The tab can be closed while the dialog is open. It closes only when no other problem is left.
+                        _ = view.update(cx, |view, cx| view.send(steps.collect(), close && !is_wrong, window, cx));
+                    }))));
                 }
                 cx.notify();
             });
         });
+    }
+
+    /// Shows what the text would change. The server makes its checks and keeps nothing.
+    fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let text = self.editor.read(cx).value();
+        let work = if self.creates { self.plans(&text, cx) } else { self.preview_save(&text) };
+        cx.notify();
+        let work = match work {
+            Ok(work) => work,
+            Err(error) => return self.error = Some(error.into()),
+        };
+        (self.busy, self.error, self.conflict) = (true, None, None);
+        self._work = cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(reviews) => review("The changes that your text makes", reviews, window, cx, None),
+                    Err(error) => this.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn plans(&self, text: &str, cx: &App) -> Result<BoxFuture<'static, rens_core::Result<Vec<Review>>>, String> {
+        let (objects, (cluster, namespace)) = (objects(text)?, self.place(cx)?);
+        let work = ask(async move {
+            let mut out = Vec::new();
+            for object in objects {
+                let title = format!("{} {}", object.str("/kind"), object.str("/metadata/name"));
+                out.push(match Wanted::find(&cluster.client, &namespace, object).await {
+                    Ok(wanted) => Review::of_plan(&wanted, wanted.plan().await.as_ref()),
+                    Err(error) => Review { title, notes: vec![error.to_string()], ..Review::default() },
+                });
+            }
+            Ok(out)
+        });
+        Ok(work.boxed())
+    }
+
+    fn preview_save(&self, text: &str) -> Result<BoxFuture<'static, rens_core::Result<Vec<Review>>>, String> {
+        let (Some(first), Some(loaded)) = (self.first(), &self.loaded) else { return Err("The object is not loaded.".into()) };
+        let current = edit::parse(text).map_err(|e| e.to_string())?;
+        let save = edit::changes(&first, &current).map_err(|e| e.to_string())?.ok_or("There are no changes to save.")?;
+        let target = loaded.target.clone();
+        let work = ask(async move {
+            let (before, after) = target.preview(&first, &save).await?;
+            Ok(vec![Review::new(format!("{} {}", target.api.kind, target.name), &before, &after)])
+        });
+        Ok(work.boxed())
     }
 
     /// Takes the object of now from the cluster, with or without the changes of the user.
@@ -371,6 +432,94 @@ impl EditView {
     }
 }
 
+fn objects(text: &str) -> Result<Vec<Value>, String> {
+    let objects = edit::objects(text).map_err(|e| e.to_string())?;
+    if objects.is_empty() { Err("There is nothing to create.".into()) } else { Ok(objects) }
+}
+
+enum Step {
+    /// The object as the cluster has it, and what happened to it.
+    Made(Value, &'static str),
+    Exists(Box<(Wanted, Plan)>),
+}
+
+/// What a text changes in one object.
+#[derive(Default)]
+struct Review {
+    title: String,
+    notes: Vec<String>,
+    lines: Vec<(char, String)>,
+}
+
+impl Review {
+    fn new(title: String, before: &Value, after: &Value) -> Self {
+        match edit::difference(before, after) {
+            Ok(lines) if lines.is_empty() => Self { title, notes: vec!["Nothing changes.".into()], lines },
+            Ok(lines) => Self { title, notes: Vec::new(), lines },
+            Err(error) => Self { title, notes: vec![error.to_string()], lines: Vec::new() },
+        }
+    }
+
+    fn of_plan(wanted: &Wanted, plan: Result<&Plan, &Error>) -> Self {
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => return Self { title: wanted.title(), notes: vec![error.to_string()], ..Self::default() },
+        };
+        if let Some(text) = &plan.unknown {
+            return Self { title: wanted.title(), notes: vec![format!("The cluster cannot show the changes before it makes them. {text}")], ..Self::default() };
+        }
+        let mut review = Self::new(wanted.title(), &plan.before, &plan.after);
+        if !plan.removed.is_empty() {
+            // The answer of the server still has them.
+            review.notes = vec![format!("Your text does not have these fields any more, so they go away: {}", plan.removed.join(", "))];
+        }
+        if !plan.taken.is_empty() {
+            review.notes.push(format!("Your text replaces values that somebody else set: {}", plan.taken.join(", ")));
+        }
+        review
+    }
+}
+
+/// The most lines of one object in a dialog. A definition of a resource can have 10,000.
+const LINES: usize = 1000;
+
+type Act = Rc<dyn Fn(&mut Window, &mut App)>;
+
+fn review(title: &'static str, reviews: Vec<Review>, window: &mut Window, cx: &mut App, act: Option<(&'static str, Act)>) {
+    let family = theme::mono(&store(cx).read(cx).state.preferences.editor_configuration.font_family, cx);
+    let reviews = Rc::new(reviews);
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let p = pal(cx);
+        let blocks = reviews.iter().map(|review| {
+            let more = review.lines.len().saturating_sub(LINES);
+            let lines = review.lines.iter().take(LINES).map(|(sign, text)| {
+                let color = match sign {
+                    '+' => p.color_success,
+                    '-' => p.color_error,
+                    _ => p.text_color_secondary,
+                };
+                let text = if *sign == '~' { "...".into() } else { format!("{sign} {text}") };
+                div().whitespace_nowrap().text_color(color).child(text)
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().font_weight(FontWeight::BOLD).child(review.title.clone()))
+                .children(review.notes.iter().map(|note| div().text_color(p.color_warning).child(note.clone())))
+                .child(div().font_family(family.clone()).text_size(px(12.)).children(lines))
+                .when(more > 0, |el| el.child(format!("... and {more} more lines")))
+        });
+        let content = div().id("review").max_h(px(460.)).overflow_scroll().flex().flex_col().gap(px(16.)).children(blocks);
+        let dialog = dialog.title(title).width(px(860.)).child(content);
+        let Some((label, act)) = act.clone() else { return dialog };
+        dialog.button_props(DialogButtonProps::default().ok_text(label).show_cancel(true)).on_ok(move |_, window, cx| {
+            act(window, cx);
+            true
+        })
+    });
+}
+
 /// Puts the keys of maps into the order that they have in `model`. New keys go to the end.
 fn ordered_as(value: Value, model: &Value) -> Value {
     match (value, model) {
@@ -434,6 +583,7 @@ impl Render for EditView {
                     .child(div().flex_1().min_w_0().overflow_hidden().child(info))
                     .when(waiting, |el| el.child(div().text_color(p.text_color_secondary).child("Applying...")))
                     .child(Button::new("edit-cancel").ghost().compact().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Cancelled))))
+                    .child(Button::new("edit-preview").ghost().compact().disabled(!ready).label("Preview").on_click(cx.listener(|this, _, window, cx| this.preview(window, cx))))
                     .child(Button::new("edit-save").outline().compact().disabled(!ready).label(verb).on_click(cx.listener(|this, _, window, cx| this.save(false, window, cx))))
                     .child(
                         Button::new("edit-save-close")

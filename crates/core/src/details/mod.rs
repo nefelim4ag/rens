@@ -15,6 +15,8 @@ pub enum Part {
     Status(String, Tone),
     /// Text on a grey background, such as a label. The last field is the tooltip.
     Badge(String, Tone, String),
+    /// A key and a value that can be very long.
+    Annotation(String),
     Link(String, ObjectRef),
     /// Opens in the browser.
     Url(String),
@@ -108,6 +110,11 @@ pub fn plain(value: impl Into<String>) -> Vec<Part> {
     vec![Part::Text(value.into())]
 }
 
+/// Annotations, or nothing when there are none.
+fn annotations(name: &'static str, items: Vec<String>) -> Option<Detail> {
+    (!items.is_empty()).then(|| item(name, items.into_iter().map(Part::Annotation).collect()))
+}
+
 pub fn badges(items: Vec<String>) -> Vec<Part> {
     items.into_iter().map(|b| Part::Badge(b, Tone::Plain, String::new())).collect()
 }
@@ -160,14 +167,8 @@ fn common(object: &Value) -> Vec<Detail> {
     if !labels.is_empty() {
         out.push(item("Labels", badges(labels)));
     }
-    let annotations: Vec<_> = object
-        .pairs("/metadata/annotations")
-        .filter(|(key, _)| *key != LAST_APPLIED)
-        .map(|(key, value)| format!("{key}={}", text(value)))
-        .collect();
-    if !annotations.is_empty() {
-        out.push(item("Annotations", badges(annotations)));
-    }
+    let shown = object.pairs("/metadata/annotations").filter(|(key, _)| *key != LAST_APPLIED);
+    out.extend(annotations("Annotations", shown.map(|(key, value)| format!("{key}={}", text(value))).collect()));
     if let Some(applied) = object.at("/metadata/annotations").get(LAST_APPLIED).and_then(Value::as_str) {
         let parsed = serde_json::from_str(applied).unwrap_or(Value::Null);
         // In a Secret this annotation holds the values, and those from `stringData` are not even encoded.

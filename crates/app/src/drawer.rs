@@ -37,6 +37,8 @@ use crate::ui::{self, px};
 
 /// shortcut: a related list shows 200 rows, use the virtual list here if users have more.
 const RELATED_ROWS: usize = 200;
+/// shortcut: a shorter annotation fits in the narrowest panel, so a click does nothing. A longer one can fit too, and then a click only shows the button.
+const SHORT: usize = 24;
 /// A longer text would make each frame slow.
 const TEXT_LIMIT: usize = 50_000;
 /// How often the pods of the panel get new numbers.
@@ -753,6 +755,12 @@ impl Drawer {
                     div().text_color(color).child(if *value { "True" } else { "False" }).into_any_element()
                 }
                 Part::Badge(text, t, tip) => badge(key, text, *t, tip, cx).into_any_element(),
+                Part::Annotation(text) => {
+                    // The place in the list changes when annotations come or go. Then another one would be open.
+                    let id = format!("{id}/{}", text.split_once('=').map_or(&**text, |(key, _)| key));
+                    let shown = self.open.contains(&id);
+                    annotation(id.clone().into(), text, shown, cx.listener(move |this, _, _, cx| this.toggle(&id, cx)), cx).into_any_element()
+                }
                 Part::Link(text, target) => {
                     let target = target.clone();
                     link(key, text.clone(), p.primary)
@@ -1100,22 +1108,50 @@ fn value_of(detail: &Detail) -> Option<(&str, String, bool)> {
     Some((key, value, can_edit))
 }
 
-/// A label, an annotation or another short text on a colour. Its menu copies it.
+/// A label or another short text on a colour. Its menu copies it.
 fn badge(id: SharedString, text: &str, color: Tone, tip: &str, cx: &App) -> impl IntoElement {
-    let (tip, copied) = (SharedString::from(tip.to_owned()), text.to_owned());
-    ui::selectable(id, text.to_owned())
-        .max_w_full()
-        .px(px(6.))
-        .py(px(3.))
-        .rounded(px(3.))
+    let tip = SharedString::from(tip.to_owned());
+    let el = ui::selectable(id, text.to_owned())
         .map(|el| if color == Tone::Plain { el.bg(pal(cx).color_vague) } else { el.bg(tone(color, cx)).text_color(white()) })
-        .when(!tip.is_empty(), |el| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
-        .test_support()
-        .context_menu(move |menu, _, _| {
-            copies(&copied).into_iter().fold(menu, |menu, (title, text)| {
-                menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+        .when(!tip.is_empty(), |el| el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)));
+    chip(el, text)
+}
+
+/// The shape and the menu of a badge. `text` is what the menu copies.
+fn chip(el: Stateful<Div>, text: &str) -> impl IntoElement {
+    let copied = text.to_owned();
+    el.max_w_full().px(px(6.)).py(px(3.)).rounded(px(3.)).test_support().context_menu(move |menu, _, _| {
+        copies(&copied).into_iter().fold(menu, |menu, (title, text)| {
+            menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+        })
+    })
+}
+
+/// An annotation can have many pages of text, so it has one line until a click opens it. A button closes it, because a click in the open text selects.
+fn annotation(id: SharedString, text: &str, is_open: bool, toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement {
+    let line = one_line(text);
+    let el = if is_open {
+        let less = ui::icon_button("less", "arrow_drop_up", "Show less", ui::ICON_SMALL, cx).on_click(toggle).test_support();
+        div().id(id).w_full().flex().items_start().child(ui::selectable("open", text.to_owned()).flex_1().min_w_0()).child(less)
+    } else {
+        ui::selectable(id, line.clone()).truncate().when(line.len() > SHORT, |el| {
+            el.cursor_pointer().role(Role::Button).aria_label(line).aria_expanded(false).on_click(move |event, window, cx| {
+                // The end of a selection with the mouse is not a click.
+                let moved = matches!(event, ClickEvent::Mouse(e) if (e.up.position - e.down.position).magnitude() > 3.);
+                if !moved {
+                    toggle(event, window, cx);
+                }
             })
         })
+    };
+    chip(el.bg(pal(cx).color_vague), text)
+}
+
+/// The start of a text, with one space for each line break and indent. The panel cuts what does not fit.
+fn one_line(text: &str) -> SharedString {
+    let start = text.char_indices().nth(500).and_then(|(at, _)| text.get(..at));
+    let line = start.unwrap_or(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    if start.is_some() { format!("{line}…").into() } else { line.into() }
 }
 
 /// What the menu of a label, an annotation or another badge copies.
@@ -1161,7 +1197,7 @@ impl Render for Drawer {
 mod tests {
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{Context, TestAppContext, Window, div};
+    use gpui_kit::{Context, TestAppContext, Window, div, point, px};
     use rens_core::model::Tone;
 
     use super::Seen;
@@ -1210,6 +1246,52 @@ mod tests {
             cx.run_until_parked();
         }
         assert_eq!(cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text()).as_deref(), Some("payments"));
+    }
+
+    struct Note(bool);
+
+    impl Render for Note {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let text = format!("example.com/config={}", "word ".repeat(2000));
+            let toggle = cx.listener(|this: &mut Self, _: &gpui_kit::ClickEvent, _, cx| {
+                this.0 = !this.0;
+                cx.notify();
+            });
+            div().w(px(300.)).h(px(600.)).child(super::annotation("note".into(), &text, self.0, toggle, cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_long_annotation_has_one_line_until_a_click(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (view, window) = crate::store::test_window(profile.path(), cx, |_, _| Note(false));
+        let mut act = |step: &dyn Fn(&mut Window, &mut gpui_kit::App)| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                step(window, cx);
+                window.render_frame(cx);
+            }).unwrap();
+            cx.run_until_parked();
+            let height = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.find("note").bounds().size.height
+            }).unwrap();
+            (view.read_with(cx, |view, _| view.0), height > px(40.))
+        };
+        // A selection over the cut end of the line does not open it.
+        assert_eq!(act(&|window, cx| window.drag(point(px(20.), px(12.)), point(px(298.), px(12.)), cx)), (false, false));
+        assert_eq!(act(&|window, cx| window.click("note", cx)), (true, true));
+        // A click in the open text does not close it.
+        assert_eq!(act(&|window, cx| window.click_at("note", point(px(20.), px(12.)), cx)), (true, true));
+        assert_eq!(act(&|window, cx| window.click("less", cx)), (false, false));
+    }
+
+    #[test]
+    fn a_line_of_an_annotation_is_short() {
+        assert_eq!(super::one_line("a=b"), "a=b");
+        assert_eq!(super::one_line("a={\n\t\"b\": 1\r\n}"), "a={ \"b\": 1 }");
+        let line = super::one_line(&"ё".repeat(501));
+        assert!(line.chars().count() == 501 && line.ends_with('…'));
     }
 
     #[test]

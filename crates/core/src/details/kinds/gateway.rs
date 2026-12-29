@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::{all, badge_list, cells, condition_badges, conditions, field, filled, if_filled, lines, linked, linked_by_group, pair, query, table, words};
-use crate::details::{Detail, Part, Related, item, plain, yaml};
+use crate::details::{Detail, Part, Related, annotations, item, plain, yaml};
 use crate::json::{Json, text};
 use crate::kinds::gateway::{BACKEND, GROUP, NEGATIVE, PARENT, Reference, backend_label, parents};
 use crate::kinds::group_of;
@@ -95,7 +95,7 @@ pub fn gateway(g: &Value) -> Vec<Detail> {
         out.push(item("Allowed Listener Sets", allowed(spec.at("/allowedListeners/namespaces"))));
     }
     out.extend(badge_list("Infrastructure Labels", spec.labels("/infrastructure/labels")));
-    out.extend(badge_list("Infrastructure Annotations", spec.labels("/infrastructure/annotations")));
+    out.extend(annotations("Infrastructure Annotations", spec.labels("/infrastructure/annotations")));
     let parameters = spec.at("/infrastructure/parametersRef");
     if filled(parameters.at("/name")) {
         out.push(item("Infrastructure Parameters", refer_as(g, parameters, ("", ""), with_kind(parameters))));

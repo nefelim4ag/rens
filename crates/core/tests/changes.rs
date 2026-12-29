@@ -119,11 +119,11 @@ fn a_pod_with_logs_resize_and_forward() {
 
         let source = Source { pod: name.clone(), container: "main".into() };
         let mut log = logs::follow(cluster.client.clone(), "demo", vec![source.clone()], 500, false);
-        let (mut lines, mut loaded) = (Vec::new(), false);
-        let ticks = |lines: &[logs::Line]| lines.iter().filter(|l| &*l.text == "tick").count();
+        let (mut lines, mut loaded) = (logs::Log::default(), false);
+        let ticks = |lines: &logs::Log| lines.iter().filter(|l| &*l.text == "tick").count();
         while !loaded || ticks(&lines) < 4 {
             match tokio::time::timeout(Duration::from_secs(20), log.updates.next()).await.unwrap().unwrap() {
-                logs::Update::Lines(new) => drop(logs::merge(&mut lines, new)),
+                logs::Update::Lines(new) => _ = lines.merge(new),
                 logs::Update::Loaded => loaded = true,
                 logs::Update::Failed(_, text) => panic!("{text}"),
             }

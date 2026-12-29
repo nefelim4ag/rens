@@ -16,11 +16,8 @@ use tokio::time::Instant;
 use crate::json::Json;
 use crate::watch::{Subscription, subscribe};
 use crate::{Error, Result, cluster::timed};
+pub use rens_domain::log::{Line, Log, MAX_LINES};
 
-/// Freelens keeps as many lines in a tab.
-pub const MAX_LINES: usize = 100_000;
-/// The most text of all lines in a tab. A long line can have 64 KiB, so the number of lines alone is no limit.
-const MAX_BYTES: usize = 64 << 20;
 /// The first request asks for these, and "load more" for as many again.
 pub const PAGE: i64 = 500;
 /// The rest of a longer line is not on the screen.
@@ -30,24 +27,9 @@ const BATCH: Duration = Duration::from_millis(100);
 const LOAD: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Line {
-    pub time: Timestamp,
-    /// Index in the list of sources.
-    pub source: u16,
-    pub text: Box<str>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     pub pod: String,
     pub container: String,
-}
-
-impl Line {
-    /// The time as the log shows it, in the time zone of this computer.
-    pub fn stamp(&self) -> String {
-        self.time.to_zoned(crate::format::zone()).strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string()
-    }
 }
 
 /// `web-2026-01-02T03-04-05-678Z.log`
@@ -253,26 +235,6 @@ fn split(line: &str) -> Option<(Timestamp, &str)> {
     Some((time.parse().ok()?, text))
 }
 
-/// Puts new lines in their place by time and keeps the newest ones. Returns how many old lines went away at the top.
-pub fn merge(lines: &mut Vec<Line>, mut new: Vec<Line>) -> usize {
-    new.sort_by_key(|l| l.time);
-    let Some(first) = new.first() else { return 0 };
-    let start = lines.partition_point(|l| l.time <= first.time);
-    let sorted = start == lines.len();
-    lines.append(&mut new);
-    if !sorted && let Some(tail) = lines.get_mut(start..) {
-        tail.sort_by_key(|l| l.time);
-    }
-    let mut bytes = 0;
-    let fits = |line: &&Line| {
-        bytes += line.text.len();
-        bytes <= MAX_BYTES
-    };
-    let extra = lines.len() - lines.iter().rev().take(MAX_LINES).take_while(fits).count();
-    lines.drain(..extra);
-    extra
-}
-
 /// Writes the whole log of each source to a file. The text of several pods is tagged with the pod.
 /// After an error the file at `path` is as it was before.
 pub async fn save(client: Client, namespace: &str, sources: &[Source], previous: bool, timestamps: bool, path: &Path) -> Result<()> {
@@ -331,31 +293,6 @@ pub fn default_container<'a>(pod: &serde_json::Value, names: &[&'a str]) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn line(second: i64, text: &str) -> Line {
-        Line { time: Timestamp::from_second(second).unwrap(), source: 0, text: text.into() }
-    }
-
-    #[test]
-    fn lines_go_to_their_time() {
-        let mut lines = Vec::new();
-        merge(&mut lines, vec![line(3, "c"), line(1, "a")]);
-        merge(&mut lines, vec![line(2, "b"), line(3, "d"), line(4, "e")]);
-        merge(&mut lines, vec![]);
-        assert_eq!(lines.iter().map(|l| &*l.text).collect::<String>(), "abcde");
-        let gone = merge(&mut lines, (5..5 + MAX_LINES as i64).map(|i| line(i, "x")).collect());
-        assert_eq!((gone, lines.len(), lines[0].time.as_second()), (5, MAX_LINES, 5));
-    }
-
-    #[test]
-    fn long_lines_have_a_limit_of_their_own() {
-        let mut lines = Vec::new();
-        let long = "x".repeat(MAX_LINE);
-        let fit = MAX_BYTES / MAX_LINE;
-        merge(&mut lines, (0..fit as i64).map(|i| line(i, &long)).collect());
-        assert_eq!(merge(&mut lines, vec![line(fit as i64, "end")]), 1);
-        assert_eq!((lines.len(), &*lines[fit - 1].text), (fit, "end"));
-    }
 
     #[test]
     fn lines_of_a_stream() {

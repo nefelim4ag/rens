@@ -1,6 +1,7 @@
 //! The tab with the logs of a pod, or of all pods of a workload.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::ops::Range;
 
 use alacritty_terminal::vte::ansi::{Attr, Color, Handler, NamedColor, Processor, Rgb};
@@ -16,7 +17,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rens_core::actions::run;
 use rens_core::json::Json;
-use rens_core::logs::{self, Line, PAGE, Source, Update};
+use rens_core::logs::{self, Line, Log, PAGE, Source, Update};
 use rens_core::model::natural;
 use rens_core::overview::Pod;
 use rens_core::theme::TerminalPalette;
@@ -36,38 +37,119 @@ const FONT_SIZE: f32 = 12.;
 /// The colours of the pod names, as numbers of xterm.
 const TAGS: [usize; 6] = [30, 130, 129, 28, 27, 162];
 
-/// The lines with matches, in their order. Each has the number of matches up to its end, so that many matches in a line take no more memory than one.
+/// The lines with matches by the number of the line. Each has the number of matches up to its end, so that many matches in a line take no more memory than one.
 #[derive(Default)]
-struct Matches(Vec<(usize, usize)>);
+struct Matches {
+    lines: VecDeque<(u64, usize)>,
+    /// The matches of the lines that went away.
+    gone: usize,
+}
 
 impl Matches {
+    fn end(&self) -> usize {
+        self.lines.back().map_or(self.gone, |(_, end)| *end)
+    }
+
     fn len(&self) -> usize {
-        self.0.last().map_or(0, |(_, end)| *end)
+        self.end() - self.gone
     }
 
     /// `line` comes after all lines that are here.
-    fn push(&mut self, line: usize, count: usize) {
+    fn push(&mut self, line: u64, count: usize) {
         if count > 0 {
-            self.0.push((line, self.len() + count));
+            self.lines.push_back((line, self.end() + count));
         }
     }
 
     /// The line of a match, and the number of the match in this line.
-    fn get(&self, n: usize) -> Option<(usize, usize)> {
-        let at = self.0.partition_point(|(_, end)| *end <= n);
-        let before = at.checked_sub(1).and_then(|i| self.0.get(i)).map_or(0, |(_, end)| *end);
-        self.0.get(at).map(|(line, _)| (*line, n - before))
+    fn get(&self, n: usize) -> Option<(u64, usize)> {
+        let n = self.gone + n;
+        let at = self.lines.partition_point(|(_, end)| *end <= n);
+        let before = at.checked_sub(1).and_then(|i| self.lines.get(i)).map_or(self.gone, |(_, end)| *end);
+        self.lines.get(at).map(|(line, _)| (*line, n - before))
     }
 
-    /// Keeps the matches of these lines. The first of the lines gets the number 0.
-    fn keep(&mut self, lines: Range<usize>) {
-        self.0.truncate(self.0.partition_point(|(line, _)| *line < lines.end));
-        let gone = self.0.partition_point(|(line, _)| *line < lines.start);
-        let before = self.0.drain(..gone).next_back().map_or(0, |(_, end)| end);
-        for (line, end) in &mut self.0 {
-            *line -= lines.start;
-            *end -= before;
+    /// Keeps the matches of these lines. Returns how many went away at the top.
+    fn keep(&mut self, lines: Range<u64>) -> usize {
+        self.lines.truncate(self.lines.partition_point(|(line, _)| *line < lines.end));
+        let before = self.gone;
+        while let Some((_, end)) = self.lines.front().copied().filter(|(line, _)| *line < lines.start) {
+            self.gone = end;
+            self.lines.pop_front();
         }
+        self.gone - before
+    }
+}
+
+/// The search in the lines. It reads them in the background, and new lines wait until the end of the job before.
+#[derive(Default)]
+struct Finder {
+    text: Option<Regex>,
+    matches: Matches,
+    /// The matches of the lines before this one are known.
+    done: u64,
+    /// While a job runs: the lines before this one are still as the job has them.
+    valid: Option<u64>,
+    /// The user wants to see the first match.
+    reveal: bool,
+    _job: Option<Task<()>>,
+}
+
+impl Finder {
+    /// The lines from this number on changed.
+    fn forget(&mut self, from: u64) {
+        self.done = self.done.min(from);
+        self.valid = self.valid.map(|valid| valid.min(from));
+        self.matches.keep(0..from);
+    }
+
+    fn set(&mut self, text: Option<Regex>) {
+        self.forget(0);
+        (self.matches, self.text) = (Matches::default(), text);
+        self.reveal = true;
+    }
+
+    /// Takes the counts of the lines from `start` on.
+    fn take(&mut self, start: u64, counts: Vec<usize>) {
+        let valid = self.valid.take().unwrap_or_default();
+        if valid < start {
+            return;
+        }
+        for (line, count) in (start..valid).zip(counts) {
+            self.matches.push(line, count);
+            self.done = line + 1;
+        }
+    }
+}
+
+fn count(find: &Regex, texts: &[Arc<str>]) -> Vec<usize> {
+    // Only a few lines have colours.
+    texts.iter().map(|text| if text.contains('\u{1b}') { find.find_iter(&Colored::parse(text).text).count() } else { find.find_iter(text).count() }).collect()
+}
+
+/// The text of lines as the user sees it, without colours.
+struct Plain {
+    lines: Vec<Line>,
+    /// The names of the pods, when the text has them.
+    sources: Vec<String>,
+    timestamps: bool,
+}
+
+impl Plain {
+    fn text(&self) -> String {
+        let mut out = String::new();
+        for line in &self.lines {
+            if let Some(pod) = self.sources.get(usize::from(line.source)) {
+                out.push_str(&format!("[{pod}] "));
+            }
+            if self.timestamps {
+                out.push_str(&line.stamp());
+                out.push(' ');
+            }
+            out.push_str(&Colored::parse(&line.text).text);
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -94,19 +176,18 @@ pub struct LogView {
     sources: Vec<String>,
     streams: HashMap<String, Task<()>>,
     /// The pods that have not sent their first lines, and the lines of the others.
-    waiting: Option<(HashSet<String>, Vec<Line>)>,
-    lines: Vec<Line>,
+    waiting: Option<(HashSet<String>, Log)>,
+    lines: Log,
     /// The bytes of the longest line, for the width without word wrap.
     longest: usize,
     errors: HashMap<String, SharedString>,
     list: ListState,
     across: ScrollHandle,
     search: Entity<InputState>,
-    find: Option<Regex>,
-    matches: Matches,
+    find: Finder,
     current: usize,
-    /// The first and the last selected line. The first one can be below.
-    selected: Option<(usize, usize)>,
+    /// The numbers of the first and of the last selected line. The first one can be below.
+    selected: Option<(u64, u64)>,
     selecting: bool,
     focus: FocusHandle,
     _pods: Task<()>,
@@ -157,11 +238,10 @@ impl LogView {
             InputEvent::Change => {
                 let text = search.read(cx).value();
                 // An escaped text is always a correct expression.
-                this.find = Some(text.as_str()).filter(|t| !t.is_empty()).and_then(|t| RegexBuilder::new(&regex::escape(t)).case_insensitive(true).build().ok());
-                this.matches = Matches::default();
-                this.search_from(0);
+                this.find.set(Some(text.as_str()).filter(|t| !t.is_empty()).and_then(|t| RegexBuilder::new(&regex::escape(t)).case_insensitive(true).build().ok()));
                 this.current = 0;
-                this.show_match(cx);
+                this.search(cx);
+                cx.notify();
             }
             InputEvent::PressEnter { shift, .. } => this.step(!shift, cx),
             _ => {}
@@ -180,14 +260,13 @@ impl LogView {
             sources: Vec::new(),
             streams: HashMap::new(),
             waiting: None,
-            lines: Vec::new(),
+            lines: Log::default(),
             longest: 0,
             errors: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             across: ScrollHandle::new(),
             search,
-            find: None,
-            matches: Matches::default(),
+            find: Finder::default(),
             current: 0,
             selected: None,
             selecting: false,
@@ -299,7 +378,7 @@ impl LogView {
         self.streams.clear();
         self.sources.clear();
         self.errors.clear();
-        self.waiting = (!wanted.is_empty()).then(|| (wanted.iter().cloned().collect(), Vec::new()));
+        self.waiting = (!wanted.is_empty()).then(|| (wanted.iter().cloned().collect(), Log::default()));
         for pod in wanted {
             self.start(pod, cx);
         }
@@ -324,7 +403,7 @@ impl LogView {
                         }
                         match &mut this.waiting {
                             // This keeps the newest lines only.
-                            Some((_, all)) => _ = logs::merge(all, lines),
+                            Some((_, all)) => _ = all.merge(lines),
                             None => this.add(lines, cx),
                         }
                     }
@@ -368,37 +447,50 @@ impl LogView {
             }
         }
         (self.selected, self.current) = (None, 0);
-        self.matches = Matches::default();
-        self.search_from(0);
+        self.find.forget(0);
+        self.search(cx);
         cx.notify();
     }
 
     fn add(&mut self, new: Vec<Line>, cx: &mut Context<Self>) {
-        let Some(first) = new.iter().map(|l| l.time).min() else { return };
-        let (start, before) = (self.lines.partition_point(|l| l.time <= first), self.lines.len());
         self.longest = new.iter().map(|l| l.text.len()).max().unwrap_or_default().max(self.longest);
-        let gone = logs::merge(&mut self.lines, new);
-        let kept = start.saturating_sub(gone);
+        let (first, before) = (self.lines.start(), self.lines.len());
+        let (moved, gone) = self.lines.merge(new);
         // First the end of the list, so the numbers at its start are still right.
-        self.list.splice(start..before, self.lines.len() - kept);
-        self.list.splice(0..gone.min(start), 0);
-        self.matches.keep(gone..start);
-        self.selected = self.selected.and_then(|(a, b)| Some((a.checked_sub(gone)?, b.checked_sub(gone)?)));
-        self.search_from(kept);
+        self.list.splice(moved..before, self.lines.len() + gone.min(moved) - moved);
+        self.list.splice(0..gone.min(moved), 0);
+        self.find.forget(first + moved as u64);
+        self.current = self.current.saturating_sub(self.find.matches.keep(self.lines.start()..u64::MAX));
+        self.selected = self.selected.filter(|(a, b)| *a.min(b) >= self.lines.start());
+        self.search(cx);
         cx.notify();
     }
 
-    fn search_from(&mut self, start: usize) {
-        let Some(find) = &self.find else { return };
-        for (ix, line) in self.lines.iter().enumerate().skip(start) {
-            // Only a few lines have colours.
-            let count = if line.text.contains('\u{1b}') { find.find_iter(&Colored::parse(&line.text).text).count() } else { find.find_iter(&line.text).count() };
-            self.matches.push(ix, count);
-        }
+    /// Searches the lines that no search has read.
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = self.find.text.clone().filter(|_| self.find.valid.is_none()) else { return };
+        let (start, end) = (self.find.done.max(self.lines.start()), self.lines.end());
+        let Some(from) = self.lines.place(start) else { return };
+        let texts: Vec<_> = self.lines.range(from..).map(|l| l.text.clone()).collect();
+        self.find.valid = Some(end);
+        self.find._job = Some(cx.spawn(async move |this, cx| {
+            let counts = cx.background_spawn(async move { count(&find, &texts) }).await;
+            // The tab can be closed before the end of the search.
+            _ = this.update(cx, |this, cx| {
+                this.find.take(start, counts);
+                this.find.matches.keep(this.lines.start()..u64::MAX);
+                if this.find.reveal && this.find.matches.len() > 0 {
+                    this.find.reveal = false;
+                    this.show_match(cx);
+                }
+                this.search(cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let count = self.matches.len();
+        let count = self.find.matches.len();
         if count > 0 {
             self.current = (self.current + if forward { 1 } else { count - 1 }) % count;
         }
@@ -406,7 +498,7 @@ impl LogView {
     }
 
     fn show_match(&mut self, cx: &mut Context<Self>) {
-        if let Some((line, _)) = self.matches.get(self.current) {
+        if let Some(line) = self.find.matches.get(self.current).and_then(|(line, _)| self.lines.place(line)) {
             self.list.pause_following_tail();
             self.list.scroll_to_reveal_item(line);
         }
@@ -422,9 +514,9 @@ impl LogView {
     /// Reads another log, so the place in the old one does not matter.
     fn restart(&mut self, cx: &mut Context<Self>) {
         self.tail = PAGE;
-        self.lines.clear();
+        self.lines = Log::default();
         self.list.reset(0);
-        self.matches = Matches::default();
+        self.find.forget(0);
         self.selected = None;
         self.reload(cx);
     }
@@ -445,27 +537,21 @@ impl LogView {
         cx.notify();
     }
 
-    /// The text of lines as the user sees it, without colours.
-    fn text(&self, range: Range<usize>, cx: &App) -> String {
+    fn plain(&self, range: Range<usize>, cx: &App) -> Plain {
         let timestamps = store(cx).read(cx).state.preferences.log_viewer_preferences.show_timestamps;
-        let mut out = String::new();
-        for line in self.lines.get(range).unwrap_or_default() {
-            if let Some(pod) = self.sources.get(usize::from(line.source)).filter(|_| self.is_workload) {
-                out.push_str(&format!("[{pod}] "));
-            }
-            if timestamps {
-                out.push_str(&line.stamp());
-                out.push(' ');
-            }
-            out.push_str(&Colored::parse(&line.text).text);
-            out.push('\n');
-        }
-        out
+        let sources = if self.is_workload { self.sources.clone() } else { Vec::new() };
+        Plain { lines: self.lines.iter().skip(range.start).take(range.len()).cloned().collect(), sources, timestamps }
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
-        if let Some((a, b)) = self.selected {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.text(a.min(b)..a.max(b) + 1, cx)));
+        let place = |number| self.lines.place(number);
+        if let Some((a, b)) = self.selected.and_then(|(a, b)| Some((place(a.min(b))?, place(a.max(b))?))) {
+            let plain = self.plain(a..b + 1, cx);
+            cx.spawn(async move |_, cx| {
+                let text = cx.background_spawn(async move { plain.text() }).await;
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            })
+            .detach();
         }
     }
 
@@ -488,8 +574,8 @@ impl LogView {
             let result = if all {
                 run(async move { logs::save(client, &namespace, &sources, previous, timestamps, &file).await }).await
             } else {
-                let Ok(text) = this.read_with(cx, |this, cx| this.text(0..this.lines.len(), cx)) else { return };
-                cx.background_spawn(async move { std::fs::write(file, text).map_err(Into::into) }).await
+                let Ok(plain) = this.read_with(cx, |this, cx| this.plain(0..this.lines.len(), cx)) else { return };
+                cx.background_spawn(async move { std::fs::write(file, plain.text()).map_err(Into::into) }).await
             };
             let note = match result {
                 Ok(()) => Notification::success(format!("The log is in {}.", path.display())),
@@ -503,6 +589,7 @@ impl LogView {
 
     fn render_line(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(line) = self.lines.get(ix) else { return Empty.into_any_element() };
+        let number = self.lines.start() + ix as u64;
         let p = pal(cx);
         let preferences = &store(cx).read(cx).state.preferences.log_viewer_preferences;
         let (wrap, timestamps) = (preferences.show_word_wrap, preferences.show_timestamps);
@@ -520,8 +607,8 @@ impl LogView {
             text.push_str(&stamp);
         }
         let styled = Colored::parse(&line.text);
-        let active = self.matches.get(self.current).filter(|(l, _)| *l == ix).map(|(_, n)| n);
-        let found: Vec<_> = self.find.iter().flat_map(|f| f.find_iter(&styled.text)).map(|m| m.range()).collect();
+        let active = self.find.matches.get(self.current).filter(|(l, _)| *l == number).map(|(_, n)| n);
+        let found: Vec<_> = self.find.text.iter().flat_map(|f| f.find_iter(&styled.text)).map(|m| m.range()).collect();
         runs.extend(styled.runs(&found, active, &plain, palette));
         text.push_str(&styled.text);
         if text.is_empty() {
@@ -529,9 +616,9 @@ impl LogView {
             text.push(' ');
             runs = vec![TextRun { len: 1, ..plain }];
         }
-        let (hover, selected) = (p.log_row_hover_background, self.selected.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&ix)));
+        let (hover, selected) = (p.log_row_hover_background, self.selected.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&number)));
         div()
-            .id(("log", ix))
+            .id(("log", number))
             .w_full()
             .px(px(16.))
             .py(px(2.))
@@ -543,14 +630,14 @@ impl LogView {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    let first = this.selected.filter(|_| event.modifiers.shift).map_or(ix, |(a, _)| a);
-                    (this.selected, this.selecting) = (Some((first, ix)), true);
+                    let first = this.selected.filter(|_| event.modifiers.shift).map_or(number, |(a, _)| a);
+                    (this.selected, this.selecting) = (Some((first, number)), true);
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if this.selecting && event.pressed_button == Some(MouseButton::Left) {
-                    this.selected = this.selected.map(|(a, _)| (a, ix));
+                    this.selected = this.selected.map(|(a, _)| (a, number));
                     cx.notify();
                 }
             }))
@@ -615,13 +702,13 @@ impl LogView {
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let count = self.matches.len();
+        let count = self.find.matches.len();
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(8.))
-            .when(self.find.is_some(), |el| el.child(format!("{} / {count}", if count == 0 { 0 } else { self.current + 1 })))
+            .when(self.find.text.is_some(), |el| el.child(format!("{} / {count}", if count == 0 { 0 } else { self.current + 1 })))
             .child(ui::icon_button("previous-match", "keyboard_arrow_up", "Previous", ui::ICON_SMALL, cx).on_click(cx.listener(|this, _, _, cx| this.step(false, cx))).test_support())
             .child(ui::icon_button("next-match", "keyboard_arrow_down", "Next", ui::ICON_SMALL, cx).on_click(cx.listener(|this, _, _, cx| this.step(true, cx))).test_support())
             .child(div().w(px(200.)).child(Input::new(&self.search).cleanable(true).suffix(ui::material("search", ui::ICON_SMALLEST))))
@@ -647,7 +734,7 @@ impl LogView {
             .px(px(16.))
             .py(px(6.))
             .bg(p.dock_info_background)
-            .child(div().flex_1().min_w_0().truncate().children(self.lines.first().map(|l| format!("Logs from {}", format::local_time(l.time.as_second())))))
+            .child(div().flex_1().min_w_0().truncate().children(self.lines.front().map(|l| format!("Logs from {}", format::local_time(l.time.as_second())))))
             .child(
                 ui::check("log-timestamps", "Show timestamps", timestamps, cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_preference(|p| p.show_timestamps = !timestamps, cx)))
@@ -701,7 +788,7 @@ impl Render for LogView {
             .size_full()
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                this.selected = this.lines.len().checked_sub(1).map(|last| (0, last));
+                this.selected = (!this.lines.is_empty()).then(|| (this.lines.start(), this.lines.end() - 1));
                 cx.notify();
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
@@ -849,28 +936,68 @@ mod tests {
     use gpui_kit::{TextRun, font, white};
     use regex::Regex;
 
-    use super::{Colored, FONT, Matches};
+    use rens_core::logs::Line;
+
+    use super::{Colored, FONT, Finder, Matches, Plain};
 
     /// Compares with a list that has each match.
     #[test]
     fn matches_of_lines_that_come_and_go() {
-        // How many matches each line has.
-        let mut lines: Vec<usize> = Vec::new();
+        // The number of the first line, and how many matches each line has.
+        let (mut start, mut lines) = (0, Vec::<usize>::new());
         let mut matches = Matches::default();
         for step in 0..60 {
             // New lines can come before some old ones, and the oldest lines go. Sometimes all old lines go.
-            let start = lines.len() - (step % 3).min(lines.len());
-            let gone = if step % 17 == 16 { start + 1 } else { (step % 5).min(start) };
-            lines.extend((0..step % 7).map(|n| (step + n) * 5 % 4));
-            lines.drain(..gone.min(lines.len()));
-            let kept = start.saturating_sub(gone);
-            matches.keep(gone..start);
-            lines.iter().enumerate().skip(kept).for_each(|(line, count)| matches.push(line, *count));
-            let wanted: Vec<_> = lines.iter().enumerate().flat_map(|(line, count)| (0..*count).map(move |n| (line, n))).collect();
+            let moved = lines.len() - (step % 3).min(lines.len());
+            lines.truncate(moved);
+            matches.keep(0..start + moved as u64);
+            for count in (0..step % 7).map(|n| (step + n) * 5 % 4) {
+                matches.push(start + lines.len() as u64, count);
+                lines.push(count);
+            }
+            let gone = if step % 17 == 16 { moved + 1 } else { (step % 5).min(moved) }.min(lines.len());
+            let lost: usize = lines.drain(..gone).sum();
+            start += gone as u64;
+            assert_eq!(matches.keep(start..u64::MAX), lost);
+            let wanted: Vec<_> = (start..).zip(&lines).flat_map(|(line, count)| (0..*count).map(move |n| (line, n))).collect();
             assert_eq!(matches.len(), wanted.len());
             assert_eq!((0..wanted.len()).filter_map(|n| matches.get(n)).collect::<Vec<_>>(), wanted);
             assert_eq!(matches.get(wanted.len()), None);
         }
+    }
+
+    #[test]
+    fn a_search_reads_only_lines_that_did_not_move() {
+        let find = || Some(Regex::new("x").unwrap());
+        let mut finder = Finder { text: find(), valid: Some(4), ..Finder::default() };
+        // A late line moves the lines from 2 on while the job runs. The others keep their matches.
+        finder.forget(2);
+        finder.take(0, vec![1, 0, 5, 5]);
+        assert_eq!((finder.matches.len(), finder.done, finder.valid), (1, 2, None));
+        finder.valid = Some(4);
+        finder.take(2, vec![0, 2]);
+        assert_eq!((finder.matches.get(1), finder.done), (Some((3, 0)), 4));
+        // Another text during a job.
+        finder.valid = Some(5);
+        finder.set(find());
+        finder.take(4, vec![9]);
+        assert_eq!((finder.matches.len(), finder.done, finder.valid), (0, 0, None));
+        // All lines of the job changed.
+        finder.valid = Some(9);
+        finder.forget(3);
+        finder.take(4, vec![9; 5]);
+        assert_eq!((finder.matches.len(), finder.done), (0, 0));
+    }
+
+    #[test]
+    fn plain_text_has_no_colours() {
+        let line = |source, text: &str| Line { time: "2026-01-01T00:00:00Z".parse().unwrap(), source, text: text.into() };
+        let lines = vec![line(0, "a \u{1b}[31mred"), line(1, "b")];
+        let mut plain = Plain { lines, sources: vec!["p".into(), "q".into()], timestamps: false };
+        assert_eq!(plain.text(), "[p] a red\n[q] b\n");
+        plain.sources.clear();
+        plain.timestamps = true;
+        assert!(plain.text().lines().all(|l| l.starts_with("202") && !l.contains('[')));
     }
 
     #[test]

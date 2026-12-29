@@ -8,6 +8,7 @@ pub mod format;
 pub mod items;
 pub mod json;
 pub mod kinds;
+pub mod log;
 pub mod metrics;
 pub mod model;
 pub mod overview;

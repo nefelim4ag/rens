@@ -401,7 +401,7 @@ impl Shell {
         let this = cx.entity().downgrade();
         let button = Button::new("add").primary().size(px(56.)).rounded(px(28.)).accessibility_label("Add").child(ui::material("add", 24.));
         let menu = button.dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-            let item = |icon: &'static str, title: &'static str, act: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
+            let item = |icon: &'static str, title: &'static str, act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
                 let this = this.clone();
                 ui::menu_item(icon, title).on_click(move |_, window, cx| _ = this.update(cx, |shell, cx| act(shell, window, cx)))
             };

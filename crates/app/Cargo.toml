@@ -39,3 +39,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3.7"
+
+[lints]
+workspace = true

@@ -31,3 +31,6 @@ nix = { version = "0.31", default-features = false, features = ["user", "fs", "p
 [dev-dependencies]
 # The version that kube has.
 tokio-tungstenite = "0.30"
+
+[lints]
+workspace = true

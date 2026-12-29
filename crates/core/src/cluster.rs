@@ -25,13 +25,13 @@ use crate::state::ClusterSettings;
 use crate::{Error, Result};
 
 /// Network work runs here, away from the thread that draws.
+#[expect(clippy::expect_used, reason = "without threads or sockets at start-up nothing in the app can work")]
 pub static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("rens-net")
         .enable_all()
         .build()
-        // Without threads or sockets at start-up nothing in the app can work.
         .expect("the system refused to start threads")
 });
 

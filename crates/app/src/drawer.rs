@@ -75,7 +75,7 @@ impl Seen {
     fn update(&mut self, uid: &str, now: Option<String>, text: &str) -> bool {
         let is_other = self.uid != uid;
         if is_other {
-            self.uid = uid.to_owned();
+            uid.clone_into(&mut self.uid);
             self.sent = None;
         }
         let old = self.question.take();
@@ -97,11 +97,11 @@ impl Seen {
     }
 
     /// The answer to a save that started from `seen`.
-    fn done(&mut self, seen: &Option<String>, is_saved: bool) {
+    fn done(&mut self, seen: Option<&str>, is_saved: bool) {
         // With a question the cluster has a later value already.
         if let Some((sent, _)) = self.sent.take()
             && is_saved
-            && self.saved == *seen
+            && self.saved.as_deref() == seen
             && self.question.is_none()
         {
             self.saved = Some(sent);
@@ -432,7 +432,7 @@ impl Drawer {
                 this.saving = false;
                 for (key, seen, _) in &values {
                     if let Some(field) = this.fields.get_mut(key) {
-                        field.value.done(seen, result.is_ok());
+                        field.value.done(seen.as_deref(), result.is_ok());
                     }
                 }
                 let note = match result {
@@ -1242,10 +1242,12 @@ mod tests {
         (value.saved.as_deref(), value.question.as_ref().map(|q| (q.now.as_deref(), q.is_new_object)))
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the tests compare it with an option")]
     fn some(text: &str) -> Option<String> {
         Some(text.to_owned())
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the tests compare it with an option")]
     fn sent(text: &str) -> Option<(String, bool)> {
         Some((text.to_owned(), false))
     }
@@ -1352,14 +1354,14 @@ mod tests {
         // The watcher brings the saved value before the answer, while the user types more.
         value.sent = sent("mine");
         assert!(value.update("1", some("mine"), "mine more"));
-        value.done(&some("b"), true);
+        value.done(Some("b"), true);
         assert_eq!(seen(&value), (Some("mine"), None));
         // After an error the text is still a change.
         value.sent = sent("more");
-        value.done(&some("mine"), false);
+        value.done(Some("mine"), false);
         assert_eq!(seen(&value), (Some("mine"), None));
         value.sent = sent("more");
-        value.done(&some("mine"), true);
+        value.done(Some("mine"), true);
         assert_eq!(seen(&value), (Some("more"), None));
     }
 
@@ -1401,7 +1403,7 @@ mod tests {
                         is_deleted = true;
                     }
                     "answer" => {
-                        value.done(&some("a"), true);
+                        value.done(Some("a"), true);
                         is_waiting = false;
                     }
                     _ => {

@@ -235,7 +235,9 @@ impl Terminal {
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
-        if let Some(text) = self.term.lock().selection_to_string().filter(|t| !t.is_empty()) {
+        // The emulator must not wait for the clipboard.
+        let text = self.term.lock().selection_to_string().filter(|t| !t.is_empty());
+        if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -272,11 +274,12 @@ impl Terminal {
                     selection.update(CellPoint::new(term.bottommost_line(), term.last_column()), Side::Right);
                     term.selection = Some(selection);
                 }
-                _ => match key_bytes(key, *self.term.lock().mode()) {
-                    Some(bytes) => self.send(bytes),
+                _ => {
+                    let mode = *self.term.lock().mode();
                     // Another part of the app can know this shortcut.
-                    None => return,
-                },
+                    let Some(bytes) = key_bytes(key, mode) else { return };
+                    self.send(bytes);
+                }
             }
             cx.stop_propagation();
             cx.notify();

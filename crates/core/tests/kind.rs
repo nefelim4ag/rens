@@ -1,5 +1,6 @@
 //! Checks against a real API server. They use only the context `kind-rens-test` of a kubeconfig of their own:
 //! `cargo test -p rens-core --test kind -- --ignored`
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "`clippy.toml` frees only the functions with `#[test]`")]
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,14 +58,14 @@ fn connects_and_lists_every_kind() {
         // `fixtures.yaml` makes one object of each kind, so an empty list means that a kind is broken.
         let empty: Vec<_> = counts.iter().filter(|(_, rows)| rows.is_empty()).map(|(kind, _)| &kind.api.kind).collect();
         assert!(empty.is_empty(), "apply tests/fixtures.yaml, no rows for {empty:?}");
-        let panels = counts.iter().flat_map(|(kind, rows)| rows.first().map(|row| (kind, row))).map(|(kind, row)| {
+        let panels = counts.iter().filter_map(|(kind, rows)| rows.first().map(|row| (kind, row))).map(|(kind, row)| {
             let namespace = row.namespace.as_deref().map(Into::into);
             let mut open = watch::object(cluster.client.clone(), kind.api.clone(), namespace, row.name.to_string());
             async move {
                 let object = soon(open.updates.next()).await.unwrap().unwrap().unwrap();
                 let details = rens_core::details::of(&object);
                 // The common part shows the name. A kind with a panel of its own shows more than an unknown kind.
-                let mut unknown = object.clone();
+                let mut unknown = object;
                 unknown["kind"] = "NoSuchKind".into();
                 (kind.api.kind.clone(), details.len() > rens_core::details::of(&unknown).len())
             }

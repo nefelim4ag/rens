@@ -40,7 +40,7 @@ impl Icons {
         }
         self.images.insert(url.to_owned(), None);
         // Freelens also shows the icon of Helm in place of a drawing.
-        if !(url.starts_with("https://") || url.starts_with("http://")) || url.ends_with(".svg") {
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.to_ascii_lowercase().ends_with(".svg") {
             return None;
         }
         let (net, places, size, url) = (store(cx).read(cx).net(cx), self.places.clone(), self.size, url.to_owned());

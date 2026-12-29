@@ -149,7 +149,8 @@ pub struct Reader<T: Item> {
 impl<T: Item> Reader<T> {
     pub async fn next(&mut self) -> Update<T> {
         loop {
-            if let Some(update) = lock(&self.queue.updates).pop_front() {
+            let next = lock(&self.queue.updates).pop_front();
+            if let Some(update) = next {
                 return update;
             }
             self.queue.news.notified().await;

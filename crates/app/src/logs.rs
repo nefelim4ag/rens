@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn a_search_reads_only_lines_that_did_not_move() {
-        let find = || Some(Regex::new("x").unwrap());
+        let find = || Some(Regex::new("x+").unwrap());
         let mut finder = Finder { text: find(), valid: Some(4), ..Finder::default() };
         // A late line moves the lines from 2 on while the job runs. The others keep their matches.
         finder.forget(2);
@@ -1009,7 +1009,7 @@ mod tests {
         let theme = rens_core::theme::ThemeSource::parse(rens_core::theme::BUILT_IN[0]).unwrap().resolve(rens_core::theme::Variant::Dark, None).unwrap();
         let palette = theme.terminal.map(crate::theme::hsla);
         let plain = TextRun { len: 0, font: font(FONT), color: white(), background_color: None, underline: None, strikethrough: None };
-        let found: Vec<_> = Regex::new("d x").unwrap().find_iter(&line.text).map(|m| m.range()).collect();
+        let found: Vec<_> = Regex::new("d +x").unwrap().find_iter(&line.text).map(|m| m.range()).collect();
         let runs = line.runs(&found, Some(0), &plain, &palette);
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), line.text.len());
         assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), [2, 3, 1, 1, 1, 2]);

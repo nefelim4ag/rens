@@ -1,5 +1,6 @@
 //! Tests that change a cluster. They refuse every context except `kind-rens-test`:
 //! `cargo test -p rens-core --test changes -- --ignored`
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "`clippy.toml` frees only the functions with `#[test]`")]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

@@ -257,7 +257,8 @@ fn is_one_choice(place: &[String], first: Option<&Value>, now: &Value, current: 
     let is_item_of = |lists: &[&str]| place.iter().rev().nth(1).is_some_and(|list| lists.contains(&list.as_str()));
     // Labels, annotations and data have independent keys, also when both people add the first one.
     let is_texts = |v: &Value| v.as_object().is_some_and(|v| v.values().all(Value::is_string));
-    let is_new = first.is_none() && !now.is_array() && !(is_texts(now) && is_texts(current));
+    let are_texts = [now, current].into_iter().all(is_texts);
+    let is_new = first.is_none() && !now.is_array() && !are_texts;
     place.last().is_some_and(|last| CHOICES.contains(&last.as_str())) || is_item_of(&["env", "volumes"]) || is_new || first.is_none() && is_item_of(LISTS)
 }
 

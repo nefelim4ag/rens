@@ -225,7 +225,7 @@ struct Named {
     api_version: String,
     kind: String,
     metadata: Meta,
-    items: Option<Vec<Named>>,
+    items: Option<Vec<Self>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -409,7 +409,7 @@ pub struct Change {
 const OUTPUT: u64 = 16 << 20;
 
 /// How long a change may take before Rens stops to wait. Helm itself waits five minutes for each step.
-const CHANGE_TIME: Duration = Duration::from_secs(30 * 60);
+const CHANGE_TIME: Duration = Duration::from_mins(30);
 
 /// The `helm` program with the kubeconfig of one cluster.
 #[derive(Clone)]

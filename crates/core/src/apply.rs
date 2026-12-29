@@ -138,7 +138,7 @@ impl Wanted {
         if !removed.is_empty()
             && let Ok(new) = self.post(&self.with_other_name(), true).await
         {
-            removed.drain(..).for_each(|place| settle(&mut after, &new, &place));
+            std::mem::take(&mut removed).iter().for_each(|place| settle(&mut after, &new, place));
         }
         let removed = removed.iter().map(|place| place.iter().map(|key| name_of(key)).collect::<Vec<_>>().join(".")).collect();
         Ok(Plan { taken, removed, before, after, unknown: None })

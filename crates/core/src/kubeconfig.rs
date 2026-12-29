@@ -192,7 +192,7 @@ users:
         let source = PathBuf::from(std::env::join_paths([&one, &dir.0.join("none"), &two]).unwrap());
         let found: Vec<_> = scan(&source).unwrap().into_iter().map(|e| (e.context, e.server, e.path)).collect();
         // The whole one is the same cluster as in a scan of its own file.
-        assert_eq!(found, [("split".into(), "https://c".into(), source.clone()), ("whole".into(), "https://own".to_owned(), one.clone())]);
+        assert_eq!(found, [("split".into(), "https://c".into(), source.clone()), ("whole".into(), "https://own".to_owned(), one)]);
         let all = read(&source).unwrap();
         // A relative path starts at the folder of its own file.
         let ca = all.clusters.iter().find(|c| c.name == "c").and_then(|c| c.cluster.as_ref()?.certificate_authority.clone()).unwrap();

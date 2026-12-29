@@ -121,7 +121,6 @@ mod tests {
                 cx.update_window(window.into(), |_, window, cx| {
                     window.render_frame(cx);
                     match step {
-                        0 => window.click("namespaces", cx),
                         1 => window.input(text, cx),
                         _ => window.click("namespaces", cx),
                     }

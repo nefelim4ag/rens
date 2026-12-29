@@ -315,7 +315,7 @@ fn new_object(target: &Target, mut body: Value) -> Value {
 /// The namespace and the name of all objects of a kind. `fallback` is for a user who may not read the whole cluster.
 pub async fn names(client: &Client, resource: &ApiResource, fallback: &[String]) -> Result<Vec<(Option<String>, String)>> {
     let list = async |namespace: Option<&str>| timed(api(client, resource, namespace).list_metadata(&Default::default())).await;
-    let mut found = match list(None).await {
+    let found = match list(None).await {
         Ok(all) => all.items,
         Err(error) if fallback.is_empty() => return Err(error),
         Err(_) => {
@@ -326,7 +326,7 @@ pub async fn names(client: &Client, resource: &ApiResource, fallback: &[String])
             all
         }
     };
-    let mut names: Vec<_> = found.drain(..).filter_map(|o| Some((o.metadata.namespace, o.metadata.name?))).collect();
+    let mut names: Vec<_> = found.into_iter().filter_map(|o| Some((o.metadata.namespace, o.metadata.name?))).collect();
     names.sort_by(|a, b| crate::model::natural(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
     Ok(names)
 }

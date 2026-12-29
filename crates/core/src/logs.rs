@@ -320,6 +320,7 @@ mod tests {
         assert_eq!(default_container(&pod, &[]), None);
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "a part of a stream is a result")]
     fn log_line(i: usize) -> kube::Result<String> {
         Ok(format!("2026-01-01T00:00:{:02}.{:03}Z line {i}\n", i / 1000, i % 1000))
     }

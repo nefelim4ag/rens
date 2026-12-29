@@ -28,3 +28,67 @@ lto = "thin"
 codegen-units = 4
 panic = "abort"
 strip = "symbols"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# With `panic = "abort"` one of these ends the app. Tests are free, see `clippy.toml`.
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+# The crates have no users outside of this workspace, so nobody reads such parts of the documents.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+missing_const_for_fn = "allow"
+derive_partial_eq_without_eq = "allow"
+implicit_hasher = "allow"
+redundant_pub_crate = "allow"
+# GPUI gives `&mut Window` and `&mut Context` to each function, and its entities stay on one thread.
+future_not_send = "allow"
+needless_pass_by_ref_mut = "allow"
+unused_self = "allow"
+wildcard_imports = "allow"
+# A field such as `_task` holds its value only until the drop.
+used_underscore_binding = "allow"
+# Numbers become pixels, parts of a chart and ages. The places where a wrong number does harm use `try_from`.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+suboptimal_flops = "allow"
+unreadable_literal = "allow"
+# Style where the shorter or the more even code is easier to read.
+assert_is_empty = "allow"
+default_trait_access = "allow"
+format_collect = "allow"
+format_push_string = "allow"
+ignored_unit_patterns = "allow"
+items_after_statements = "allow"
+iter_on_single_items = "allow"
+many_single_char_names = "allow"
+map_unwrap_or = "allow"
+needless_for_each = "allow"
+needless_pass_by_value = "allow"
+option_if_let_else = "allow"
+redundant_closure_for_method_calls = "allow"
+similar_names = "allow"
+single_match_else = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+useless_let_if_seq = "allow"
+# Wrong too often: a list that a closure would borrow twice, a search that always ends, a cheap call as the other value,
+# a float that is compared with its own copy, a lock that two steps share on purpose, a long text that a test must not print.
+float_cmp = "allow"
+manual_assert_eq = "allow"
+maybe_infinite_iter = "allow"
+needless_collect = "allow"
+or_fun_call = "allow"
+significant_drop_tightening = "allow"

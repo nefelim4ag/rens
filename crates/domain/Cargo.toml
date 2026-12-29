@@ -14,3 +14,6 @@ serde-saphyr = "2.2"
 jsonpath-rust = "1"
 jiff = "0.2"
 sha2 = "0.11"
+
+[lints]
+workspace = true

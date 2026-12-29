@@ -47,7 +47,7 @@ fn rows(count: usize, generation: usize) -> Vec<Arc<Row>> {
                     Cell::Text(name),
                     link("Namespace".into(), namespace),
                     Cell::Bricks(
-                        (0..1 + i % 3)
+                        (0..=(i % 3))
                             .map(|_| Brick { tone: if bad { Tone::Warning } else { Tone::Ok }, filled: !bad, tip: "".into() })
                             .collect(),
                     ),

@@ -345,7 +345,7 @@ impl ClusterOverview {
         let error = self.facts.error.clone();
         let body = if !self.issues_loaded {
             div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
-        } else if let (0, None) = (count, &error) {
+        } else if count == 0 && error.is_none() {
             div()
                 .size_full()
                 .flex()

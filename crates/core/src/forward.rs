@@ -359,7 +359,7 @@ mod tests {
             if text == "end" {
                 // The client has already said that it sends no more.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                socket.send(Message::binary([b"\0".as_slice(), &[b'x'; 300_000]].concat())).await.unwrap();
+                socket.send(Message::binary([b"\0".as_slice(), &vec![b'x'; 300_000]].concat())).await.unwrap();
                 socket.close(None).await.unwrap();
                 return;
             }

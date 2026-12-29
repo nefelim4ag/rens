@@ -9,6 +9,7 @@ macro_rules! secondary {
 compile_error!("Choose one engine: use `--no-default-features` with `engine-fast`.");
 
 mod act;
+#[allow(clippy::print_stdout, clippy::print_stderr, reason = "the benchmark prints its result")]
 mod bench;
 mod cards;
 mod chart;

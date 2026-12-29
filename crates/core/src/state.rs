@@ -495,7 +495,7 @@ impl State {
     pub fn keep_token(&mut self, cluster: &str, token: &Token, id: &str) {
         let service = self.clusters.iter_mut().find(|c| c.id == cluster).and_then(|c| c.preferences.prometheus.as_mut());
         if let Some(service) = service.filter(|s| s.bearer_token == *token) {
-            service.bearer_token_id = id.to_owned();
+            id.clone_into(&mut service.bearer_token_id);
         }
     }
 

@@ -334,7 +334,7 @@ impl Store {
         themes_beside(&self.path)
     }
 
-    /// Keep pasted kubeconfigs next to the selected state file, including when RENS_STATE points to an existing profile.
+    /// Keep pasted kubeconfigs next to the selected state file, including when `RENS_STATE` points to an existing profile.
     pub fn kubeconfig_folder(&self) -> PathBuf {
         self.path.with_file_name("kubeconfigs")
     }

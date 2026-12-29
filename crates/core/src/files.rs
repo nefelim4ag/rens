@@ -100,7 +100,12 @@ pub mod tests {
         assert!(first.is_some());
         assert!(lock(&path).unwrap_err().to_string().contains("already open"));
         drop(first);
-        assert!(lock(&path).unwrap().is_some());
+        // Another test can start a program at this moment. That program has a copy of the open file until it runs, and the copy keeps the lock.
+        let free = (0..100).any(|_| lock(&path).is_ok_and(|file| file.is_some()) || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            false
+        });
+        assert!(free);
         // A place without locks does not stop the app.
         assert!(lock(&dir.0).unwrap().is_none());
     }

@@ -224,6 +224,9 @@ impl Dock {
             let drain = items.iter_mut().filter(|i| i.action == menu::Action::Drain);
             drain.for_each(|i| (i.icon, i.title, i.action) = ("stop", "Stop draining", menu::Action::StopDrain));
         }
+        if let Some(link) = &self.link {
+            items.iter_mut().for_each(|item| item.denied = link.cluster.is_denied(&item.action, object));
+        }
         items
     }
 

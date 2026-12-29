@@ -141,6 +141,8 @@ pub struct Drawer {
     usages: Usages,
     usages_asked: Option<Instant>,
     _usages: Task<()>,
+    /// The question that waits for its answer.
+    _rights: Option<Task<()>>,
     note: Option<SharedString>,
     scroll: ScrollHandle,
     _watch: Task<()>,
@@ -203,12 +205,34 @@ impl Drawer {
             usages: Usages::new(),
             usages_asked: None,
             _usages: Task::ready(()),
+            _rights: None,
             note: Some("Loading ...".into()),
             scroll: ScrollHandle::new(),
             _watch,
             _forwards,
             _store,
         }
+    }
+
+    /// The buttons at the top need to know what the user may do.
+    fn ask_rights(&mut self, cx: &mut Context<Self>) {
+        // An object that changes often must not start its question again and again.
+        if self._rights.is_some() {
+            return;
+        }
+        let Some(cluster) = self.dock.read(cx).link.as_ref().map(|link| link.cluster.clone()) else { return };
+        let object = (*self.object).clone();
+        let work = ask(async move { Ok(cluster.ask_rights(&object).await) });
+        self._rights = Some(cx.spawn(async move |this, cx| {
+            let is_new = work.await.unwrap_or_default();
+            // The panel can be closed before the answer comes.
+            _ = this.update(cx, |this, cx| {
+                this._rights = None;
+                if is_new {
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn show(&mut self, update: Result<Option<Value>, String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,6 +257,7 @@ impl Drawer {
                 self.follow_related(cx);
                 self.follow_metrics(cx);
                 self.find_sources(cx);
+                self.ask_rights(cx);
             }
             // The last known state stays on the screen.
             Ok(None) => {
@@ -853,6 +878,10 @@ impl Drawer {
         let mut out = Vec::new();
         for item in self.dock.read(cx).items(&self.object) {
             let id = SharedString::from(format!("act-{}", item.title));
+            if item.denied {
+                out.push(action(id, item.icon, crate::act::denied(item.title)).cursor_default().opacity(0.4).into_any_element());
+                continue;
+            }
             if item.containers.len() < 2 {
                 out.push(action(id, item.icon, item.title).on_click(act(item.action)).test_support().into_any_element());
                 continue;
@@ -1058,9 +1087,11 @@ pub fn title_bar(title: impl Into<SharedString>, cx: &App) -> Div {
 }
 
 /// An action as an icon in the head of the panel. The caller adds the click.
-pub fn action(id: impl Into<ElementId>, icon: &'static str, title: &'static str) -> Stateful<Div> {
-    let tip = move |window: &mut Window, cx: &mut App| gpui_kit::component::tooltip::Tooltip::new(title).build(window, cx);
-    div().id(id).cursor_pointer().role(Role::Button).aria_label(title).child(ui::glyph(icon, ui::ICON)).tooltip(tip)
+pub fn action(id: impl Into<ElementId>, icon: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
+    let title = title.into();
+    let label = title.clone();
+    let tip = move |window: &mut Window, cx: &mut App| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx);
+    div().id(id).cursor_pointer().role(Role::Button).aria_label(label).child(ui::glyph(icon, ui::ICON)).tooltip(tip)
 }
 
 /// The panel with its head: the title, the actions and the button that closes it. A note stays over the content.

@@ -43,6 +43,10 @@ pub fn popup(dock: &Entity<Dock>, object: Value, window: &mut Window, cx: &mut A
         // The cluster can be disconnected while the menu opens.
         let items = dock.upgrade().map(|dock| dock.read(cx).items(&object)).unwrap_or_default();
         for item in items {
+            if item.denied {
+                menu = menu.item(ui::menu_item(item.icon, denied(item.title)).disabled(true));
+                continue;
+            }
             if item.containers.len() < 2 {
                 menu = menu.item(ui::menu_item(item.icon, item.title).on_click(act(&dock, &object, item.action)));
                 continue;
@@ -57,6 +61,11 @@ pub fn popup(dock: &Entity<Dock>, object: Value, window: &mut Window, cx: &mut A
         }
         menu
     })
+}
+
+/// The text of an action that the role of the user does not allow.
+pub fn denied(title: &str) -> String {
+    format!("{title} (not allowed by your role)")
 }
 
 /// Asks for a place, and writes a file there that only the user can read.

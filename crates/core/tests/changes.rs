@@ -15,7 +15,7 @@ use rens_core::edit;
 use rens_core::helm::{self, Change, Helm, NewRepository, Release};
 use rens_core::logs::{self, Source};
 use rens_core::shell_env::Env;
-use rens_core::menu::Debug;
+use rens_core::menu::{Action, Debug};
 use rens_core::state::{ClusterSettings, Preferences};
 use rens_core::watch::{self, Items, Query};
 use rens_core::Error;
@@ -105,6 +105,47 @@ fn a_deployment_from_apply_to_delete() {
         deployment.delete(Delete::Normal).await.unwrap();
         until("delete", &deployment, Value::is_null).await;
         assert!(deployment.delete(Delete::Normal).await.is_err());
+    });
+}
+
+/// It needs only an API server, without nodes.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn the_menu_knows_the_role() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let (name, rbac) = (unique_name("live"), "rbac.authorization.k8s.io");
+        let map = target(&cluster, "", "ConfigMap", Some("demo"), &name);
+        map.create(json!({})).await.unwrap();
+        let role = target(&cluster, rbac, "Role", Some("demo"), &name);
+        role.create(json!({"rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list", "patch"]}]})).await.unwrap();
+        let binding = target(&cluster, rbac, "RoleBinding", Some("demo"), &name);
+        let who = json!([{"kind": "User", "name": name, "apiGroup": rbac}]);
+        binding.create(json!({"roleRef": {"apiGroup": rbac, "kind": "Role", "name": name}, "subjects": who})).await.unwrap();
+
+        // The same cluster for a user with this role.
+        let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
+        config.auth_info.impersonate = Some(name.clone());
+        let mut limited = cluster.refresh(&ClusterSettings::default()).await.unwrap();
+        limited.client = kube::Client::try_from(config).unwrap();
+        let object = map.get().await.unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            // The server needs a moment to see the new role.
+            limited.ask_rights(&object).await;
+            ready = limited.is_denied(&Action::Delete(Delete::Normal), &object) && !limited.is_denied(&Action::Edit, &object);
+            if ready {
+                break;
+            }
+            limited.forget_rights();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready && !limited.ask_rights(&object).await);
+        cluster.ask_rights(&object).await;
+        assert!(!cluster.is_denied(&Action::Delete(Delete::Normal), &object));
+        for target in [map, role, binding] {
+            target.delete(Delete::Normal).await.unwrap();
+        }
     });
 }
 

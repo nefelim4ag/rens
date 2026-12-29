@@ -401,7 +401,13 @@ impl ClusterPane {
 
     /// The menu depends on the state of the object, so the object is read first.
     pub(super) fn ask_menu(&mut self, target: Target, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let work = ask(async move { target.get().await });
+        let Status::Ready(cluster) = &self.status else { return };
+        let cluster = cluster.clone();
+        let work = ask(async move {
+            let object = target.get().await?;
+            cluster.ask_rights(&object).await;
+            Ok(object)
+        });
         self._menu = cx.spawn_in(window, async move |this, cx| {
             let object = work.await;
             // The cluster can be disconnected before the answer comes.

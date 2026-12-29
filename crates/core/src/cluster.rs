@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use k8s_openapi::api::authorization::v1::{
-    ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec, SelfSubjectRulesReview, SelfSubjectRulesReviewSpec,
+    ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec, SelfSubjectRulesReview, SelfSubjectRulesReviewSpec, SubjectAccessReviewStatus,
 };
 use k8s_openapi::api::core::v1::Namespace;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
@@ -18,6 +18,7 @@ use kube::{Api, Client, ResourceExt};
 
 use crate::connection::Connection;
 use crate::kinds::{KINDS, Kind, Menu};
+use crate::rights::Rights;
 use crate::shared::Watches;
 use crate::shell_env::Env;
 use crate::state::ClusterSettings;
@@ -50,6 +51,9 @@ pub struct Cluster {
     pub custom: Vec<CustomResource>,
     pub connection: Connection,
     pub watches: Watches,
+    /// `false` when the user does not want such questions.
+    pub(crate) asks_rights: bool,
+    pub(crate) rights: Arc<Rights>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,7 +111,7 @@ async fn load(client: Client, connection: Connection, watches: Watches, version:
     };
     let crds = crds.map(|list| list.iter().map(ResourceExt::name_any).collect()).unwrap_or_default();
     let (kinds, custom) = visible(&discovery, &rules, &crds);
-    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection, watches })
+    Ok(Cluster { client, version, admin, namespaces, namespaces_are_fixed, kinds, custom, connection, watches, asks_rights: !settings.preferences.skip_namespace_authorization_check, rights: Arc::default() })
 }
 
 /// `None` when the user may not read this, and without `strict` after each error.
@@ -147,12 +151,16 @@ async fn may_create_all(client: &Client, strict: bool) -> Result<bool> {
 
 /// Asks the API server whether the user has this right.
 pub(crate) async fn allowed(client: &Client, right: ResourceAttributes) -> Result<bool> {
+    Ok(review(client, right).await?.is_some_and(|s| s.allowed))
+}
+
+pub(crate) async fn review(client: &Client, right: ResourceAttributes) -> Result<Option<SubjectAccessReviewStatus>> {
     let review = SelfSubjectAccessReview {
         spec: SelfSubjectAccessReviewSpec { resource_attributes: Some(right), ..Default::default() },
         ..Default::default()
     };
     let answer = timed(Api::<SelfSubjectAccessReview>::all(client.clone()).create(&PostParams::default(), &review)).await?;
-    Ok(answer.status.is_some_and(|s| s.allowed))
+    Ok(answer.status)
 }
 
 /// What the user may list, as the API server reports it.

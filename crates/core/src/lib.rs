@@ -17,6 +17,7 @@ pub mod logs;
 pub mod menu;
 pub mod programs;
 pub mod prometheus;
+pub mod rights;
 pub mod shared;
 pub mod shell_env;
 pub mod state;

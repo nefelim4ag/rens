@@ -19,6 +19,7 @@ use rens_core::apply::{Plan, Wanted};
 use rens_core::cluster::Cluster;
 use rens_core::edit::{self, Save};
 use rens_core::json::Json;
+use rens_core::menu;
 use rens_core::Error;
 use serde_json::Value;
 
@@ -52,9 +53,12 @@ struct Loaded {
     target: Target,
     /// The object as the cluster has it, with its managed fields.
     object: Value,
+    /// The role of the user does not allow a change.
+    is_read_only: bool,
 }
 
 pub struct EditView {
+    cluster: Option<Arc<Cluster>>,
     editor: Entity<EditorState>,
     dock: WeakEntity<Dock>,
     /// `None` for new objects, and while an object loads.
@@ -95,29 +99,36 @@ impl EditView {
         Self::new(dock, true, window, cx)
     }
 
-    pub fn edit(dock: WeakEntity<Dock>, target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this = Self::new(dock, false, window, cx);
+    pub fn edit(dock: WeakEntity<Dock>, cluster: Option<Arc<Cluster>>, target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self { cluster, ..Self::new(dock, false, window, cx) };
         this.load(target, window, cx);
         this
     }
 
     fn new(dock: WeakEntity<Dock>, creates: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| ui::yaml_editor(window, cx));
-        Self { editor, dock, loaded: None, creates, kept: String::new(), sorted: false, managed: false, busy: false, error: None, conflict: None, _work: Task::ready(()) }
+        Self { cluster: None, editor, dock, loaded: None, creates, kept: String::new(), sorted: false, managed: false, busy: false, error: None, conflict: None, _work: Task::ready(()) }
     }
 
     /// Reads the object once. A later change in the cluster does not touch the text of the user.
     fn load(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
-        let work = ask(target.for_edit());
+        let cluster = self.cluster.clone();
+        let work = ask(async move {
+            let (target, object) = target.for_edit().await?;
+            let Some(cluster) = cluster else { return Ok((target, object, false)) };
+            cluster.ask_rights(&object).await;
+            let is_read_only = cluster.is_denied(&menu::Action::Edit, &object);
+            Ok((target, object, is_read_only))
+        });
         self._work = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             // The tab can be closed before the answer comes.
             _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok((target, object)) => {
-                        this.loaded = Some(Loaded { target, object });
+                    Ok((target, object, is_read_only)) => {
+                        this.loaded = Some(Loaded { target, object, is_read_only });
                         this.error = None;
                         this.show(window, cx);
                     }
@@ -543,7 +554,8 @@ fn ordered_as(value: Value, model: &Value) -> Value {
 impl Render for EditView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let ready = !self.busy && (self.creates || self.loaded.is_some());
+        let is_read_only = self.loaded.as_ref().is_some_and(|loaded| loaded.is_read_only);
+        let ready = !self.busy && !is_read_only && (self.creates || self.loaded.is_some());
         let badge = |name: &'static str, value: String| {
             div().flex().items_center().gap(px(8.)).child(name).child(div().px(px(6.)).py(px(2.)).rounded(px(3.)).bg(p.dock_badge_background).child(value))
         };
@@ -581,6 +593,7 @@ impl Render for EditView {
                     .py(px(8.))
                     .bg(p.dock_info_background)
                     .child(div().flex_1().min_w_0().overflow_hidden().child(info))
+                    .when(is_read_only, |el| el.child(div().flex_none().text_color(p.text_color_secondary).child("Read-only")))
                     .when(waiting, |el| el.child(div().text_color(p.text_color_secondary).child("Applying...")))
                     .child(Button::new("edit-cancel").ghost().compact().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Cancelled))))
                     .child(Button::new("edit-preview").ghost().compact().disabled(!ready).label("Preview").on_click(cx.listener(|this, _, window, cx| this.preview(window, cx))))
@@ -622,8 +635,8 @@ pub fn open(dock: &mut Dock, target: Target, window: &mut Window, cx: &mut Conte
     let key = key(&target);
     if !dock.show(&key, cx) {
         let title = format!("{}: {}", target.api.kind, target.name);
-        let weak = cx.entity().downgrade();
-        let view = cx.new(|cx| EditView::edit(weak, target, window, cx));
+        let (weak, cluster) = (cx.entity().downgrade(), dock.link.as_ref().map(|link| link.cluster.clone()));
+        let view = cx.new(|cx| EditView::edit(weak, cluster, target, window, cx));
         dock.open_view(Some(key), title, "edit", view, window, cx);
     }
 }

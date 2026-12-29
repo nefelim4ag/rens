@@ -79,6 +79,8 @@ pub struct Dock {
     /// The menu of a tab was opened.
     tab_menu: bool,
     focus: FocusHandle,
+    /// Asks what the user may remove. Another click starts it again.
+    pub _removal: Task<()>,
 }
 
 pub fn drain_title(node: &str) -> String {
@@ -151,6 +153,7 @@ impl Dock {
             height: if height < 100. { HEIGHT } else { height },
             focused: 0,
             focus: cx.focus_handle(),
+            _removal: Task::ready(()),
         }
     }
 
@@ -217,6 +220,11 @@ impl Dock {
         self.tabs.iter().find(|t| t.title == title && t.note.is_none()).map(|t| t.id)
     }
 
+    /// Whether the role of the user does not allow a change of this object.
+    pub fn is_read_only(&self, object: &Value) -> bool {
+        self.link.as_ref().is_some_and(|link| link.cluster.is_denied(&menu::Action::Edit, object))
+    }
+
     /// The menu of an object. A node that is draining here gets another item.
     pub fn items(&self, object: &Value) -> Vec<menu::Item> {
         let mut items = menu::items(object);
@@ -225,7 +233,7 @@ impl Dock {
             drain.for_each(|i| (i.icon, i.title, i.action) = ("stop", "Stop draining", menu::Action::StopDrain));
         }
         if let Some(link) = &self.link {
-            items.iter_mut().for_each(|item| item.denied = link.cluster.is_denied(&item.action, object));
+            link.cluster.deny(&mut items, object);
         }
         items
     }

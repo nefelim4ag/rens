@@ -180,7 +180,11 @@ impl Drawer {
             }
         });
         // The buttons of the ports show which ones are forwarded.
-        let _forwards = cx.observe(&dock, |_, _, cx| cx.notify());
+        let _forwards = cx.observe(&dock, |this, _, cx| {
+            // The cluster can be a new one, and it does not know the answers.
+            this.ask_rights(cx);
+            cx.notify();
+        });
         // The user can choose another range.
         let _store = cx.observe(&store(cx), |this, _, cx| this.follow_metrics(cx));
         Self {
@@ -217,11 +221,11 @@ impl Drawer {
     /// The buttons at the top need to know what the user may do.
     fn ask_rights(&mut self, cx: &mut Context<Self>) {
         // An object that changes often must not start its question again and again.
-        if self._rights.is_some() {
+        if self._rights.is_some() || self.uid.is_empty() {
             return;
         }
         let Some(cluster) = self.dock.read(cx).link.as_ref().map(|link| link.cluster.clone()) else { return };
-        let object = (*self.object).clone();
+        let (object, uid) = ((*self.object).clone(), self.uid.clone());
         let work = ask(async move { Ok(cluster.ask_rights(&object).await) });
         self._rights = Some(cx.spawn(async move |this, cx| {
             let is_new = work.await.unwrap_or_default();
@@ -230,6 +234,10 @@ impl Drawer {
                 this._rights = None;
                 if is_new {
                     cx.notify();
+                }
+                // The panel can have another object now.
+                if this.uid != uid {
+                    this.ask_rights(cx);
                 }
             });
         }));
@@ -623,9 +631,10 @@ impl Drawer {
         for (ix, detail) in list.iter().enumerate() {
             out.push(self.render_detail(detail, format!("{path}/{ix}"), now, cx));
             if last_value == Some(ix) {
-                let changed = !self.saving && !self.uid.is_empty() && !self.changed_fields(cx).is_empty();
+                let is_read_only = self.dock.read(cx).is_read_only(&self.object);
+                let changed = !is_read_only && !self.saving && !self.uid.is_empty() && !self.changed_fields(cx).is_empty();
                 let save = Button::new("save-values").primary().label("Save").disabled(!changed).on_click(cx.listener(|this, _, window, cx| this.save_fields(window, cx)));
-                out.push(div().flex().py(px(8.)).child(save).into_any_element());
+                out.push(div().flex().items_center().gap(px(8.)).py(px(8.)).child(save).when(is_read_only, |el| el.child(read_only(cx))).into_any_element());
             }
         }
         out
@@ -879,7 +888,7 @@ impl Drawer {
         for item in self.dock.read(cx).items(&self.object) {
             let id = SharedString::from(format!("act-{}", item.title));
             if item.denied {
-                out.push(action(id, item.icon, crate::act::denied(item.title)).cursor_default().opacity(0.4).into_any_element());
+                out.push(denied_action(id, item.icon, item.title).into_any_element());
                 continue;
             }
             if item.containers.len() < 2 {
@@ -925,6 +934,9 @@ impl Drawer {
                     }))
                     .test_support(),
             );
+        }
+        if self.dock.read(cx).is_read_only(&self.object) {
+            return table.child(div().flex().justify_end().py(px(12.)).child(read_only(cx))).into_any_element();
         }
         let remove = (!self.marked.is_empty()).then(|| {
             round_button("remove-subjects", "remove", "Remove the selected bindings", p.color_error).on_click(cx.listener(|this, _, window, cx| this.remove_subjects(window, cx))).test_support()
@@ -1087,6 +1099,15 @@ pub fn title_bar(title: impl Into<SharedString>, cx: &App) -> Div {
 }
 
 /// An action as an icon in the head of the panel. The caller adds the click.
+pub fn denied_action(id: impl Into<ElementId>, icon: &'static str, title: &str) -> Stateful<Div> {
+    action(id, icon, crate::act::denied(title)).cursor_default().opacity(0.4)
+}
+
+/// Why the buttons beside this text are off.
+pub fn read_only(cx: &App) -> Div {
+    div().text_color(pal(cx).text_color_secondary).child("Your role does not allow you to change this.")
+}
+
 pub fn action(id: impl Into<ElementId>, icon: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
     let title = title.into();
     let label = title.clone();

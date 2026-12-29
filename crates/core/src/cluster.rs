@@ -238,7 +238,8 @@ impl Cluster {
     /// The cluster as it is now, through the same connection.
     pub async fn refresh(&self, settings: &ClusterSettings) -> Result<Self> {
         let version = timed(self.client.apiserver_version()).await?.git_version;
-        load(self.client.clone(), self.connection.clone(), self.watches.clone(), version, settings, true).await
+        let new = load(self.client.clone(), self.connection.clone(), self.watches.clone(), version, settings, true).await?;
+        Ok(Self { rights: Arc::new(self.rights.renewed()), ..new })
     }
 
     /// The API of an object, when the cluster has it and the user may list it.

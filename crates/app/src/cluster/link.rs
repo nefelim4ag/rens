@@ -298,7 +298,11 @@ impl ClusterPane {
                 let cluster = Arc::new(cluster);
                 _ = this.update(cx, |this, cx| {
                     if let Some(dock) = &this.dock {
-                        dock.update(cx, |dock, _| dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone()));
+                        dock.update(cx, |dock, cx| {
+                            dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone());
+                            // An open panel asks again what the user may do.
+                            cx.notify();
+                        });
                     }
                     this.status = Status::Ready(cluster);
                     this.customs.clear();

@@ -287,7 +287,12 @@ impl ClusterPane {
                         None
                     }
                     Rows::Forwards => forwards::popup(&dock, &row.uid, window, cx),
-                    Rows::Releases => self.releases.get(&row.uid).map(|release| helm::popup(&dock, release, window, cx)),
+                    Rows::Releases => {
+                        if let Some(release) = self.releases.get(&row.uid).cloned() {
+                            self.ask_release_menu(release, *at, window, cx);
+                        }
+                        None
+                    }
                     Rows::Charts => None,
                 };
                 if let Some(menu) = menu {
@@ -397,6 +402,24 @@ impl ClusterPane {
         });
         self.menu = Some((menu, at, closed));
         cx.notify();
+    }
+
+    /// The menu needs to know what the user may do.
+    fn ask_release_menu(&mut self, release: Arc<Release>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Status::Ready(cluster) = &self.status else { return };
+        let (cluster, asked) = (cluster.clone(), release.clone());
+        let work = ask(async move { Ok(cluster.ask_release_rights(&asked).await) });
+        self._menu = cx.spawn_in(window, async move |this, cx| {
+            // Without an answer the server says no later.
+            _ = work.await;
+            // The cluster can be disconnected before the answer comes.
+            _ = this.update_in(cx, |this, window, cx| {
+                if let Some(dock) = &this.dock {
+                    let menu = helm::popup(dock, &release, window, cx);
+                    this.show_menu(menu, at, window, cx);
+                }
+            });
+        });
     }
 
     /// The menu depends on the state of the object, so the object is read first.

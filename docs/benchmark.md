@@ -158,23 +158,24 @@ The memory is the resident memory on Linux, the footprint on macOS and the priva
 
 Linux. "Collect" is a call of `mi_collect(false)` each 10 s.
 
-| Allocator | Start | List open | After 30 s at rest | Time to open the list | CPU time |
-|---|---|---|---|---|---|
-| mimalloc 3.3.2 (crate 0.1.52), before | 12.2 MB | 50.4 MB | 44.1 MB | 606 ms | 1.5 s |
-| mimalloc 3.3.2 with collect | 12.4 MB | 41.0 MB | 37.2 MB | 601 ms | 1.5 s |
-| mimalloc 3.7.3 | 13.1 MB | 62.9 MB | 63.1 MB | 601 ms | 1.5 s |
-| mimalloc 3.7.3 with collect, now | 13.3 MB | 62.2 MB | 30.7 MB | 599 ms | 1.5 s |
+| Allocator | Start | First list open | Fifth list open | After 30 s at rest | Time to open the list | CPU time |
+|---|---|---|---|---|---|---|
+| mimalloc 3.3.2 (crate 0.1.52), before | 12.2 MB | 45.1 MB | 50.4 MB | 44.1 MB | 606 ms | 1.5 s |
+| mimalloc 3.3.2 with collect | 12.4 MB | 40.0 MB | 41.0 MB | 37.2 MB | 601 ms | 1.5 s |
+| mimalloc 3.7.3 | 13.1 MB | 67.9 MB | 62.9 MB | 63.1 MB | 601 ms | 1.5 s |
+| mimalloc 3.7.3 with collect, now | 13.3 MB | 69.4 MB | 62.2 MB | 30.7 MB | 599 ms | 1.5 s |
 
 In a different run on Linux, the system allocator had 158.8 MB after the rest.
 With `MIMALLOC_PURGE_DELAY=0`, mimalloc 3.7.3 had 21.8 MB, but the list opened in 935 ms and not in 757 ms.
 
 macOS and Windows, without collect.
 
-| System | Allocator | Start | List open | After 30 s at rest | Time to open the list | CPU time |
-|---|---|---|---|---|---|---|
-| macOS | system | 3.4 MB | 17.2 MB | 15.4 MB | 661 ms | 2.0 s |
-| macOS | mimalloc 3.7.3 | 5.4 MB | 54.8 MB | 54.1 MB | 509 ms | 1.8 s |
-| Windows | system | 2.2 MB | 18.6 MB | 6.8 MB | 745 ms | 2.9 s |
-| Windows | mimalloc 3.7.3 | 15.3 MB | 58.9 MB | 58.7 MB | 503 ms | 1.6 s |
+| System | Allocator | Start | First list open | Fifth list open | After 30 s at rest | Time to open the list | CPU time |
+|---|---|---|---|---|---|---|---|
+| macOS | system | 3.4 MB | 20.7 MB | 17.2 MB | 15.4 MB | 661 ms | 2.0 s |
+| macOS | mimalloc 3.7.3 | 5.4 MB | 62.9 MB | 54.8 MB | 54.1 MB | 509 ms | 1.8 s |
+| Windows | system | 2.2 MB | 16.3 MB | 18.6 MB | 6.8 MB | 745 ms | 2.9 s |
+| Windows | mimalloc 3.7.3 | 15.3 MB | 69.4 MB | 58.9 MB | 58.7 MB | 503 ms | 1.6 s |
 
-Linux uses mimalloc 3.7.3 with collect. macOS and Windows keep the system allocator, because mimalloc takes 38 to 40 MB more there with an open list.
+Linux uses mimalloc 3.7.3 with collect. macOS and Windows keep the system allocator, because mimalloc takes 38 to 53 MB more there with an open list.
+On Linux, the new version takes 24 MB more than the old one with the first open list and 12 MB more with the fifth one. After the rest, it takes 13 MB less.

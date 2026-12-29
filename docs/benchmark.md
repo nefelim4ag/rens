@@ -148,3 +148,33 @@ A list of more than 2,000 rows is now sorted and searched in the background. Unt
 
 Other programs used the processor during these runs. The time of a frame follows that load, and the two versions do not differ.
 The window drew 30 frames in a second, so these numbers do not show that 120 frames are possible.
+
+# mimalloc 3.7.3
+
+A program with `rens-core` opened and closed a list of 5,000 pods with 10 kB of JSON each, five times. Then it waited 30 s.
+The API server was a different process. Machines: `ubuntu-24.04`, `macos-15` and `windows-2025` of GitHub Actions. Date: 2026-12-29.
+Each number is the median of five runs. Compare only the lines of one table, because the speed of the machines is different.
+The memory is the resident memory on Linux, the footprint on macOS and the private memory on Windows.
+
+Linux. "Collect" is a call of `mi_collect(false)` each 10 s.
+
+| Allocator | Start | List open | After 30 s at rest | Time to open the list | CPU time |
+|---|---|---|---|---|---|
+| mimalloc 3.3.2 (crate 0.1.52), before | 12.2 MB | 50.4 MB | 44.1 MB | 606 ms | 1.5 s |
+| mimalloc 3.3.2 with collect | 12.4 MB | 41.0 MB | 37.2 MB | 601 ms | 1.5 s |
+| mimalloc 3.7.3 | 13.1 MB | 62.9 MB | 63.1 MB | 601 ms | 1.5 s |
+| mimalloc 3.7.3 with collect, now | 13.3 MB | 62.2 MB | 30.7 MB | 599 ms | 1.5 s |
+
+In a different run on Linux, the system allocator had 158.8 MB after the rest.
+With `MIMALLOC_PURGE_DELAY=0`, mimalloc 3.7.3 had 21.8 MB, but the list opened in 935 ms and not in 757 ms.
+
+macOS and Windows, without collect.
+
+| System | Allocator | Start | List open | After 30 s at rest | Time to open the list | CPU time |
+|---|---|---|---|---|---|---|
+| macOS | system | 3.4 MB | 17.2 MB | 15.4 MB | 661 ms | 2.0 s |
+| macOS | mimalloc 3.7.3 | 5.4 MB | 54.8 MB | 54.1 MB | 509 ms | 1.8 s |
+| Windows | system | 2.2 MB | 18.6 MB | 6.8 MB | 745 ms | 2.9 s |
+| Windows | mimalloc 3.7.3 | 15.3 MB | 58.9 MB | 58.7 MB | 503 ms | 1.6 s |
+
+Linux uses mimalloc 3.7.3 with collect. macOS and Windows keep the system allocator, because mimalloc takes 38 to 40 MB more there with an open list.

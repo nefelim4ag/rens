@@ -103,6 +103,12 @@ fn options(cx: &App) -> WindowOptions {
     }
 }
 
+/// The options of a window with the top bar of Rens. On Linux it also has the buttons of the window,
+/// so the desktop must not add a title bar above it.
+fn options_with_bar(cx: &App) -> WindowOptions {
+    WindowOptions { window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client), ..options(cx) }
+}
+
 /// Why the app could not start.
 struct Refused(SharedString);
 
@@ -140,7 +146,7 @@ fn open_main(cx: &mut App) {
     if cx.has_global::<Refused>() {
         return open_refusal(cx);
     }
-    gpui_kit::open_window(options(cx), cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx))).detach_and_log_err(cx);
+    gpui_kit::open_window(options_with_bar(cx), cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx))).detach_and_log_err(cx);
 }
 
 fn main() {

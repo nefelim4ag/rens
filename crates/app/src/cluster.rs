@@ -458,7 +458,7 @@ pub fn display_name(own: &str, entry: &Entry) -> String {
 }
 
 impl Render for ClusterPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = pal(cx).main_background;
         let content = match &self.status {
             Status::Connecting => self.render_status(None, cx).into_any_element(),
@@ -517,7 +517,9 @@ impl Render for ClusterPane {
                     )
                     .children(drawer)
                     .children(self.menu.as_ref().map(|(menu, at, _)| {
-                        deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(menu.clone())).with_priority(1)
+                        // The shadow of the window takes no clicks.
+                        let margin = px(8.) + gpui_kit::component::window_paddings(window).bottom;
+                        deferred(anchored().position(*at).snap_to_window_with_margin(margin).child(menu.clone())).with_priority(1)
                     }))
                     .into_any_element()
             }

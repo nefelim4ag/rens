@@ -5,6 +5,7 @@ use std::time::Duration;
 use kube::api::{ApiResource, PartialObjectMeta, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions, ValidationDirective};
 use kube::{Api, Client};
 use serde_json::{Value, json};
+use tracing::warn;
 
 use crate::cluster::{RUNTIME, timed};
 use crate::edit::{self, Save};
@@ -447,12 +448,12 @@ impl Drop for NodeShell {
                 Made::Perhaps(mark) => match timed(pods.get_opt(&name)).await {
                     Ok(Some(pod)) if pod.value.at("/metadata/annotations").get(MARK).and_then(Value::as_str) == Some(&mark) => pod.value.str("/metadata/uid").to_owned(),
                     Ok(_) => return,
-                    Err(error) => return eprintln!("rens: perhaps the pod {NODE_SHELL_NAMESPACE}/{name} is still there: {error}"),
+                    Err(error) => return warn!(namespace = NODE_SHELL_NAMESPACE, name, %error, "perhaps the pod of the node shell is still there"),
                 },
             };
             let params = DeleteParams { preconditions: Some(Preconditions { uid: Some(uid), resource_version: None }), ..DeleteParams::default() };
             if let Err(error) = timed(pods.delete(&name, &params)).await {
-                eprintln!("rens: cannot delete the pod {NODE_SHELL_NAMESPACE}/{name}: {error}");
+                warn!(namespace = NODE_SHELL_NAMESPACE, name, %error, "cannot delete the pod of the node shell");
             }
         });
     }

@@ -11,6 +11,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
+use tracing::warn;
 
 use crate::json::Json;
 use crate::programs::Loaded;
@@ -76,7 +77,7 @@ fn delete_old(parent: &Path, is_gone: impl Fn(&str) -> bool) {
         if pid.is_some_and(&is_gone)
             && let Err(error) = std::fs::remove_dir_all(entry.path())
         {
-            eprintln!("rens: cannot delete {}: {error}", entry.path().display());
+            warn!(path = %entry.path().display(), %error, "cannot delete the folder");
         }
     }
 }
@@ -255,7 +256,7 @@ impl Drop for Cli {
         if let Some(folder) = self.kubeconfig.parent()
             && let Err(error) = std::fs::remove_dir_all(folder)
         {
-            eprintln!("rens: cannot delete {}: {error}", folder.display());
+            warn!(path = %folder.display(), %error, "cannot delete the folder");
         }
     }
 }

@@ -4,6 +4,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use tracing::warn;
+
 use crate::{Error, Result};
 
 pub fn home() -> PathBuf {
@@ -67,7 +69,7 @@ pub fn lock(path: &Path) -> Result<Option<File>> {
         Ok((Err(TryLockError::Error(e)), _)) | Err(e) => e,
     };
     // Some network disks have no locks. That is no reason to stay closed.
-    eprintln!("rens: cannot lock {}: {error}", path.display());
+    warn!(path = %path.display(), %error, "cannot lock the file");
     Ok(None)
 }
 

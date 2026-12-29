@@ -18,6 +18,7 @@ use gpui_kit::*;
 use rens_core::format;
 use rens_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
 use rens_core::theme::Themes;
+use tracing::warn;
 
 use crate::commands::{self, Command, OpenedPalette, Palette};
 use crate::cluster::{ClusterPane, PageLeft, display_name};
@@ -372,7 +373,7 @@ impl Shell {
             return;
         }
         if let Err(error) = crate::theme::load(&new.0, &new.2, cx) {
-            eprintln!("rens: {error}");
+            warn!(%error, "cannot load the theme");
         }
         self.style = Some(new);
         cx.refresh_windows();

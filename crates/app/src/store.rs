@@ -19,6 +19,7 @@ use rens_core::shell_env::{self, Env};
 use rens_core::state::{self, ClusterSettings, ClusterView, State, Token};
 use rens_core::theme::{self, Themes};
 use rens_core::{Error, Result, files, update};
+use tracing::warn;
 
 /// Ready when the login shell has finished. Every connection waits for it.
 pub type ShellEnv = Shared<Task<std::result::Result<Arc<Env>, Arc<str>>>>;
@@ -124,7 +125,7 @@ fn own_state() -> PathBuf {
         let old = state::app_folder("Rens");
         if let Err(error) = state::move_folder(&old, &new) {
             // The settings of the user are more important than the name of the folder.
-            eprintln!("rens: cannot move {} to {}: {error}", old.display(), new.display());
+            warn!(from = %old.display(), to = %new.display(), %error, "cannot move the folder");
             return old.join("state.json");
         }
     }
@@ -168,7 +169,7 @@ pub fn init(cx: &mut App) -> Result<()> {
                 if store.save.take().is_some() {
                     // Nobody can see a message now.
                     if let Err(error) = store.state.save(&store.path) {
-                        eprintln!("rens: {error}");
+                        warn!(%error, "cannot save the settings");
                     }
                 }
             });
@@ -207,7 +208,7 @@ fn load_env(own: &str, cx: &mut Context<Store>) -> ShellEnv {
             Ok((env, error)) => {
                 if let Some(error) = error {
                     let note = format!("The login shell gave no environment, so Rens uses its own and may not find programs such as aws. {error}");
-                    eprintln!("rens: {note}");
+                    warn!("{note}");
                     // Without the store the app has ended.
                     _ = say.send(note);
                 }
@@ -277,7 +278,7 @@ impl Store {
             }
         });
         for note in &notes {
-            eprintln!("rens: import: {note}");
+            warn!(note, "import");
         }
         let themes = Rc::new(Themes::read(&themes_beside(&path)));
         Self { state, path, found: Vec::new(), entries: Vec::new(), notes, shell_note: None, env, themes, save: None, token_note: None, kept_tokens: HashSet::new(), no_keychain: false, _lock: lock, update: Update::Unknown, _sync }
@@ -489,7 +490,7 @@ impl Store {
             let deleted = cx.delete_credentials(&id);
             cx.background_spawn(async move {
                 if let Err(error) = deleted.await {
-                    eprintln!("rens: perhaps an old Prometheus token is still in the keychain as {id}: {error}");
+                    warn!(id, %error, "perhaps an old Prometheus token is still in the keychain");
                 }
             })
             .detach();
@@ -516,7 +517,7 @@ impl Store {
                     Err(error) => error.to_string(),
                 };
                 let text = format!("Rens cannot read a Prometheus token from the keychain of the system: {problem}. Type the token again in the settings of the cluster.");
-                eprintln!("rens: {text}");
+                warn!("{text}");
                 // There can be no window yet, so a message would get lost.
                 _ = this.update(cx, |this, cx| {
                     this.token_note = Some(text);

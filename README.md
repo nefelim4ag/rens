@@ -134,6 +134,12 @@ To delete a cluster from the catalog, right-click it and select **Delete**. If y
 its kubeconfig, Rens deletes that file. Rens does not change your other kubeconfig files.
 You can restore a cluster from such a file in Preferences, **Kubernetes**.
 
+Rens also shows the clusters of the `KUBECONFIG` variable of your login shell. When it names
+many files, Rens reads them as one kubeconfig, as `kubectl` does.
+
+Rens writes its messages to stderr. To see each request to the API server, start Rens from
+a terminal with `RENS_LOG=debug`. The messages have no request bodies and no queries.
+
 Local terminals use the shell selected in Preferences. With that field empty,
 Rens uses `$SHELL` on macOS and Linux. If the executable is missing, Rens
 checks the account's login shell and falls back to `/bin/sh`. Windows uses

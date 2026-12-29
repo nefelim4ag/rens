@@ -16,6 +16,7 @@ use kube::{Client, Config};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::sync::watch::Sender;
+use tracing::{Instrument, Span, debug, info, info_span, warn};
 
 use crate::shell_env::Env;
 use crate::state::ClusterSettings;
@@ -72,6 +73,8 @@ fn login(user: Option<&AuthInfo>) -> Arc<Mutex<()>> {
 pub struct Connection {
     state: Arc<Sender<State>>,
     recipe: Arc<Recipe>,
+    /// Each message of this cluster names it.
+    pub(crate) span: Span,
     pub namespace: String,
 }
 
@@ -79,15 +82,34 @@ impl Connection {
     /// `progress` gets short texts for the connection screen.
     pub async fn open(path: &Path, context: &str, settings: &ClusterSettings, env: &Env, progress: impl Fn(&str)) -> Result<Self> {
         let recipe = Recipe { path: path.to_owned(), context: context.to_owned(), settings: settings.clone(), env: env.clone() };
-        let Made { client, file, server, namespace } = new_client(&recipe, None, progress).await?;
+        let span = info_span!("cluster", cluster_id = kubeconfig::id(path, context));
+        let made = new_client(&recipe, None, progress).instrument(span.clone()).await;
+        let Made { client, file, server, namespace } = made.inspect_err(|error| warn!(parent: &span, %error, "cannot connect"))?;
+        info!(parent: &span, "connected");
         let state = Arc::new(Sender::new(State { client: Some(client), number: 0, file, server }));
-        Ok(Self { state, recipe: Arc::new(recipe), namespace })
+        Ok(Self { state, recipe: Arc::new(recipe), span, namespace })
     }
 
     /// A client for all of the app. While the connection is broken, its reads wait and its changes fail at once.
     pub fn client(&self) -> Client {
-        let state = self.state.clone();
-        Client::new(tower::service_fn(move |request| send(state.clone(), request)), self.namespace.clone())
+        let (state, span) = (self.state.clone(), self.span.clone());
+        let send = move |request: Request<Body>| {
+            // The query and the body can hold private text.
+            let (state, method, path) = (state.clone(), request.method().clone(), request.uri().path().to_owned());
+            let cluster = span.clone();
+            async move {
+                // The span of a watcher says more, and it is in the one of the cluster.
+                let span = Some(Span::current()).filter(|span| !span.is_none()).unwrap_or(cluster);
+                let answer = send(state, request).instrument(span.clone()).await;
+                match &answer {
+                    Ok(answer) if answer.status().is_client_error() || answer.status().is_server_error() => warn!(parent: &span, %method, path, status = answer.status().as_u16(), "the API server refused a request"),
+                    Ok(answer) => debug!(parent: &span, %method, path, status = answer.status().as_u16(), "request"),
+                    Err(error) => warn!(parent: &span, %method, path, %error, "a request failed"),
+                }
+                answer
+            }
+        };
+        Client::new(tower::service_fn(send), self.namespace.clone())
     }
 
     /// The kubeconfig that the client was made of. The programs must use the same one, or they can change another cluster.
@@ -110,6 +132,7 @@ impl Connection {
 
     /// Ends all streams, also those that are dead and do not know it.
     pub fn close(&self) {
+        warn!(parent: &self.span, "the connection is lost");
         self.state.send_modify(|state| (state.client, state.number) = (None, state.number + 1));
     }
 
@@ -117,10 +140,11 @@ impl Connection {
     /// With another address in the file this is an error, because what is open on the screen would change another cluster.
     pub async fn restore(&self) -> Result<()> {
         let server = self.state.borrow().server.clone();
-        let login = tokio::time::timeout(LOGIN, new_client(&self.recipe, Some(&server), |_| ())).await;
+        let login = tokio::time::timeout(LOGIN, new_client(&self.recipe, Some(&server), |_| ()).instrument(self.span.clone())).await;
         let Made { client, file, server, .. } = login.map_err(|_| Error::Kube(format!("the credentials did not come in {} s", LOGIN.as_secs())))??;
         answers(&client).await?;
         self.state.send_modify(|state| *state = State { client: Some(client), number: state.number + 1, file, server });
+        info!(parent: &self.span, "connected again");
         Ok(())
     }
 }
@@ -244,7 +268,7 @@ pub mod tests {
 
     pub fn connection(client: Client) -> Connection {
         let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new() };
-        Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), namespace: String::new() }
+        Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), span: Span::none(), namespace: String::new() }
     }
 
     /// The parts of an answer, which come one after another.

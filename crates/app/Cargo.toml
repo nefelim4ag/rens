@@ -21,6 +21,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde_json = "1"
 alacritty_terminal = "=0.26.0"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["test-support"] }

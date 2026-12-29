@@ -37,10 +37,15 @@ mod tray;
 mod ui;
 
 use std::borrow::Cow;
+use std::io::IsTerminal as _;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::*;
+use tracing::level_filters::LevelFilter;
+use tracing::warn;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
 
 #[cfg(all(target_os = "linux", feature = "mimalloc"))]
 #[global_allocator]
@@ -152,7 +157,22 @@ fn open_main(cx: &mut App) {
     gpui_kit::open_window(options_with_bar(cx), cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx))).detach_and_log_err(cx);
 }
 
+/// Rens writes its messages to stderr. `RENS_LOG` sets the level, such as `debug`.
+/// Messages of the libraries stay out, because they can hold private text.
+fn start_log() {
+    let wanted = std::env::var("RENS_LOG").unwrap_or_default();
+    let level = wanted.parse::<LevelFilter>();
+    // The name of each crate of Rens starts with this.
+    let own = Targets::new().with_target("rens", level.as_ref().copied().unwrap_or(LevelFilter::INFO));
+    let lines = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(std::io::stderr().is_terminal());
+    tracing_subscriber::registry().with(lines.with_filter(own)).init();
+    if level.is_err() && !wanted.is_empty() {
+        warn!(wanted, "RENS_LOG is not a level. Use off, error, warn, info, debug or trace");
+    }
+}
+
 fn main() {
+    start_log();
     // macOS makes the strokes of light text thicker. Freelens turns that off, and so does this setting of the app.
     #[cfg(target_os = "macos")]
     objc2_foundation::NSUserDefaults::standardUserDefaults().setInteger_forKey(0, objc2_foundation::ns_string!("AppleFontSmoothing"));
@@ -170,11 +190,11 @@ fn main() {
         logs::bind_keys(cx);
         commands::init(cx);
         if let Err(error) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
-            eprintln!("rens: cannot load the fonts: {error}");
+            warn!(%error, "cannot load the fonts");
         }
         let started = store::init(cx).and_then(|()| theme::load(&store::store(cx).read(cx).state.preferences.clone(), "", cx));
         if let Err(error) = started {
-            eprintln!("rens: {error}");
+            warn!(%error, "Rens cannot start");
             cx.set_global(Refused(error.to_string().into()));
             return open_refusal(cx);
         }

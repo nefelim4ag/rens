@@ -77,7 +77,8 @@ pub async fn connect(path: &Path, context: &str, settings: &ClusterSettings, env
     let version = timed(client.apiserver_version()).await?.git_version;
 
     progress("Checking permissions ...");
-    load(client, connection, Watches::default(), version, settings, false).await
+    let watches = Watches::of(connection.span.clone());
+    load(client, connection, watches, version, settings, false).await
 }
 
 /// Reads what the cluster has and what the user may do.

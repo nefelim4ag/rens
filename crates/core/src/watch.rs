@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use tracing::{Instrument, debug, info, warn};
 
 use crate::cluster::RUNTIME;
 use crate::json::Json;
@@ -173,7 +174,7 @@ impl<T> Drop for Subscription<T> {
 
 pub(crate) fn subscribe<T: Send + 'static, F: Future<Output = ()> + Send + 'static>(run: impl FnOnce(mpsc::Sender<T>) -> F) -> Subscription<T> {
     let (sender, updates) = mpsc::channel(16);
-    Subscription::new(updates, RUNTIME.spawn(run(sender)).abort_handle())
+    Subscription::new(updates, RUNTIME.spawn(run(sender).in_current_span()).abort_handle())
 }
 
 /// Several changes in this time make one update of the screen.
@@ -206,6 +207,7 @@ fn relisting<const WHOLE: bool>(api: Api<Object<WHOLE>>, config: watcher::Config
     futures::stream::unfold((new(), new), |(mut stream, new)| async move {
         let next = stream.next().await?;
         if next.as_ref().is_err_and(|error| code(error) == Some(410)) {
+            debug!("the version is too old, so the list starts again");
             stream = new();
         }
         Some((next, (stream, new)))
@@ -312,6 +314,7 @@ pub(crate) fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query,
                 }
                 // The right to list the whole cluster does not include the right to watch it, so this can come after the first list.
                 Err(error) if whole && kind.namespaced && !query.fallback.is_empty() && code(&error) == Some(403) => {
+                    info!("no right to watch the whole cluster, so each namespace gets a watcher");
                     stream = per_namespace(&query.fallback);
                     missing = all(&query.fallback);
                     (whole, complete) = (false, false);
@@ -326,7 +329,11 @@ pub(crate) fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query,
                 }
                 // The app says itself that the connection is lost. The rows stay, and the watcher goes on later.
                 Err(error) if !first && lost(&error) => continue,
-                Err(error) => Update::Failed(scope, describe(error)),
+                Err(error) => {
+                    let text = describe(error);
+                    warn!(scope = scope.as_deref(), error = text, "cannot read the list");
+                    Update::Failed(scope, text)
+                }
             };
             first = false;
             // The rows of the last missing namespace are in this update.

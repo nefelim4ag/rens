@@ -13,6 +13,7 @@ use kube::Client;
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tracing::{Span, info_span};
 
 use crate::cluster::{Cluster, RUNTIME};
 use crate::kinds::Kind;
@@ -84,19 +85,27 @@ type Entries = Mutex<Vec<Entry>>;
 
 /// The watchers of one cluster. Those without readers stop with the last copy of this.
 #[derive(Clone, Default)]
-pub struct Watches(Arc<Entries>);
+pub struct Watches {
+    entries: Arc<Entries>,
+    /// The span of the cluster.
+    span: Option<Span>,
+}
 
 impl Watches {
+    pub(crate) fn of(span: Span) -> Self {
+        Self { span: Some(span), ..Self::default() }
+    }
+
     /// The next reader of each list gets a new watcher. The readers of now keep theirs.
     pub fn forget(&self) {
         // The state of a long list takes time to drop, so this is not under the lock.
-        let old = std::mem::take(&mut *lock(&self.0));
+        let old = std::mem::take(&mut *lock(&self.entries));
         RUNTIME.spawn_blocking(move || drop(old));
     }
 
     /// `T` and the kind must say which `project` it is.
     pub(crate) fn open<T: Item>(&self, client: &Client, kind: Arc<Kind>, query: Query, by_page: bool, project: impl Fn(&Value) -> T + Send + 'static) -> Reader<T> {
-        let mut entries = lock(&self.0);
+        let mut entries = lock(&self.entries);
         let is_same = |e: &Entry| Arc::ptr_eq(&e.kind, &kind) && e.item == TypeId::of::<T>() && e.query == query;
         let known = entries.iter().position(is_same);
         let shared = known.and_then(|ix| entries.get(ix)).and_then(|e| e.shared.clone().downcast::<Shared<T>>().ok());
@@ -108,7 +117,8 @@ impl Watches {
         let shared = usable.unwrap_or_else(|| {
             known.map(|ix| entries.swap_remove(ix));
             let state = Arc::new(Mutex::new(State { items: Items::default(), readers: Vec::new() }));
-            let mut source = start_list(client.clone(), kind.clone(), query.clone(), by_page, project);
+            let span = info_span!(parent: self.span.as_ref().and_then(Span::id), "watch", gvk = format!("{}/{}", kind.api.api_version, kind.api.kind), namespace = query.namespaces.join(","));
+            let mut source = span.in_scope(|| start_list(client.clone(), kind.clone(), query.clone(), by_page, project));
             let target = state.clone();
             let task = RUNTIME.spawn(async move {
                 while let Some(update) = source.updates.next().await {
@@ -125,7 +135,7 @@ impl Watches {
             state.readers.push(queue.clone());
             queue
         };
-        Reader { queue, shared, entries: Arc::downgrade(&self.0) }
+        Reader { queue, shared, entries: Arc::downgrade(&self.entries) }
     }
 }
 
@@ -323,12 +333,12 @@ mod tests {
             // Another question, another type or a reload is another watcher.
             _ = open(Query { labels: "a=b".into(), ..Query::default() }).next().await;
             _ = watches.open(&client, pods(), Query::default(), false, |o| pods().row(o)).next().await;
-            assert_eq!((lists.load(Ordering::Relaxed), lock(&watches.0).len()), (3, 3));
+            assert_eq!((lists.load(Ordering::Relaxed), lock(&watches.entries).len()), (3, 3));
             watches.forget();
             _ = open(Query::default()).next().await;
             assert_eq!(lists.load(Ordering::Relaxed), 4);
             // The end of the cluster ends those that nobody reads. A reader keeps its own.
-            let (used, unused) = (third.shared.task.clone(), lock(&watches.0)[0].shared.clone().downcast::<Shared<Pod>>().unwrap().task.clone());
+            let (used, unused) = (third.shared.task.clone(), lock(&watches.entries)[0].shared.clone().downcast::<Shared<Pod>>().unwrap().task.clone());
             drop(watches);
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(unused.is_finished() && !used.is_finished());

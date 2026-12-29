@@ -356,6 +356,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn each_kind_stays_in_the_namespaces_of_the_user() {
+        // The role allows all kinds but the main ones in the whole cluster, for example the jobs and the cron jobs. The pods are only in `a`.
+        let is_main = |resource: &str| MAIN.iter().any(|(_, plural)| *plural == resource);
+        for incomplete in [false, true] {
+            let others: Vec<_> = KINDS.iter().map(|k| &*k.api.plural).filter(|plural| !is_main(plural)).collect();
+            let others = rule(&others, &["list"]);
+            let rules = move |namespace: &str| if namespace == "a" { told(&[others.clone(), rule(&["pods"], &["list"])], incomplete) } else { told(std::slice::from_ref(&others), incomplete) };
+            let (client, _) = server(rules, move |_, resource, namespace| Some(resource != "*" && if is_main(resource) { (resource, namespace) == ("pods", "a") } else { true }));
+            let kinds: Vec<_> = KINDS.iter().map(|k| (k.api.clone(), k.namespaced)).collect();
+            let access = RUNTIME.block_on(Access::load(&client, &["a".into(), "b".into()], &kinds, false)).unwrap();
+            assert!(access.shows("a") && !access.shows("b"));
+            for kind in KINDS.iter().filter(|k| k.namespaced) {
+                let wanted = (kind.api.plural == "pods" || !is_main(&kind.api.plural)).then(|| vec!["a".to_owned()]);
+                assert_eq!(access.narrow(&kind.api, &[]), wanted, "{}", kind.api.kind);
+            }
+        }
+    }
+
+    #[test]
     fn many_namespaces_do_not_hide_the_ones_of_the_user() {
         // A webhook tells no rules. There are more questions than Rens may ask.
         let names: Vec<_> = (0..150).map(|n| format!("n{n}")).collect();

@@ -236,11 +236,16 @@ pub mod tests {
 
     /// A server that gives `answer` for the path and the query of a request.
     pub fn server(answer: impl Fn(&str) -> BoxStream<'static, kube::Result<String>> + Send + 'static) -> Client {
+        server_with_status(move |url| (200, answer(url)))
+    }
+
+    /// The same, with the HTTP status of each answer.
+    pub fn server_with_status(answer: impl Fn(&str) -> (u16, BoxStream<'static, kube::Result<String>>) + Send + 'static) -> Client {
         let _context = RUNTIME.enter();
         Client::new(
             tower::service_fn(move |request: Request<Body>| {
-                let parts = Parts(answer(&request.uri().to_string()));
-                async move { Ok::<_, kube::Error>(Response::new(parts)) }
+                let (status, parts) = answer(&request.uri().to_string());
+                async move { Ok::<_, kube::Error>(Response::builder().status(status).body(Parts(parts)).unwrap()) }
             }),
             "",
         )

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
-use futures::{FutureExt, SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, Stream, StreamExt};
 use kube::api::{ApiResource, ObjectMeta};
 use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as start};
@@ -298,7 +298,20 @@ fn events(client: &Client, kind: &Kind, query: &Query, namespace: Option<&str>) 
         ..Default::default()
     };
     let scope: Option<Arc<str>> = namespace.map(Into::into);
-    start(api_of(client, &kind.api, namespace), config).default_backoff().map(move |e| (scope.clone(), e)).boxed()
+    relisting(api_of(client, &kind.api, namespace), config).default_backoff().map(move |e| (scope.clone(), e)).boxed()
+}
+
+/// A watcher that lists again when the server does not know its version any more.
+/// The one of `kube` does so only after an event in the stream. After the HTTP status 410 it asks for the same version without an end.
+fn relisting<const WHOLE: bool>(api: Api<Object<WHOLE>>, config: watcher::Config) -> impl Stream<Item = Result<Event<Object<WHOLE>>, watcher::Error>> + Send {
+    let new = move || start(api.clone(), config.clone()).boxed();
+    futures::stream::unfold((new(), new), |(mut stream, new)| async move {
+        let next = stream.next().await?;
+        if next.as_ref().is_err_and(|error| code(error) == Some(410)) {
+            stream = new();
+        }
+        Some((next, (stream, new)))
+    })
 }
 
 pub fn list(client: Client, kind: Arc<Kind>, query: Query) -> Subscription<Update> {
@@ -380,7 +393,7 @@ pub fn follow<T: Item>(client: Client, kind: Arc<Kind>, query: Query, project: i
 
 fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: bool, project: impl Fn(&Value) -> T + Send + 'static) -> Subscription<Update<T>> {
     subscribe(move |mut out| async move {
-        let whole = !kind.namespaced || query.namespaces.is_empty();
+        let mut whole = !kind.namespaced || query.namespaces.is_empty();
         let per_namespace = |names: &[String]| {
             futures::stream::select_all(names.iter().map(|n| events(&client, &kind, &query, Some(n))))
         };
@@ -395,7 +408,8 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
         let mut missing: Vec<Scope> = if whole { vec![None] } else { all(&query.namespaces) };
         // Rows of a namespace whose list is not complete yet.
         let mut lists: Vec<(Scope, Vec<Arc<T>>)> = Vec::new();
-        let (mut changed, mut deleted) = (Vec::<Arc<T>>::new(), Vec::<Arc<str>>::new());
+        // The changes that are not sent yet, by uid. `None` is a deleted object.
+        let mut changed = HashMap::<Arc<str>, Option<Arc<T>>>::new();
         let mut complete = false;
         // When the first of these changes must be on the screen.
         let mut end = Instant::now();
@@ -413,23 +427,31 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
                         continue;
                     }
                 }
-            } else if changed.is_empty() && deleted.is_empty() {
+            } else if changed.is_empty() {
                 stream.next().await
             } else {
                 // `timeout_at` alone does not end when each event is ready at once.
-                let is_full = changed.len() + deleted.len() >= 1000 || Instant::now() >= end;
+                let is_full = changed.len() >= 1000 || Instant::now() >= end;
                 match if is_full { None } else { tokio::time::timeout_at(end, stream.next()).await.ok() } {
                     Some(next) => next,
                     None => {
-                        let update = Update::Change(std::mem::take(&mut changed), std::mem::take(&mut deleted));
-                        if out.send(update).await.is_err() {
+                        let (mut rows, mut deleted) = (Vec::new(), Vec::new());
+                        for (uid, row) in changed.drain() {
+                            match row {
+                                Some(row) => rows.push(row),
+                                None => deleted.push(uid),
+                            }
+                        }
+                        if out.send(Update::Change(rows, deleted)).await.is_err() {
                             return;
                         }
                         continue;
                     }
                 }
             };
-            let was_empty = changed.is_empty() && deleted.is_empty();
+            if changed.is_empty() {
+                end = Instant::now() + BATCH;
+            }
             let Some((scope, event)) = next else { return };
             let update = match event {
                 Ok(Event::Init) => {
@@ -451,34 +473,32 @@ fn start_list<T: Item>(client: Client, kind: Arc<Kind>, query: Query, by_page: b
                     // The reset has them.
                     let is_other = |row: &Arc<T>| scope.is_some() && row.namespace() != scope.as_ref();
                     page.retain(is_other);
-                    changed.retain(is_other);
+                    changed.retain(|_, row| row.as_ref().is_none_or(is_other));
                     missing.retain(|s| *s != scope);
                     let rows = lists.iter().position(|(s, _)| *s == scope).map(|i| lists.swap_remove(i).1).unwrap_or_default();
                     Update::Reset(scope, rows)
                 }
                 Ok(Event::Apply(object)) => {
                     let row = Arc::new(project(&object.value));
-                    changed.retain(|r| r.uid() != row.uid());
-                    deleted.retain(|uid| uid != row.uid());
-                    changed.push(row);
-                    if was_empty {
-                        end = Instant::now() + BATCH;
-                    }
+                    changed.insert(row.uid().clone(), Some(row));
                     continue;
                 }
                 Ok(Event::Delete(object)) => {
-                    let uid: Arc<str> = object.value.str("/metadata/uid").into();
-                    changed.retain(|r| *r.uid() != uid);
-                    deleted.push(uid);
-                    if was_empty {
-                        end = Instant::now() + BATCH;
-                    }
+                    changed.insert(object.value.str("/metadata/uid").into(), None);
                     continue;
                 }
-                Err(error) if first && whole && kind.namespaced && !query.fallback.is_empty() && forbidden(&error) => {
+                // The right to list the whole cluster does not include the right to watch it, so this can come after the first list.
+                Err(error) if whole && kind.namespaced && !query.fallback.is_empty() && code(&error) == Some(403) => {
                     stream = per_namespace(&query.fallback);
                     missing = all(&query.fallback);
-                    first = false;
+                    (whole, complete) = (false, false);
+                    lists.clear();
+                    page.clear();
+                    changed.clear();
+                    // The new lists replace only the rows of their own namespaces.
+                    if !std::mem::replace(&mut first, false) && out.send(Update::Reset(None, Vec::new())).await.is_err() {
+                        return;
+                    }
                     continue;
                 }
                 // The app says itself that the connection is lost. The rows stay, and the watcher goes on later.
@@ -502,9 +522,13 @@ fn lost(error: &watcher::Error) -> bool {
     matches!(error, InitialListFailed(e) | WatchStartFailed(e) | WatchFailed(e) if matches!(e, HyperError(_) | ReadEvents(_) | Service(_)))
 }
 
-fn forbidden(error: &watcher::Error) -> bool {
-    use watcher::Error::{InitialListFailed, WatchFailed, WatchStartFailed};
-    matches!(error, InitialListFailed(kube::Error::Api(s)) | WatchStartFailed(kube::Error::Api(s)) | WatchFailed(kube::Error::Api(s)) if s.code == 403)
+/// What the API server says about a request or in an event of a stream.
+fn code(error: &watcher::Error) -> Option<u16> {
+    use watcher::Error::{InitialListFailed, WatchError, WatchFailed, WatchStartFailed};
+    match error {
+        InitialListFailed(kube::Error::Api(status)) | WatchStartFailed(kube::Error::Api(status)) | WatchFailed(kube::Error::Api(status)) | WatchError(status) => Some(status.code),
+        _ => None,
+    }
 }
 
 fn describe(error: watcher::Error) -> String {
@@ -515,26 +539,66 @@ fn describe(error: watcher::Error) -> String {
     }
 }
 
-/// The open object. `None` means that it is deleted.
+/// The open object. `None` means that it is deleted. Of several changes in a short time only the last one comes.
 pub fn object(client: Client, resource: ApiResource, namespace: Option<String>, name: String) -> Subscription<Result<Option<Value>, String>> {
-    subscribe(|mut out| async move {
-        let objects = api(&client, &resource, namespace.as_deref());
-        let mut stream = kube::runtime::watcher::watch_object(objects, &name.replace('\\', "\\\\").replace(',', "\\,").replace('=', "\\=")).default_backoff().boxed();
-        while let Some(next) = stream.next().await {
-            let next = next.map_err(describe).map(|object| {
-                object.map(|o| {
-                    let mut value = o.value;
+    subscribe(move |mut out| async move {
+        let name = name.replace('\\', "\\\\").replace(',', "\\,").replace('=', "\\=");
+        let config = watcher::Config::default().fields(&format!("metadata.name={name}"));
+        let mut stream = relisting(api(&client, &resource, namespace.as_deref()), config).default_backoff().boxed();
+        // The newest state, when it is not sent yet, and the earliest time to send it.
+        let (mut newest, mut next_send) = (None, Instant::now());
+        let mut is_listed = false;
+        loop {
+            let next = if newest.is_none() {
+                stream.next().await
+            } else {
+                // `timeout_at` alone does not end when each event is ready at once.
+                let is_due = Instant::now() >= next_send;
+                match if is_due { None } else { tokio::time::timeout_at(next_send, stream.next()).await.ok() } {
+                    Some(next) => next,
+                    None => {
+                        if let Some(state) = newest.take()
+                            && out.send(Ok(state)).await.is_err()
+                        {
+                            return;
+                        }
+                        next_send = Instant::now() + BATCH;
+                        continue;
+                    }
+                }
+            };
+            let state = match next {
+                None => return,
+                Some(Ok(Event::Init)) => {
+                    is_listed = false;
+                    continue;
+                }
+                Some(Ok(Event::InitDone)) if is_listed => continue,
+                Some(Ok(Event::InitDone | Event::Delete(_))) => None,
+                Some(Ok(Event::InitApply(object) | Event::Apply(object))) => {
+                    is_listed = true;
+                    let mut value = object.value;
                     // Items of a list come without these two.
                     if let Some(fields) = value.as_object_mut() {
                         fields.insert("apiVersion".into(), resource.api_version.clone().into());
                         fields.insert("kind".into(), resource.kind.clone().into());
                     }
-                    value
-                })
-            });
-            if out.send(next).await.is_err() {
-                return;
-            }
+                    Some(value)
+                }
+                Some(Err(error)) => {
+                    // A state after an error would say that all is well.
+                    if let Some(state) = newest.take()
+                        && out.send(Ok(state)).await.is_err()
+                    {
+                        return;
+                    }
+                    if out.send(Err(describe(error))).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            newest = Some(state);
         }
     })
 }
@@ -544,6 +608,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::connection::tests::server_with_status;
 
     fn rows(count: usize, namespace: &str) -> Vec<Arc<Row>> {
         let kind = crate::kinds::KINDS.iter().find(|k| k.api.kind == "Pod").unwrap();
@@ -688,6 +753,102 @@ mod tests {
                 assert_eq!(resets, 1);
             }
             assert!(super::rows(quiet(), pods(), of(&["a", "bad"])).await.is_none());
+        });
+    }
+
+    fn refusal(code: u16) -> (u16, BoxStream<'static, kube::Result<String>>) {
+        let status = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": format!("no {code}"), "code": code});
+        (code, futures::stream::iter([Ok(status.to_string())]).boxed())
+    }
+
+    fn answer(parts: Vec<String>) -> (u16, BoxStream<'static, kube::Result<String>>) {
+        (200, futures::stream::iter(parts.into_iter().map(Ok)).chain(futures::stream::pending()).boxed())
+    }
+
+    fn pod_list(version: usize, pods: &[Value]) -> (u16, BoxStream<'static, kube::Result<String>>) {
+        let list = json!({"apiVersion": "v1", "kind": "PodList", "metadata": {"resourceVersion": version.to_string()}, "items": pods});
+        (200, futures::stream::iter([Ok(list.to_string())]).boxed())
+    }
+
+    #[test]
+    fn a_refused_watch_goes_on_by_namespace() {
+        // The user may list all pods, but may watch only the ones of `a`. The answer comes as a status or as an event.
+        for as_event in [false, true] {
+            RUNTIME.block_on(async {
+                let client = server_with_status(move |url| match (url.contains("/namespaces/"), url.contains("watch=")) {
+                    (false, false) => pod_list(1, &[pod("old", "a"), pod("old", "b")]),
+                    (false, true) if as_event => answer(vec![format!("{}\n", json!({"type": "ERROR", "object": {"status": "Failure", "message": "no", "reason": "Forbidden", "code": 403}}))]),
+                    (false, true) => refusal(403),
+                    (true, false) => pod_list(2, &[pod("new", "a")]),
+                    (true, true) => answer(Vec::new()),
+                });
+                let mut list = list(client, pods(), Query { fallback: vec!["a".into()], ..Query::default() });
+                let (mut items, mut complete) = (Items::default(), 0);
+                while let Ok(Some(update)) = tokio::time::timeout(Duration::from_secs(2), list.updates.next()).await {
+                    complete += usize::from(matches!(update, Update::Complete));
+                    items.apply(update).unwrap();
+                    if complete == 2 {
+                        break;
+                    }
+                }
+                // The rows of `b` are gone, because nobody can keep them up to date.
+                assert_eq!((complete, items.iter().map(|r| r.uid.to_string()).collect::<Vec<_>>()), (2, vec!["a-new".to_owned()]));
+            });
+        }
+    }
+
+    /// Refuses the version of the first list with HTTP 410.
+    fn forgetful() -> Client {
+        let lists = std::sync::atomic::AtomicUsize::new(0);
+        server_with_status(move |url| {
+            if !url.contains("watch=") {
+                let n = lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                return pod_list(n, &[pod(&format!("p{n}"), "a")]);
+            }
+            if url.contains("resourceVersion=1") { refusal(410) } else { answer(Vec::new()) }
+        })
+    }
+
+    #[test]
+    fn an_old_version_starts_a_new_list() {
+        RUNTIME.block_on(async {
+            let mut list = list(forgetful(), pods(), Query::default());
+            let mut items = Items::default();
+            let new = async {
+                while items.get("a-p2").is_none() {
+                    // The text of the error is there until the new list comes.
+                    let _ = items.apply(list.updates.next().await.unwrap());
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), new).await.unwrap();
+            assert_eq!((items.len(), items.error()), (1, None));
+
+            let mut open = object(forgetful(), pods().api.clone(), Some("a".into()), "p".into());
+            let new = async { while !matches!(open.updates.next().await.unwrap(), Ok(Some(o)) if o.str("/metadata/uid") == "a-p2") {} };
+            tokio::time::timeout(Duration::from_secs(10), new).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn an_open_object_comes_at_once_and_then_not_too_often() {
+        RUNTIME.block_on(async {
+            // A hundred changes at once, then a deletion.
+            let client = server_with_status(|url| {
+                if !url.contains("watch=") {
+                    return pod_list(1, &[pod("0", "a")]);
+                }
+                let event = |kind: &str, name: String| format!("{}\n", json!({"type": kind, "object": pod(&name, "a")}));
+                answer((1..=100).map(|n| event("MODIFIED", n.to_string())).chain([event("DELETED", "100".into())]).collect())
+            });
+            let start = Instant::now();
+            let mut open = object(client, pods().api.clone(), Some("a".into()), "0".into());
+            assert!(matches!(open.updates.next().await, Some(Ok(Some(o))) if o.str("/metadata/name") == "0"));
+            assert!(start.elapsed() < BATCH * 3, "{:?}", start.elapsed());
+            let mut count = 0;
+            while let Some(Ok(Some(_))) = open.updates.next().await {
+                count += 1;
+            }
+            assert!(count < 10, "{count}");
         });
     }
 }

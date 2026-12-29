@@ -15,7 +15,7 @@ use gpui_kit::*;
 use rens_core::kinds::Column;
 use rens_core::model::{Brick, Cell, Issue, Meter, ObjectRef, Row};
 use rens_core::table::{self, By, Change};
-use rens_core::watch::{Errors, Update};
+use rens_core::watch::{Errors, POLL, Update};
 
 use crate::icons::Icons;
 use crate::theme::{pal, tone};
@@ -101,6 +101,8 @@ pub struct ListView {
     open: Option<Arc<str>>,
     /// All namespaces have sent their rows.
     loaded: bool,
+    /// The user may not watch the list.
+    polled: bool,
     /// See `set_fill`.
     fill: Option<Fill>,
     /// The rows do not have the cells of the newest `fill`.
@@ -155,6 +157,7 @@ impl ListView {
             selected: HashSet::new(),
             open: None,
             loaded: false,
+            polled: false,
             fill: None,
             is_unfilled: false,
             errors: Errors::default(),
@@ -196,6 +199,10 @@ impl ListView {
             }
             Update::Complete => {
                 self.loaded = true;
+                return cx.notify();
+            }
+            Update::Polled => {
+                self.polled = true;
                 return cx.notify();
             }
             Update::Failed(..) => return cx.notify(),
@@ -554,11 +561,12 @@ impl ListView {
 
     fn render_info(&self) -> String {
         let (shown, all) = (self.visible.len(), self.rows.len());
-        match (self.filter.is_empty(), all) {
+        let count = match (self.filter.is_empty(), all) {
             (false, _) => format!("Filtered: {shown} / {all}"),
             (true, 1) => "1 item".into(),
             (true, _) => format!("{all} items"),
-        }
+        };
+        if self.polled { format!("{count}, updated every {} s", POLL.as_secs()) } else { count }
     }
 }
 

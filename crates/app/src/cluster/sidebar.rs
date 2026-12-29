@@ -59,14 +59,25 @@ impl Child {
     }
 }
 
-/// The pages of a group that show no kind of the API.
-pub(super) fn own_pages(menu: Menu) -> &'static [(&'static str, &'static str)] {
-    match menu {
+/// The pages of a group that show no kind of the API. A page without its kinds is not there.
+pub(super) fn own_pages(cluster: &Cluster, menu: Menu) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let pages: &[(&str, &str)] = match menu {
         Menu::Workloads => &[(WORKLOADS, "Overview")],
         Menu::Network => &[(FORWARDS, FORWARDS_TITLE)],
         Menu::Helm => &[(CHARTS, "Charts"), (RELEASES, "Releases")],
         _ => &[],
-    }
+    };
+    let has = |kind: &str| cluster.kind("", kind).is_some();
+    pages.iter().copied().filter(move |(page, _)| match *page {
+        WORKLOADS => has_workloads(cluster),
+        FORWARDS => has("Pod"),
+        RELEASES => has("Secret") || has("ConfigMap"),
+        _ => true,
+    })
+}
+
+pub(super) fn has_workloads(cluster: &Cluster) -> bool {
+    cluster.kinds.iter().any(|kind| kind.menu == Menu::Workloads)
 }
 
 impl ClusterPane {
@@ -109,9 +120,8 @@ impl ClusterPane {
         }
         for (menu, id, title, icon) in GROUPS {
             let mut children = of(menu);
-            let own = own_pages(menu).iter().map(|(page, title)| Child::page((*page).into(), *title));
+            let own = own_pages(cluster, menu).map(|(page, title)| Child::page(page.into(), title));
             match menu {
-                Menu::Workloads if children.is_empty() => {}
                 Menu::Workloads => drop(children.splice(0..0, own)),
                 _ => children.extend(own),
             }
@@ -217,7 +227,7 @@ impl ClusterPane {
     /// The kinds of the open group, above the list. A page without a group has no tabs.
     pub(super) fn render_tabs(&self, cluster: &Cluster, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let page_of = |k: &Arc<Kind>| key(&k.api.group, &k.api.kind);
-        let own = [Menu::Workloads, Menu::Network, Menu::Helm].into_iter().find(|menu| own_pages(*menu).iter().any(|(page, _)| *page == self.page));
+        let own = [Menu::Workloads, Menu::Network, Menu::Helm].into_iter().find(|menu| own_pages(cluster, *menu).any(|(page, _)| page == self.page));
         let menu = own.or_else(|| cluster.kinds.iter().find(|k| page_of(k) == self.page).map(|k| k.menu))?;
         if matches!(menu, Menu::Top | Menu::Custom) {
             return None;
@@ -225,7 +235,7 @@ impl ClusterPane {
         let p = pal(cx);
         let (active, line) = (p.layout_tabs_active_color, p.primary);
         let kinds = cluster.kinds.iter().filter(|k| k.menu == menu).map(|kind| (page_of(kind), SharedString::from(kind.title.to_string())));
-        let mut pages: Vec<(String, SharedString)> = own_pages(menu).iter().map(|(page, title)| ((*page).into(), (*title).into())).collect();
+        let mut pages: Vec<(String, SharedString)> = own_pages(cluster, menu).map(|(page, title)| (page.into(), title.into())).collect();
         if menu == Menu::Workloads { pages.extend(kinds) } else { drop(pages.splice(0..0, kinds)) }
         let tabs: Vec<_> = pages
             .into_iter()

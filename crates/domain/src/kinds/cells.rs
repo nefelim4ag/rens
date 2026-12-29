@@ -34,6 +34,17 @@ pub fn none(_: &Value) -> Cells {
     Vec::new()
 }
 
+/// The state of a custom resource whose CRD the user may not read. Most of them have one of these two fields.
+pub(crate) fn unknown(object: &Value) -> Cells {
+    let ready = || object.list("/status/conditions").iter().find(|c| c.str("/type") == "Ready");
+    let text = match (object.str("/status/phase"), ready().map(|c| c.str("/status"))) {
+        ("", Some("True")) => "Ready",
+        ("", Some(_)) => "Not ready",
+        (phase, _) => phase,
+    };
+    vec![Cell::text(text)]
+}
+
 /// The colour of the text of a pod status.
 pub(crate) const POD_STATUS: &[(&str, Tone)] = &[
     ("Running", Tone::Ok),

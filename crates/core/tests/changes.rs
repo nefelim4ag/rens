@@ -150,6 +150,128 @@ fn the_menu_knows_the_role() {
     });
 }
 
+/// A user who may read the pods everywhere, but not the namespaces, sees all pods.
+/// It needs only an API server, without nodes.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn a_role_for_one_kind_needs_no_namespaces() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let (name, rbac) = (unique_name("live"), "rbac.authorization.k8s.io");
+        let role = target(&cluster, rbac, "ClusterRole", None, &name);
+        role.create(json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}]})).await.unwrap();
+        let bound = target(&cluster, rbac, "ClusterRoleBinding", None, &name);
+        bound.create(json!({"roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": name}, "subjects": [{"kind": "User", "name": name, "apiGroup": rbac}]})).await.unwrap();
+        let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
+        config.auth_info.impersonate = Some(name.clone());
+        let settings = ClusterSettings::default();
+        let mut limited = cluster.refresh(&settings).await.unwrap();
+        limited.client = kube::Client::try_from(config).unwrap();
+        for _ in 0..50 {
+            // The server needs a moment to see the new role.
+            if let Ok(new) = limited.refresh(&settings).await {
+                limited = new;
+            }
+            if limited.kinds.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!((limited.kinds.len(), limited.namespaces.len()), (1, 0));
+        let pods = limited.kind("", "Pod").unwrap().clone();
+        // The app asks with the known namespaces when the user chose none.
+        let rows = limited.rows(pods.clone(), limited.query(&pods, &limited.namespaces).unwrap()).await.unwrap();
+        assert!(rows.iter().any(|row| row.namespace.as_deref() == Some("kube-system")));
+        for target in [role, bound] {
+            target.delete(Delete::Normal).await.unwrap();
+        }
+    });
+}
+
+/// A user who may list the namespaces, but read objects only in two of them, and watch nothing.
+/// It needs only an API server, without nodes.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn a_limited_role_sees_only_its_own() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let (name, rbac) = (unique_name("live"), "rbac.authorization.k8s.io");
+        let who = json!([{"kind": "User", "name": name, "apiGroup": rbac}]);
+        let own = target(&cluster, "", "Namespace", None, &name);
+        own.create(json!({})).await.unwrap();
+        let everywhere = target(&cluster, rbac, "ClusterRole", None, &name);
+        everywhere.create(json!({"rules": [{"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get", "list"]}]})).await.unwrap();
+        let bound = target(&cluster, rbac, "ClusterRoleBinding", None, &name);
+        bound.create(json!({"roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": name}, "subjects": who})).await.unwrap();
+        let mut made = vec![everywhere, bound];
+        let maps = json!({"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list"]});
+        let secrets = json!({"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]});
+        let widgets = json!({"apiGroups": ["example.com"], "resources": ["widgets"], "verbs": ["get", "list"]});
+        for (namespace, rules) in [("demo", json!([maps, secrets, widgets])), (&*name, json!([maps]))] {
+            let role = target(&cluster, rbac, "Role", Some(namespace), &name);
+            role.create(json!({ "rules": rules })).await.unwrap();
+            let binding = target(&cluster, rbac, "RoleBinding", Some(namespace), &name);
+            binding.create(json!({"roleRef": {"apiGroup": rbac, "kind": "Role", "name": name}, "subjects": who})).await.unwrap();
+            made.extend([role, binding]);
+        }
+
+        let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
+        config.auth_info.impersonate = Some(name.clone());
+        let settings = ClusterSettings::default();
+        let mut limited = cluster.refresh(&settings).await.unwrap();
+        limited.client = kube::Client::try_from(config).unwrap();
+        for _ in 0..50 {
+            // The server needs a moment to see the new roles.
+            if let Ok(new) = limited.refresh(&settings).await {
+                limited = new;
+            }
+            if limited.namespaces.len() == 2 && limited.custom.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(limited.namespaces, ["demo", &name]);
+        assert!(!limited.namespaces_are_fixed && !limited.shows("kube-system") && cluster.shows("kube-system"));
+        assert_eq!(limited.kinds.iter().map(|k| &*k.api.kind).collect::<Vec<_>>(), ["ConfigMap", "Namespace"]);
+
+        // The custom resource shows without the right to read its CRD.
+        assert_eq!(limited.custom.iter().map(|c| c.crd_name()).collect::<Vec<_>>(), ["widgets.example.com"]);
+        let widgets = limited.custom_kind(&limited.custom[0]).await.unwrap();
+        assert_eq!(widgets.columns.iter().map(|c| &*c.id).collect::<Vec<_>>(), ["name", "namespace", "status", "age"]);
+        assert_eq!(limited.query(&widgets, &[]).unwrap().namespaces, ["demo"]);
+
+        let maps = limited.kind("", "ConfigMap").unwrap().clone();
+        assert!(limited.query(&maps, &["kube-system".into()]).is_none());
+        assert!(!limited.may_create(&maps, &limited.namespaces).await && cluster.may_create(&maps, &[]).await);
+
+        // A secret opens by its name, although its list is not allowed.
+        assert!(limited.kind("", "Secret").is_none());
+        let secrets = limited.api("v1", "Secret").unwrap().clone();
+        let mut open = watch::object(limited.client.clone(), secrets, Some("demo".into()), "web-secret".into());
+        assert!(open.updates.next().await.unwrap().unwrap().is_some());
+
+        // A change comes without the right to watch.
+        let mut rows = limited.list(maps.clone(), limited.query(&maps, &[]).unwrap());
+        let (mut items, mut polled) = (Items::default(), false);
+        while !polled {
+            let update = rows.next().await;
+            polled = matches!(update, watch::Update::Polled);
+            items.apply(update).unwrap();
+        }
+        target(&cluster, "", "ConfigMap", Some(&name), "new").create(json!({})).await.unwrap();
+        let change = async {
+            while !items.iter().any(|row| &*row.name == "new") {
+                items.apply(rows.next().await).unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(25), change).await.unwrap();
+
+        for target in made.into_iter().chain([own]) {
+            target.delete(Delete::Normal).await.unwrap();
+        }
+    });
+}
+
 /// It needs only an API server, without nodes.
 #[test]
 #[ignore = "changes the kind cluster rens-test"]
@@ -535,7 +657,7 @@ fn new_objects_and_subjects() {
         let account = target(&cluster, "", "ServiceAccount", Some("demo"), &name);
         account.create(json!({})).await.unwrap();
         assert!(account.create(json!({})).await.is_err());
-        let all = names(&cluster.client, &account.api, &[]).await.unwrap();
+        let all = names(&cluster.client, &account.api, &Query::default()).await.unwrap();
         assert!(all.contains(&(Some("demo".into()), name.clone())));
 
         let binding = target(&cluster, RBAC, "RoleBinding", Some("demo"), &name);

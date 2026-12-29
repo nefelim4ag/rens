@@ -16,7 +16,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rens_core::format;
-use rens_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, Preferences};
+use rens_core::state::{HOTBAR_CELLS, Hotbar, HotbarEntity, HotbarItem, LastPage, Preferences};
 use rens_core::theme::Themes;
 use tracing::warn;
 
@@ -26,6 +26,7 @@ use crate::list::ListEvent;
 use self::catalog::{Catalog, general, web_link};
 use crate::dock::Dock;
 use crate::forms::{AddCluster, ClusterForm, Done};
+use crate::import::ImportPage;
 use crate::overview::OpenSettings;
 use crate::preferences::PreferencesPage;
 use crate::store::{Notice, Update, store};
@@ -60,6 +61,34 @@ pub enum Page {
     /// The settings of the app.
     Preferences,
     Welcome,
+    Import,
+}
+
+impl Page {
+    /// What the next start of Rens opens. `None`: the page before this one.
+    fn kept(&self) -> Option<LastPage> {
+        let (name, cluster) = match self {
+            Self::Catalog | Self::AddCluster => ("", ""),
+            Self::Terminal => ("terminal", ""),
+            Self::Cluster(id) => ("cluster", id.as_str()),
+            Self::Settings(id) => ("settings", id.as_str()),
+            Self::Preferences => ("preferences", ""),
+            Self::Welcome => ("welcome", ""),
+            Self::Import => return None,
+        };
+        Some(LastPage { name: name.into(), cluster: cluster.into() })
+    }
+
+    fn of(last: &LastPage) -> Self {
+        match last.name.as_str() {
+            "terminal" => Self::Terminal,
+            "cluster" => Self::Cluster(last.cluster.clone()),
+            "settings" => Self::Settings(last.cluster.clone()),
+            "preferences" => Self::Preferences,
+            "welcome" => Self::Welcome,
+            _ => Self::Catalog,
+        }
+    }
 }
 
 /// A page, and for a cluster the page inside it.
@@ -67,6 +96,8 @@ type Place = (Page, Option<String>);
 
 pub struct Shell {
     page: Page,
+    /// The page of the last run, while its cluster is not known and the user stays in the catalog.
+    last: Option<Page>,
     back: Vec<Place>,
     forward: Vec<Place>,
     clusters: HashMap<String, Entity<ClusterPane>>,
@@ -115,7 +146,13 @@ impl Shell {
                     pane.update(cx, |pane, cx| pane.ask_close_drawer(window, cx));
                 }
             }),
-            cx.observe(&store(cx), |this, _, cx| {
+            cx.observe_window_bounds(window, |_, window, cx| {
+                if let Some(place) = crate::place::now(window, cx) {
+                    store(cx).update(cx, |store, cx| store.keep_window(place, cx));
+                }
+            }),
+            cx.observe_in(&store(cx), window, |this, _, window, cx| {
+                this.open_last(window, cx);
                 this.restyle(cx);
                 cx.notify();
             }),
@@ -170,7 +207,25 @@ impl Shell {
             }
         })
         .detach();
-        Self { page: Page::Catalog, back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, catalog: Catalog::default(), form: None, terminals: None, hotbar_shown: false, palette: None, style: None, _subscriptions }
+        let state = &store(cx).read(cx).state;
+        let (is_first, last) = (state.first_start, Page::of(&state.last_page));
+        let mut this = Self { page: Page::Catalog, last: Some(last), back: Vec::new(), forward: Vec::new(), clusters: HashMap::new(), search, catalog: Catalog::default(), form: None, terminals: None, hotbar_shown: false, palette: None, style: None, _subscriptions };
+        if is_first {
+            this.show(Page::Import, window, cx);
+            (this.page, this.last) = (Page::Import, None);
+        }
+        this.open_last(window, cx);
+        this
+    }
+
+    /// Goes on where the user was in the last run. The kubeconfigs are read after the window opens, so a cluster can come later.
+    fn open_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.last.clone() else { return };
+        self.go(page, window, cx);
+        // Without the cluster the user stays in the catalog.
+        if store(cx).read(cx).is_read {
+            self.last = None;
+        }
     }
 
     fn stop(&mut self, cx: &mut App) {
@@ -295,6 +350,7 @@ impl Shell {
                 .gap(px(12.))
                 .child(div().text_size(px(24.)).text_color(p.text_color_accent).child("Welcome to Rens!"))
                 .child("The contexts of your kubeconfig files are in the catalog. You can add more files and folders there, or paste a kubeconfig.")
+                .child(link("Import from Kubeconfig, Freelens or OpenLens", "file_download", Page::Import))
                 .child(link("Browse Clusters in Catalog", "view_list", Page::Catalog))
                 .child(link("Open a Terminal", "terminal", Page::Terminal)),
         )
@@ -330,6 +386,12 @@ impl Shell {
                 self.form = Some(cx.new(|cx| ClusterForm::new(entry, window, cx)).into());
                 return true;
             }
+            Page::Import => {
+                let form = cx.new(ImportPage::new);
+                self._subscriptions.push(cx.subscribe_in(&form, window, |this, _, _: &Done, window, cx| this.go(Page::Catalog, window, cx)));
+                self.form = Some(form.into());
+                return true;
+            }
             Page::Preferences => {
                 let form = cx.new(|cx| PreferencesPage::new(window, cx));
                 self._subscriptions.push(cx.subscribe_in(&form, window, |this, _, _: &Done, window, cx| this.step(true, window, cx)));
@@ -350,7 +412,12 @@ impl Shell {
                 cx.notify();
             }));
             let own = id.clone();
-            self._subscriptions.push(cx.subscribe_in(&pane, window, move |this, _, _: &OpenSettings, window, cx| this.go(Page::Settings(own.clone()), window, cx)));
+            self._subscriptions.push(cx.subscribe_in(&pane, window, move |this, _, place: &OpenSettings, window, cx| {
+                this.go(Page::Settings(own.clone()), window, cx);
+                if let (OpenSettings::Namespaces, Some(Ok(form))) = (place, this.form.clone().map(AnyView::downcast::<ClusterForm>)) {
+                    form.read(cx).show_namespaces();
+                }
+            }));
             self.clusters.insert(id, pane);
         }
         true
@@ -359,6 +426,10 @@ impl Shell {
     /// Sets the page and returns the place where the user was.
     fn leave(&mut self, page: Page, cx: &mut App) -> Place {
         let inner = if let Page::Cluster(id) = &self.page { self.clusters.get(id).map(|c| c.read(cx).page().to_owned()) } else { None };
+        self.last = None;
+        if let Some(kept) = page.kept().filter(|kept| *kept != store(cx).read(cx).state.last_page) {
+            store(cx).update(cx, |store, cx| store.change(cx, |state| state.last_page = kept));
+        }
         let left = std::mem::replace(&mut self.page, page);
         self.restyle(cx);
         (left, inner)
@@ -788,7 +859,7 @@ impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.page {
             Page::Cluster(id) => self.clusters.get(id).map(|c| c.clone().into_any_element()),
-            Page::AddCluster | Page::Settings(_) | Page::Preferences => self.form.clone().map(IntoElement::into_any_element),
+            Page::AddCluster | Page::Settings(_) | Page::Preferences | Page::Import => self.form.clone().map(IntoElement::into_any_element),
             Page::Terminal => self.terminals.clone().map(IntoElement::into_any_element),
             Page::Welcome => Some(self.render_welcome(cx).into_any_element()),
             Page::Catalog => None,
@@ -934,6 +1005,72 @@ mod tests {
                 assert!(shell.read(cx).page == page, "navigation failed after clicking {button}");
             }
         }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_first_start_asks_what_to_import(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(crate::commands::init);
+        let (shell, window) = crate::store::test_window(profile.path(), cx, |window, cx| {
+            crate::store::store(cx).update(cx, |store, _| store.state.first_start = true);
+            Shell::new(window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(shell.read(cx).page == Page::Import);
+            window.click("start-empty", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let state = &crate::store::store(cx).read(cx).state;
+            assert!(shell.read(cx).page == Page::Catalog && !state.first_start && state.preferences.paths().is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_window_opens_the_last_page(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let text = "clusters: [{name: c, cluster: {server: 'https://127.0.0.1:1'}}]\ncontexts: [{name: one, context: {cluster: c, user: u}}]\n";
+        let entries = rens_core::kubeconfig::add_pasted(text, &profile.path().join("kubeconfigs")).unwrap();
+        let (shell, window) = open(profile.path(), cx);
+        let store = cx.update(|cx| crate::store::store(cx));
+        let page_after = |page: Page, cx: &mut TestAppContext| {
+            cx.update(|cx| store.update(cx, |store, _| store.state.last_page = page.kept().unwrap()));
+            let mut shell = None;
+            _ = cx.open_window(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)), |window, cx| {
+                let view = cx.new(|cx| Shell::new(window, cx));
+                shell = Some(view.clone());
+                Root::new(view, window, cx)
+            });
+            cx.run_until_parked();
+            shell.unwrap()
+        };
+        cx.update_window(window.into(), |_, window, cx| shell.update(cx, |shell, cx| shell.go(Page::Preferences, window, cx))).unwrap();
+        cx.update(|cx| assert_eq!(store.read(cx).state.last_page.name, "preferences"));
+        cx.simulate_window_resize(window.into(), gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(700.)));
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(store.read(cx).state.window.as_ref().map(|w| (w.width, w.height)), Some((900., 700.))));
+        let shell = page_after(Page::Welcome, cx);
+        cx.update(|cx| assert!(shell.read(cx).page == Page::Welcome && shell.read(cx).back.len() == 1));
+        // The kubeconfigs are still on their way.
+        cx.update(|cx| store.update(cx, |store, _| store.is_read = false));
+        let settings = Page::Settings(entries[0].id.clone());
+        let shell = page_after(settings.clone(), cx);
+        cx.update(|cx| {
+            assert!(shell.read(cx).page == Page::Catalog);
+            store.update(cx, |store, cx| store.add_clusters(entries.clone(), cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(shell.read(cx).page == settings));
+        // A cluster that is gone does not open later.
+        cx.update(|cx| store.update(cx, |store, cx| {
+            store.is_read = true;
+            store.remove_cluster(&entries[0], cx);
+        }));
+        let shell = page_after(settings, cx);
+        cx.update(|cx| store.update(cx, |store, cx| store.add_clusters(entries.clone(), cx)));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(shell.read(cx).page == Page::Catalog));
     }
 
     #[gpui_kit::test]

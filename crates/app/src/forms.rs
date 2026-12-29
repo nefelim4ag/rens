@@ -64,7 +64,7 @@ impl AddCluster {
     }
 }
 
-fn page(title: impl Into<SharedString>, cx: &App) -> Div {
+pub fn page(title: impl Into<SharedString>, cx: &App) -> Div {
     let p = pal(cx);
     let title = div().text_size(px(20.)).text_color(p.text_color_accent).child(title.into());
     div().w_full().max_w(px(740.)).flex().flex_col().gap(px(16.)).child(title)
@@ -229,6 +229,7 @@ pub struct ClusterForm {
     inputs: Vec<(Entity<InputState>, &'static Field)>,
     /// The own colours of the icon and of the accent.
     pickers: [Entity<ColorPickerState>; 2],
+    scroll: ScrollHandle,
     _changes: Vec<Subscription>,
 }
 
@@ -260,7 +261,13 @@ impl ClusterForm {
                 this.change(cx, |s| if ix == 0 { s.preferences.icon = Some(color) } else { s.preferences.accent_color = color });
             }));
         }
-        Self { entry, inputs, pickers, _changes }
+        Self { entry, inputs, pickers, scroll: ScrollHandle::new(), _changes }
+    }
+
+    pub fn show_namespaces(&self) {
+        if let Some(ix) = PARTS.iter().position(|(title, _)| *title == "Namespaces") {
+            self.scroll.scroll_to_top_of_item(ix + 1);
+        }
     }
 
     fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterSettings)) {
@@ -343,7 +350,7 @@ impl ClusterForm {
             let on = *on;
             this.change(cx, |settings| settings.preferences.skip_namespace_authorization_check = on);
         }));
-        let note = "The connection is then faster, but Rens can show kinds that you may not read. The settings of this part work after a reconnect.";
+        let note = "The connection is then faster, but Rens can show kinds that you may not read. The settings of this part work without a reconnect.";
         div().flex().flex_col().gap(px(8.)).child("Performance").child(check).child(div().text_size(px(12.)).text_color(pal(cx).text_color_secondary).child(note))
     }
 
@@ -429,12 +436,9 @@ impl Render for ClusterForm {
                 _ => part,
             });
         }
-        div().id("cluster-form").size_full().overflow_y_scroll().p(px(24.)).child(
-            page(format!("Settings: {}", self.entry.context), cx)
-                .child(div().text_color(p.text_color_secondary).child(format!("{} ({})", self.entry.path.display(), self.entry.server)))
-                .children(parts)
-                .child(metrics.pb(px(24.)))
-                .mx_auto(),
-        )
+        let head = page(format!("Settings: {}", self.entry.context), cx).child(div().text_color(p.text_color_secondary).child(format!("{} ({})", self.entry.path.display(), self.entry.server)));
+        // Each part is a child of its own, so the page can scroll to it.
+        let parts = [head].into_iter().chain(parts).chain([metrics.pb(px(24.))]).map(|part| part.flex_none().w_full().max_w(px(740.)).mx_auto());
+        div().id("cluster-form").size_full().overflow_y_scroll().track_scroll(&self.scroll).p(px(24.)).flex().flex_col().gap(px(16.)).children(parts)
     }
 }

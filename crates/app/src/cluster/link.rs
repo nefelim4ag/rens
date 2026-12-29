@@ -86,6 +86,11 @@ impl Health {
     }
 }
 
+/// The settings that say what Rens asks the cluster for.
+fn place(settings: &ClusterSettings) -> (Vec<String>, bool) {
+    (settings.accessible_namespaces.clone(), settings.preferences.skip_namespace_authorization_check)
+}
+
 impl ClusterPane {
     pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = Status::Connecting;
@@ -109,6 +114,7 @@ impl ClusterPane {
             self.entry = entry.clone();
         }
         let (settings, env, entry) = (store.settings(&self.entry.id), store.env(), self.entry.clone());
+        self.checked = place(&settings);
         let (progress, mut texts) = mpsc::unbounded::<String>();
         self._connect = cx.spawn_in(window, async move |this, cx| {
             let work = async move {
@@ -134,12 +140,11 @@ impl ClusterPane {
             _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(cluster) => {
-                        this.namespaces.update(cx, |filter, _| filter.all.clone_from(&cluster.namespaces));
                         this.follow_names(&cluster, cx);
                         let cluster = Arc::new(cluster);
                         this.open_dock(Link { cluster: cluster.clone(), entry: this.entry.clone() }, window, cx);
                         this.status = Status::Ready(cluster);
-                        this.refresh(cx);
+                        this.refresh(false, window, cx);
                         this.reopen(window, cx);
                         this.preload(cx);
                     }
@@ -152,6 +157,11 @@ impl ClusterPane {
 
     /// Keeps the names in the namespace filter up to date.
     pub(super) fn follow_names(&mut self, cluster: &Cluster, cx: &mut Context<Self>) {
+        self.namespaces.update(cx, |filter, cx| {
+            filter.all.clone_from(&cluster.namespaces);
+            cx.notify();
+        });
+        self._names = Task::ready(());
         let Some(kind) = cluster.kind("", "Namespace").filter(|_| !cluster.namespaces_are_fixed).cloned() else { return };
         let mut updates = cluster.list(kind, Query::default());
         self._names = cx.spawn(async move |this, cx| {
@@ -164,6 +174,9 @@ impl ClusterPane {
                 let mut names: Vec<_> = rows.iter().map(|row| row.name.to_string()).collect();
                 names.sort_unstable();
                 let shown = this.update(cx, |this, cx| {
+                    if let Status::Ready(cluster) = &this.status {
+                        names.retain(|name| cluster.shows(name));
+                    }
                     this.namespaces.update(cx, |filter, cx| {
                         filter.all = names;
                         cx.notify();
@@ -284,19 +297,38 @@ impl ClusterPane {
         });
     }
 
-    /// Finds new kinds and new permissions while the cluster stays connected.
-    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
-        self._refresh = cx.spawn(async move |this, cx| {
-            while Self::pause(&this, REFRESH, cx).await {
+    /// The user changed where Rens looks for objects. The connection and all tabs stay.
+    pub(super) fn check_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = place(&store(cx).read(cx).settings(&self.entry.id));
+        if self.is_ready() && now != self.checked {
+            self.checked = now;
+            self.refresh(true, window, cx);
+        }
+    }
+
+    /// Finds new kinds and new permissions while the cluster stays connected. With `at_once` the first time is now, and then the page opens again.
+    pub(super) fn refresh(&mut self, at_once: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self._refresh = cx.spawn_in(window, async move |this, cx| {
+            let mut at_once = at_once;
+            while at_once || Self::pause(&this, REFRESH, cx).await {
+                let reopens = std::mem::take(&mut at_once);
                 let asked = this.update(cx, |this, cx| match &this.status {
                     Status::Ready(cluster) => Some((cluster.clone(), store(cx).read(cx).settings(&this.entry.id))),
                     _ => None,
                 });
                 let Ok(Some((cluster, settings))) = asked else { return };
-                // The next try can be better. Until then the old list stays.
-                let Ok(cluster) = ask(async move { cluster.refresh(&settings).await }).await else { continue };
-                let cluster = Arc::new(cluster);
-                _ = this.update(cx, |this, cx| {
+                let cluster = match ask(async move { cluster.refresh(&settings).await }).await {
+                    Ok(cluster) => Arc::new(cluster),
+                    // The next try can be better. Until then the old list stays.
+                    Err(error) => {
+                        if reopens {
+                            // The user waits for the new settings.
+                            _ = this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(format!("Rens could not check your permissions with the new settings: {error}")), cx));
+                        }
+                        continue;
+                    }
+                };
+                _ = this.update_in(cx, |this, window, cx| {
                     if let Some(dock) = &this.dock {
                         dock.update(cx, |dock, cx| {
                             dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone());
@@ -304,8 +336,12 @@ impl ClusterPane {
                             cx.notify();
                         });
                     }
+                    this.follow_names(&cluster, cx);
                     this.status = Status::Ready(cluster);
                     this.customs.clear();
+                    if reopens {
+                        this.reopen(window, cx);
+                    }
                     cx.notify();
                 });
             }

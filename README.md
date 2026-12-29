@@ -66,10 +66,31 @@ The Windows and Linux builds pass the automated tests, but nobody has checked th
 windows by hand yet. The [feature checklist](docs/parity.md) lists each feature, its test
 status and every known difference.
 
-### Move from Freelens
+### The first start
 
-On its first start, Rens imports your clusters, hotbars, favorites and settings from Freelens.
-It only reads the Freelens files, so you can keep both apps.
+On its first start, Rens asks what to import:
+
+- **Kubeconfig**: the files in `~/.kube` and the files of the variable `KUBECONFIG`. Rens follows them from then on.
+- **Freelens** and **OpenLens**: the clusters, hotbars and settings, and the favorites of Freelens. Rens then follows the same kubeconfigs.
+  If you choose both, the settings come from Freelens.
+
+You can also choose other files, or start empty. Rens only reads the files of the other apps, so you can keep them.
+Later, **Import** on the Welcome page adds what is missing. It does not change your settings of Rens.
+
+After that, Rens opens the page, the cluster and the window where you stopped.
+
+### Limited access to a cluster
+
+Rens asks the cluster what your role allows and shows only that:
+
+- Namespaces, kinds and custom resources that you may not list are hidden. So are actions that your role refuses.
+- Custom resources also show when you may not read their definitions. Then the list has only the usual columns.
+- Without the right to watch, Rens reads a list again every 10 seconds. The list says so.
+- If you may not list the namespaces, add their names to **Accessible Namespaces** in the settings of the cluster.
+
+Some clusters, mostly managed ones, cannot tell all rights at once. Then Rens asks one question for each kind
+and namespace, but not longer than 5 seconds. What has no answer by then stays visible.
+Rens checks the role again every 15 minutes.
 
 ## Download
 

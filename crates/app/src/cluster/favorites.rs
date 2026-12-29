@@ -32,7 +32,7 @@ fn pages(cluster: &Cluster) -> Vec<Named<'_>> {
     }
     out.extend(of(Menu::Top).map(|k| Named { page: kind(k), group: None, title: &k.title, api: Some(&k.api) }));
     for (menu, _, group, _) in GROUPS {
-        out.extend(own_pages(menu).iter().map(|(page, title)| Named { page: (*page).into(), group: Some(group), title, api: None }));
+        out.extend(own_pages(cluster, menu).map(|(page, title)| Named { page: (*page).into(), group: Some(group), title, api: None }));
         out.extend(of(menu).map(|k| Named { page: kind(k), group: Some(group), title: &k.title, api: Some(&k.api) }));
     }
     out.extend(cluster.custom.iter().map(|c| Named { page: key(&c.api.group, &c.api.kind), group: Some("Custom Resources"), title: &c.api.kind, api: Some(&c.api) }));

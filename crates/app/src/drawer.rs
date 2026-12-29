@@ -539,13 +539,8 @@ impl Drawer {
             }
             // The cluster does not have this kind, or the user may not list it.
             let Some(kind) = self.cluster.kind(query.group, query.kind).cloned() else { continue };
-            let list = Query {
-                namespaces: query.namespace.iter().cloned().collect(),
-                fallback: self.cluster.namespaces.clone(),
-                labels: query.labels.clone(),
-                fields: query.fields.clone(),
-                ..Query::default()
-            };
+            let Some(place) = self.cluster.query(&kind, query.namespace.as_slice()) else { continue };
+            let list = Query { labels: query.labels.clone(), fields: query.fields.clone(), ..place };
             let mut updates = self.cluster.list(kind.clone(), list);
             let id = query.clone();
             let _watch = cx.spawn(async move |this, cx| {
@@ -594,11 +589,11 @@ impl Drawer {
             let feed = chart.read(cx).feed.clone();
             feed.update(cx, |feed, cx| feed.tick(range, cx));
         }
-        let pods = self.related.iter().find(|r| r.query.kind == "Pod").map(|r| r.query.namespace.clone());
-        if let Some(namespace) = pods.filter(|_| self.usages_asked.is_none_or(|t| t.elapsed() > USAGE_TIME)) {
+        let pods = self.related.iter().find(|r| r.query.kind == "Pod").and_then(|r| self.cluster.query(&r.kind, r.query.namespace.as_slice()));
+        if let Some(query) = pods.filter(|_| self.usages_asked.is_none_or(|t| t.elapsed() > USAGE_TIME)) {
             self.usages_asked = Some(Instant::now());
-            let (client, fallback) = (self.cluster.client.clone(), self.cluster.namespaces.clone());
-            let work = ask(async move { usage::pods(&client, namespace.as_slice(), &fallback).await });
+            let client = self.cluster.client.clone();
+            let work = ask(async move { usage::pods(&client, &query.namespaces, &query.fallback).await });
             self._usages = cx.spawn(async move |this, cx| {
                 // Without metrics-server the cells say that there is no number.
                 let usages = work.await.unwrap_or_default();
@@ -899,10 +894,6 @@ impl Drawer {
         let mut out = Vec::new();
         for item in self.dock.read(cx).items(&self.object) {
             let id = SharedString::from(format!("act-{}", item.title));
-            if item.denied {
-                out.push(denied_action(id, item.icon, item.title).into_any_element());
-                continue;
-            }
             if item.containers.len() < 2 {
                 out.push(action(id, item.icon, item.title).on_click(act(item.action)).test_support().into_any_element());
                 continue;
@@ -1082,7 +1073,7 @@ impl RelatedList {
                 (rows, Vec::new())
             }
             Update::Change(rows, deleted) => (rows, deleted),
-            Update::Complete | Update::Failed(..) => return,
+            Update::Complete | Update::Polled | Update::Failed(..) => return,
         };
         let (keep, drop): (Vec<_>, Vec<_>) = rows.into_iter().partition(wanted);
         for uid in deleted.into_iter().chain(drop.into_iter().map(|r| r.uid.clone())) {
@@ -1110,16 +1101,12 @@ pub fn title_bar(title: impl Into<SharedString>, cx: &App) -> Div {
     div().mx(px(-24.)).my(px(24.)).px(px(24.)).py(px(12.)).bg(p.drawer_subtitle_background).text_color(p.text_color_accent).child(title.into())
 }
 
-/// An action as an icon in the head of the panel. The caller adds the click.
-pub fn denied_action(id: impl Into<ElementId>, icon: &'static str, title: &str) -> Stateful<Div> {
-    action(id, icon, crate::act::denied(title)).cursor_default().opacity(0.4)
-}
-
 /// Why the buttons beside this text are off.
 pub fn read_only(cx: &App) -> Div {
     div().text_color(pal(cx).text_color_secondary).child("Your role does not allow you to change this.")
 }
 
+/// An action as an icon in the head of the panel. The caller adds the click.
 pub fn action(id: impl Into<ElementId>, icon: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
     let title = title.into();
     let label = title.clone();

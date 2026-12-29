@@ -23,10 +23,12 @@ mod forms;
 mod forwards;
 mod helm;
 mod icons;
+mod import;
 mod list;
 mod logs;
 mod metrics;
 mod overview;
+mod place;
 mod preferences;
 mod repositories;
 mod shell;
@@ -115,7 +117,12 @@ fn options(cx: &App) -> WindowOptions {
 /// The options of a window with the top bar of Rens. On Linux it also has the buttons of the window,
 /// so the desktop must not add a title bar above it.
 fn options_with_bar(cx: &App) -> WindowOptions {
-    WindowOptions { window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client), ..options(cx) }
+    let mut options = WindowOptions { window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client), ..options(cx) };
+    if let Some(place) = &store::store(cx).read(cx).state.window {
+        let (display, bounds) = place::again(place, cx);
+        (options.display_id, options.window_bounds) = (display, Some(bounds));
+    }
+    options
 }
 
 /// Why the app could not start.
@@ -174,6 +181,16 @@ fn start_log() {
 
 fn main() {
     start_log();
+    // mimalloc keeps the freed memory of a closed list until a later call gives it back. Without this thread it kept 63 MB, not 31 MB.
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    if let Err(error) = std::thread::Builder::new().name("rens-memory".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            mimalloc::collect(false);
+        }
+    }) {
+        warn!(%error, "cannot start the thread that gives memory back");
+    }
     // macOS makes the strokes of light text thicker. Freelens turns that off, and so does this setting of the app.
     #[cfg(target_os = "macos")]
     objc2_foundation::NSUserDefaults::standardUserDefaults().setInteger_forKey(0, objc2_foundation::ns_string!("AppleFontSmoothing"));

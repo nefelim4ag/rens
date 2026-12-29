@@ -1,5 +1,6 @@
 //! Everything Rens does that is not drawing: clusters, resources, actions and settings.
 
+mod access;
 pub mod actions;
 pub mod apply;
 pub mod cli;

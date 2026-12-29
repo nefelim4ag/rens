@@ -10,6 +10,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::{Method, Request, Response, Uri, header};
 use kube::client::Body;
+use kube::client::AuthError;
 use kube::config::{AuthInfo, KubeConfigOptions};
 pub use kube::config::Kubeconfig;
 use kube::{Client, Config};
@@ -104,7 +105,7 @@ impl Connection {
                 match &answer {
                     Ok(answer) if answer.status().is_client_error() || answer.status().is_server_error() => warn!(parent: &span, %method, path, status = answer.status().as_u16(), "the API server refused a request"),
                     Ok(answer) => debug!(parent: &span, %method, path, status = answer.status().as_u16(), "request"),
-                    Err(error) => warn!(parent: &span, %method, path, %error, "a request failed"),
+                    Err(error) => warn!(parent: &span, %method, path, error = without_login(error), "a request failed"),
                 }
                 answer
             }
@@ -147,6 +148,18 @@ impl Connection {
         info!(parent: &self.span, "connected again");
         Ok(())
     }
+}
+
+/// The text for the log. The error of a login program has all that the program printed, and that can be a token.
+fn without_login(error: &kube::Error) -> String {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<AuthError>() || matches!(error.downcast_ref(), Some(kube::Error::Auth(_))) {
+            return "cannot get the credentials".into();
+        }
+        cause = error.source();
+    }
+    error.to_string()
 }
 
 async fn answers(client: &Client) -> Result<()> {
@@ -313,6 +326,16 @@ pub mod tests {
 
     fn replace(connection: &Connection, client: Client) {
         connection.state.send_modify(|s| (s.client, s.number) = (Some(client), s.number + 1));
+    }
+
+    #[test]
+    fn the_log_has_no_output_of_a_login_program() {
+        let failed = || AuthError::AuthExec("t0ken".into());
+        for error in [kube::Error::Auth(failed()), kube::Error::Service(failed().into()), kube::Error::Service(kube::Error::Auth(failed()).into())] {
+            assert!(error.to_string().contains("t0ken"));
+            assert_eq!(without_login(&error), "cannot get the credentials");
+        }
+        assert!(without_login(&kube::Error::Service("closed".into())).contains("closed"));
     }
 
     #[test]

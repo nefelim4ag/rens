@@ -236,6 +236,57 @@ fn an_apply_changes_only_what_the_text_says() {
 
 #[test]
 #[ignore = "changes the kind cluster rens-test"]
+fn a_forward_of_a_service_goes_on_with_a_new_pod() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let name = unique_name("live");
+        let labels = json!({"app": name});
+        let script = "while true; do printf \"HTTP/1.0 200 OK\\r\\n\\r\\n$HOSTNAME\" | nc -l -p 8080; done";
+        let mut containers = containers(script);
+        containers[0]["ports"] = json!([{"name": "http", "containerPort": 8080}]);
+        for object in [
+            json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": "demo"},
+                "spec": {"replicas": 1, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels},
+                    "spec": {"terminationGracePeriodSeconds": 0, "containers": containers}}}}),
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": "demo"},
+                "spec": {"selector": labels, "ports": [{"port": 80, "targetPort": "http"}]}}),
+        ] {
+            text(&cluster, object).await.create().await.unwrap();
+        }
+        let deployment = target(&cluster, "apps", "Deployment", Some("demo"), &name);
+        until("start", &deployment, |d| d["status"]["readyReplicas"] == 1).await;
+
+        let wanted = Wanted { namespace: "demo".into(), kind: "Service".into(), name: name.clone(), port: 80, local: 0, addresses: "127.0.0.1".into() };
+        let mut forward = Forward::start(cluster.connection.clone(), wanted).await.unwrap().unwrap();
+        // The name of the pod that answers. A pod that starts or stops gives no answer.
+        let ask = async |port: u16, old: &str| {
+            let start = Instant::now();
+            loop {
+                let mut answer = String::new();
+                if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    _ = stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await;
+                    _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut answer)).await;
+                }
+                if let Some((_, pod)) = answer.split_once("\r\n\r\n").filter(|(_, pod)| pod.starts_with(&name) && *pod != old) {
+                    return pod.to_owned();
+                }
+                assert!(start.elapsed() < Duration::from_secs(40), "no answer: {answer}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let first = ask(forward.port, "").await;
+        target(&cluster, "", "Pod", Some("demo"), &first).delete(Delete::Force).await.unwrap();
+        assert_ne!(ask(forward.port, &first).await, first);
+        assert!(forward.is_running());
+
+        for (group, kind) in [("apps", "Deployment"), ("", "Service")] {
+            target(&cluster, group, kind, Some("demo"), &name).delete(Delete::Normal).await.unwrap();
+        }
+    });
+}
+
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
 fn a_pod_with_logs_resize_and_forward() {
     RUNTIME.block_on(async {
         let (cluster, cli) = test_cluster().await;

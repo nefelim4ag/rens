@@ -24,19 +24,21 @@ impl ClusterPane {
             list
         });
         self.show_list(list.clone(), helm::TABLE.into(), Rows::Releases, window, cx);
+        let storage = cluster.helm_storage();
+        let other = if storage == "Secret" { "ConfigMap" } else { "Secret" };
         // A release can have a megabyte.
-        let kinds: Vec<_> = ["Secret", "ConfigMap"].into_iter().filter_map(|name| {
+        let kinds: Vec<_> = [storage, other].into_iter().filter_map(|name| {
             let kind = cluster.kind("", name)?.clone();
             let query = Query { labels: RELEASE_LABELS.into(), page: 25, ..self.query(cluster, &kind, cx)? };
             Some((name, kind, query))
         }).collect();
-        let hidden = (!kinds.iter().any(|(name, ..)| *name == "Secret")).then_some("You may not list Secrets here. Helm keeps its releases there.");
-        if let (true, Some(hidden)) = (kinds.is_empty(), hidden) {
-            return list.update(cx, |list, cx| list.set_error(Some(hidden.into()), cx));
+        let hidden = (!kinds.iter().any(|(name, ..)| *name == storage)).then(|| format!("You may not list {storage}s here. Helm keeps its releases there."));
+        if let (true, Some(hidden)) = (kinds.is_empty(), &hidden) {
+            return list.update(cx, |list, cx| list.set_error(Some(hidden.clone().into()), cx));
         }
         let lists: Vec<_> = kinds.into_iter().map(|(name, kind, query)| (name, cluster.follow(kind, query, move |object| Release::read(name, object)))).collect();
         self._watch = cx.spawn_in(window, async move |this, cx| {
-            // The first list has the default place of releases, so the screen waits for it.
+            // The first list has the usual place of releases, so the screen waits for it.
             let mut lists: Vec<_> = lists.into_iter().map(|(_, list)| (list, Items::default(), false)).collect();
             loop {
                 let next = lists.iter_mut().enumerate().map(|(ix, (list, ..))| Box::pin(async move { (ix, list.next().await) }));
@@ -49,9 +51,9 @@ impl ClusterPane {
                     continue;
                 }
                 let all = latest(lists.iter().flat_map(|(_, items, _)| items.iter()));
-                // An empty list of ConfigMaps does not mean that there are no releases.
+                // An empty list of the other kind does not mean that there are no releases.
                 let errors: Vec<_> = lists.iter().filter_map(|(_, items, _)| items.error()).collect();
-                let error = Some(errors.join("\n")).filter(|e| !e.is_empty()).or_else(|| hidden.filter(|_| all.is_empty()).map(str::to_owned));
+                let error = Some(errors.join("\n")).filter(|e| !e.is_empty()).or_else(|| hidden.clone().filter(|_| all.is_empty()));
                 if this.update_in(cx, |this, window, cx| this.show_releases(all, error, window, cx)).is_err() {
                     return;
                 }

@@ -135,11 +135,15 @@ impl<T: Item> Items<T> {
 
     /// The updates that make the same state in another list.
     pub fn replay(&self) -> Vec<Update<T>> {
-        let has = |scope: &Option<Arc<str>>| self.scopes.contains(&None) || self.scopes.contains(scope);
-        let of = |scope: &Option<Arc<str>>| self.rows.values().filter(|row| scope.is_none() || row.namespace() == scope.as_ref()).cloned().collect();
-        let mut out: Vec<_> = self.scopes.iter().map(|scope| Update::Reset(scope.clone(), of(scope))).collect();
+        // One pass over the rows, because a list can have many namespaces and the UI can wait for this.
+        let is_whole = self.scopes.contains(&None);
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for row in self.rows.values() {
+            groups.entry(row.namespace().filter(|_| !is_whole)).or_default().push(row.clone());
+        }
+        let mut out: Vec<_> = self.scopes.iter().map(|scope| Update::Reset(scope.clone(), groups.remove(&scope.as_ref()).unwrap_or_default())).collect();
         // The first pages of a list that is not complete.
-        let pages: Vec<_> = self.rows.values().filter(|row| !has(&row.namespace().cloned())).cloned().collect();
+        let pages: Vec<_> = groups.into_values().flatten().collect();
         if !pages.is_empty() {
             out.push(Update::Change(pages, Vec::new()));
         }
@@ -297,6 +301,8 @@ mod tests {
         let updates = [
             Update::Change(rows(1, "b"), Vec::new()),
             Update::Reset(Some("a".into()), rows(2, "a")),
+            Update::Reset(Some("d".into()), rows(3, "d")),
+            Update::Reset(Some("e".into()), Vec::new()),
             Update::Failed(Some("c".into()), "no".into()),
             Update::Complete,
             Update::Reset(None, rows(3, "a")),

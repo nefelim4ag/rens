@@ -256,7 +256,7 @@ impl EditView {
             })
             .boxed()
         });
-        self.send(steps.collect(), close, window, cx);
+        self.send(steps.collect(), false, close, window, cx);
         Ok(())
     }
 
@@ -264,8 +264,8 @@ impl EditView {
         self.dock.upgrade().and_then(|dock| dock.read(cx).place(cx)).ok_or_else(|| "The cluster is disconnected.".into())
     }
 
-    /// Makes the objects one after another, because one can need the one before it. Then it asks about those that exist.
-    fn send(&mut self, steps: Vec<BoxFuture<'static, rens_core::Result<Step>>>, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Makes the objects one after another, because one can need the one before it. Then it asks about those that exist. `again` means that the user said yes to that, but the objects are different now.
+    fn send(&mut self, steps: Vec<BoxFuture<'static, rens_core::Result<Step>>>, again: bool, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
         cx.notify();
         let sent = self.editor.read(cx).value().to_string();
@@ -285,7 +285,8 @@ impl EditView {
                 this.busy = false;
                 let is_wrong = !problems.is_empty();
                 if !existing.is_empty() {
-                    problems.push(format!("These objects exist already, and nothing changed them: {}", existing.iter().map(|(wanted, _)| wanted.title()).collect::<Vec<_>>().join(", ")));
+                    let what = if again { "These objects changed in the cluster. Your changes were not applied" } else { "These objects exist already, and nothing changed them" };
+                    problems.push(format!("{what}: {}", existing.iter().map(|(wanted, _)| wanted.title()).collect::<Vec<_>>().join(", ")));
                 }
                 this.error = (!problems.is_empty()).then(|| problems.join("\n").into());
                 if problems.is_empty() {
@@ -297,13 +298,20 @@ impl EditView {
                 if !existing.is_empty() {
                     let view = cx.entity().downgrade();
                     let reviews = existing.iter().map(|(wanted, plan)| Review::of_plan(wanted, Ok(plan))).collect();
-                    review("These objects exist already. Do you want to change them to your text?", reviews, window, cx, Some(("Apply", Rc::new(move |window, cx| {
+                    let question = if again { "These objects changed after you saw them. Do you want to change them to your text?" } else { "These objects exist already. Do you want to change them to your text?" };
+                    review(question, reviews, window, cx, Some(("Apply", Rc::new(move |window, cx| {
                         let steps = existing.iter().map(|(wanted, plan)| {
-                            let (wanted, uid) = (wanted.clone(), plan.before.str("/metadata/uid").to_owned());
-                            run(async move { wanted.apply(Some(&uid)).await.map(|made| Step::Made(made, "updated")) }).boxed()
+                            let (wanted, seen) = (wanted.clone(), plan.before.clone());
+                            run(async move {
+                                match wanted.apply(&seen).await {
+                                    Err(Error::Conflict(_)) => wanted.plan().await.map(|plan| Step::Exists(Box::new((wanted, plan)))),
+                                    made => made.map(|made| Step::Made(made, "updated")),
+                                }
+                            })
+                            .boxed()
                         });
                         // The tab can be closed while the dialog is open. It closes only when no other problem is left.
-                        _ = view.update(cx, |view, cx| view.send(steps.collect(), close && !is_wrong, window, cx));
+                        _ = view.update(cx, |view, cx| view.send(steps.collect(), true, close && !is_wrong, window, cx));
                     }))));
                 }
                 cx.notify();

@@ -312,8 +312,14 @@ fn an_apply_changes_only_what_the_text_says() {
             assert_eq!((&plan.before["metadata"]["labels"], &plan.after["metadata"]["labels"], &plan.removed), (&json!({"old": "1"}), &json!({}), &vec![]));
             assert_eq!(map.get().await.unwrap(), plan.before);
 
-            assert!(matches!(new.apply(Some("other")).await, Err(Error::Conflict(_))));
-            new.apply(plan.before["metadata"]["uid"].as_str()).await.unwrap();
+            let mut other = plan.before.clone();
+            other["metadata"]["uid"] = "other".into();
+            assert!(matches!(new.apply(&other).await, Err(Error::Conflict(_))));
+            // Somebody changes a value after the user saw the plan.
+            maps.patch(&name, &params, &Patch::Merge(json!({"data": {"c": "3"}}))).await.unwrap();
+            assert!(matches!(new.apply(&plan.before).await, Err(Error::Conflict(_))));
+            maps.patch(&name, &params, &Patch::Merge(json!({"data": {"c": "2"}}))).await.unwrap();
+            new.apply(&plan.before).await.unwrap();
             let now = map.get().await.unwrap();
             assert_eq!((&now["data"], &now["metadata"]["labels"]), (&plan.after["data"], &Value::Null));
             let last = now["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"].as_str();
@@ -327,9 +333,9 @@ fn an_apply_changes_only_what_the_text_says() {
             wrong["dataa"] = json!({});
             let wrong = text(&cluster, wrong).await;
             assert!(wrong.plan().await.unwrap_err().to_string().contains("dataa"));
-            assert!(wrong.apply(now["metadata"]["uid"].as_str()).await.unwrap_err().to_string().contains("dataa"));
+            assert!(wrong.apply(&now).await.unwrap_err().to_string().contains("dataa"));
             map.delete(Delete::Normal).await.unwrap();
-            assert!(matches!(new.apply(Some("x")).await, Err(Error::Gone(_))));
+            assert!(matches!(new.apply(&now).await, Err(Error::Gone(_))));
         }
         // The editor shows a save before it makes it, and a field that the server does not know is an error.
         let name = unique_name("live");
@@ -545,6 +551,29 @@ fn cron_job_and_node() {
         drop(shell);
         tokio::task::spawn_blocking(cli::finish).await.unwrap();
         until("node shell", &pod, Value::is_null).await;
+    });
+}
+
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn only_one_of_many_applies_at_the_same_time_wins() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let name = unique_name("live");
+        let object = |value: String| json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "demo"}, "data": {"k": value}});
+        text(&cluster, object("first".into())).await.create().await.unwrap();
+        let map = target(&cluster, "", "ConfigMap", Some("demo"), &name);
+        for round in 0..5 {
+            // All users saw the same object.
+            let seen = map.get().await.unwrap();
+            let texts = futures::future::join_all((0..8).map(|n| text(&cluster, object(format!("{round}-{n}"))))).await;
+            let answers = futures::future::join_all(texts.iter().map(|text| text.apply(&seen))).await;
+            assert!(answers.iter().all(|answer| matches!(answer, Ok(_) | Err(Error::Conflict(_)))), "{answers:?}");
+            let made: Vec<_> = answers.iter().flatten().collect();
+            assert_eq!(made.len(), 1, "round {round}");
+            assert_eq!(map.get().await.unwrap()["data"], made[0]["data"]);
+        }
+        map.delete(Delete::Normal).await.unwrap();
     });
 }
 

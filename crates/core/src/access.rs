@@ -17,7 +17,7 @@ use crate::cluster::{optional, timed};
 /// How many requests run at the same time.
 const AT_ONCE: usize = 16;
 
-/// The most questions about single kinds, and the time for all of them. The user waits for this.
+/// The most questions about the kinds that are not `MAIN`, and the time for all questions. The user waits for this.
 const QUESTIONS: usize = 1000;
 const TIME: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
@@ -103,12 +103,11 @@ async fn rules(client: &Client, namespace: String, strict: bool) -> Result<(Stri
 
 /// The answers for each kind, in the whole cluster or in a namespace. What has no answer in time is not in the map.
 async fn answers(client: &Client, questions: Vec<(Name, Option<String>)>, end: Instant, strict: bool) -> Result<HashMap<(Name, Option<String>), bool>> {
-    // shortcut: questions after the first 1000 stay open, and such a kind is shown. Ask by group if a role needs more of them.
     let one = |question: (Name, Option<String>)| async move {
         let answer = may(client, listing(&question.0, question.1.as_deref())).await;
         optional(answer, strict).map(|answer| answer.flatten().map(|answer| (question, answer)))
     };
-    let mut all = futures::stream::iter(questions.into_iter().take(QUESTIONS)).map(one).buffer_unordered(AT_ONCE);
+    let mut all = futures::stream::iter(questions).map(one).buffer_unordered(AT_ONCE);
     let mut found = HashMap::new();
     while let Ok(Some(answer)) = tokio::time::timeout_at(end, all.next()).await {
         found.extend(answer?);
@@ -137,12 +136,14 @@ impl Access {
         let is_main = |kind: &Name| MAIN.contains(&(kind.0.as_str(), kind.1.as_str()));
         kinds.sort_by_key(|(kind, _)| !is_main(kind));
         let is_possible = |kind: &Name| by_namespace.iter().all(|(_, rules)| !rules.complete || rules.allow("list", kind));
-        let of_cluster = |main: bool| kinds.iter().filter(|(kind, _)| is_main(kind) == main && is_possible(kind)).map(|(kind, _)| (kind.clone(), None)).collect();
+        // shortcut: questions after the first 1000 stay open, and such a kind is shown. Ask by group if a role needs more of them.
+        let of_cluster = |main: bool| kinds.iter().filter(|(kind, _)| is_main(kind) == main && is_possible(kind)).map(|(kind, _)| (kind.clone(), None)).take(QUESTIONS).collect();
         let is_open = |rules: &Rules, kind: &Name| !rules.complete && !rules.allow("list", kind);
         // The main kinds tell which namespaces are important, so the time goes to them first.
         let mut whole = answers(client, of_cluster(true), end, strict).await?;
-        let refused = kinds.iter().filter(|(kind, _)| is_main(kind) && whole.get(&(kind.clone(), None)) == Some(&false));
-        let first = refused.flat_map(|(kind, _)| by_namespace.iter().filter(|(_, rules)| is_open(rules, kind)).map(|(n, _)| (kind.clone(), Some(n.clone())))).collect();
+        let refused: Vec<_> = kinds.iter().filter(|(kind, _)| is_main(kind) && whole.get(&(kind.clone(), None)) == Some(&false)).map(|(kind, _)| kind).collect();
+        // One namespace after another: when the time ends, only the few that Rens asks about at that moment have a part of the answers. Only the time limits these questions, because they decide what is hidden.
+        let first = by_namespace.iter().flat_map(|(n, rules)| refused.iter().filter(|kind| is_open(rules, kind)).map(|kind| ((*kind).clone(), Some(n.clone())))).collect();
         let mut single = answers(client, first, end, strict).await?;
         whole.extend(answers(client, of_cluster(false), end, strict).await?);
         // `None` here: the server did not tell, so the list itself will.
@@ -154,15 +155,17 @@ impl Access {
             !kinds.iter().filter(|(kind, _)| is_main(kind)).any(|(kind, _)| rules.allow("list", kind) || single.get(&(kind.clone(), Some(n.clone()))) == Some(&true))
         });
         let rest: Vec<_> = kinds.iter().filter(|(kind, namespaced)| *namespaced && !is_main(kind) && everywhere(kind) == Some(false)).map(|(kind, _)| kind).collect();
-        let parts = order.iter().flat_map(|(n, rules)| rest.iter().filter(|kind| is_open(rules, kind)).map(|kind| ((*kind).clone(), Some(n.clone())))).collect();
+        let parts = order.iter().flat_map(|(n, rules)| rest.iter().filter(|kind| is_open(rules, kind)).map(|kind| ((*kind).clone(), Some(n.clone())))).take(QUESTIONS).collect();
         single.extend(answers(client, parts, end, strict).await?);
 
         // What the role allows in the whole cluster, or perhaps there, says nothing about one namespace.
         let own: Vec<_> = kinds.iter().filter(|(kind, namespaced)| *namespaced && (everywhere(kind) == Some(false) || is_main(kind) && everywhere(kind).is_none())).map(|(kind, _)| kind).collect();
         let is_shown = |namespace: &String, rules: &Rules| {
-            let mut told = own.iter().filter_map(|kind| single.get(&((*kind).clone(), Some(namespace.clone()))));
-            // Without any answer perhaps the server is only slow.
-            own.iter().any(|kind| rules.allow("list", kind)) || !rules.complete && (told.clone().next().is_none() || told.any(|yes| *yes))
+            let told = |kind: &Name| single.get(&(kind.clone(), Some(namespace.clone()))).copied();
+            // shortcut: a namespace with a part of the answers can get hidden when the time ends. Keep `unknown` next to yes and no if users miss one.
+            // Without any answer about a main kind perhaps the server is only slow. A refusal of another kind does not tell enough.
+            let is_unknown = || !own.iter().any(|kind| is_main(kind) && told(kind).is_some());
+            own.iter().any(|kind| rules.allow("list", kind)) || !rules.complete && (is_unknown() || own.iter().any(|kind| told(kind) == Some(true)))
         };
         let shown: BTreeSet<_> = by_namespace.iter().filter(|(n, rules)| is_shown(n, rules)).map(|(n, _)| n.clone()).collect();
         let is_wide = |all: bool| kinds.iter().any(|(kind, namespaced)| *namespaced && (all || is_main(kind)) && everywhere(kind) == Some(true));
@@ -201,16 +204,24 @@ impl Access {
         self.0.as_ref().and_then(|known| known.shown.as_ref()).is_none_or(|shown| shown.contains(namespace))
     }
 
+    /// Shows these namespaces too, because the user named them.
+    pub(crate) fn show(&mut self, names: &[String]) {
+        if let Some(shown) = self.0.as_mut().and_then(|known| known.shown.as_mut()) {
+            shown.extend(names.iter().cloned());
+        }
+    }
+
     /// Those of `selected` where the user may list the kind. An empty list means the whole cluster, and `None` means nowhere.
     pub(crate) fn narrow(&self, api: &ApiResource, selected: &[String]) -> Option<Vec<String>> {
         let Some(known) = &self.0 else { return Some(selected.to_vec()) };
-        match known.lists.get(&name(api))? {
-            // The filter does not show the other namespaces, so their objects stay out too.
-            Place::Everywhere if selected.is_empty() && known.shown.is_some() => Some(known.shown.iter().flatten().cloned().collect()).filter(|names: &Vec<_>| !names.is_empty()),
-            Place::Everywhere => Some(selected.to_vec()),
-            Place::In(names) if selected.is_empty() => Some(names.iter().cloned().collect()),
-            Place::In(names) => Some(selected.iter().filter(|n| names.contains(*n)).cloned().collect()).filter(|left: &Vec<_>| !left.is_empty()),
-        }
+        let names = match (known.lists.get(&name(api))?, &known.shown) {
+            (Place::In(names), _) => names,
+            // The filter does not show the other namespaces, so their objects stay out too. An older choice of the user can still name one.
+            (Place::Everywhere, Some(shown)) => shown,
+            (Place::Everywhere, None) => return Some(selected.to_vec()),
+        };
+        let left: Vec<_> = if selected.is_empty() { names.iter().cloned().collect() } else { selected.iter().filter(|n| names.contains(*n)).cloned().collect() };
+        Some(left).filter(|left| !left.is_empty())
     }
 }
 
@@ -346,9 +357,16 @@ pub(crate) mod tests {
         let events = || rule(&["events"], &["list"]);
         let rules = move |namespace: &str| if namespace == "a" { told(&[events(), rule(&["pods"], &["list"])], false) } else { told(&[events()], false) };
         let (client, _) = server(rules, |_, resource, namespace| Some(resource == "events" && namespace.is_empty()));
-        let access = load(&client, &["a", "b"]);
+        let mut access = load(&client, &["a", "b"]);
         assert!(access.shows("a") && !access.shows("b") && access.may_list(&api("Event")));
         assert_eq!(places(&access, "Event", &[]), Some(vec!["a".into()]));
+        // The user chose `b` before the role changed.
+        assert_eq!(places(&access, "Event", &["a", "b"]), Some(vec!["a".into()]));
+        assert_eq!(places(&access, "Event", &["b"]), None);
+        // The user named `b` in the settings, so the filter offers it.
+        access.show(&["b".into()]);
+        assert_eq!(places(&access, "Event", &["b"]), Some(vec!["b".into()]));
+        assert_eq!(places(&access, "Pod", &["b"]), None);
         // Without a namespace of its own the user would see nothing.
         let access = load(&client, &["b", "c"]);
         assert!(access.shows("b") && access.shows("c"));
@@ -384,6 +402,40 @@ pub(crate) mod tests {
         assert_eq!(names.iter().filter(|n| access.shows(n)).collect::<Vec<_>>(), ["n7", "n149"]);
         // No list asks a namespace that is hidden.
         assert!(KINDS.iter().filter(|k| k.namespaced).all(|k| access.narrow(&k.api, &[]).is_none_or(|names| !names.is_empty() && names.iter().all(|n| access.shows(n)))));
+    }
+
+    #[test]
+    fn the_last_of_many_namespaces_stays() {
+        // The main kinds alone need more than 1000 questions.
+        let names: Vec<_> = (0..300).map(|n| format!("n{n}")).collect();
+        let (client, _) = server(|_| told(&[], true), |_, resource, namespace| Some((resource, namespace) == ("secrets", "n299")));
+        let kinds: Vec<_> = KINDS.iter().map(|k| (k.api.clone(), k.namespaced)).collect();
+        let access = RUNTIME.block_on(Access::load(&client, &names, &kinds, false)).unwrap();
+        assert_eq!(names.iter().filter(|n| access.shows(n)).collect::<Vec<_>>(), ["n299"]);
+        assert_eq!(places(&access, "Secret", &[]), Some(vec!["n299".into()]));
+    }
+
+    #[test]
+    fn a_namespace_without_an_answer_about_the_main_kinds_stays() {
+        // In `b` the server tells only about the events.
+        let (client, _) = server(|_| told(&[], true), |_, resource, namespace| Some((resource, namespace) == ("pods", "a")));
+        let failing = |namespace: &str, resource: &str| namespace == "b" && resource != "events";
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let client = client.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = body.collect_bytes().await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                if failing(body.str("/spec/resourceAttributes/namespace"), body.str("/spec/resourceAttributes/resource")) {
+                    let status = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": "no", "code": 500});
+                    return Ok(http::Response::builder().status(500).body(kube::client::Body::from(status.to_string().into_bytes())).unwrap());
+                }
+                client.send(http::Request::from_parts(parts, bytes.to_vec().into())).await
+            }
+        });
+        let _context = RUNTIME.enter();
+        let access = load(&Client::new(service, "default"), &["a", "b"]);
+        assert!(access.shows("a") && access.shows("b"));
     }
 
     #[test]

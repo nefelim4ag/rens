@@ -324,7 +324,7 @@ impl ClusterPane {
             self.close_list(cx);
         } else if page == FORWARDS {
             self.open_forwards(window, cx);
-        } else if page == RELEASES && cluster.kind("", "Secret").is_some() {
+        } else if page == RELEASES && cluster.can_list_helm_releases() {
             self.open_releases(&cluster, window, cx);
         } else if page == CHARTS {
             self.open_charts(window, cx);

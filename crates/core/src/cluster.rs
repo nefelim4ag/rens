@@ -123,6 +123,8 @@ async fn load(client: Client, connection: Connection, watches: Watches, version:
         // The user named these, so they stay.
         if settings.accessible_namespaces.is_empty() {
             namespaces.retain(|name| access.shows(name));
+        } else {
+            access.show(&namespaces);
         }
     }
     let single = kinds.iter().map(|k| &k.api).chain(custom.iter().map(|c| &c.api)).filter(|api| !access.may_list(api) && access.may_get(api)).cloned().collect();
@@ -231,6 +233,20 @@ impl Cluster {
         self.kinds.iter().find(|k| k.api.kind == kind && k.api.group == group)
     }
 
+    /// The kind of the objects where Helm keeps its releases: secrets, unless the user chose the config maps with `HELM_DRIVER`.
+    pub fn helm_storage(&self) -> &'static str {
+        match self.connection.variable("HELM_DRIVER") {
+            // Helm knows both names, only in small letters.
+            Some("configmap" | "configmaps") => "ConfigMap",
+            _ => "Secret",
+        }
+    }
+
+    /// Whether the user can see releases. The right to list config maps alone says nothing, because Helm usually keeps none there.
+    pub fn can_list_helm_releases(&self) -> bool {
+        ["Secret", self.helm_storage()].iter().any(|kind| self.kind("", kind).is_some())
+    }
+
     /// Reads the CRD of a custom resource for its columns. A user who may not read it gets a few usual ones.
     pub async fn custom_kind(&self, resource: &CustomResource) -> Result<Kind> {
         let crd = KINDS.iter().find(|k| k.menu == Menu::Custom).ok_or_else(|| Error::Invalid("no kind for CRDs".into()))?;
@@ -277,6 +293,26 @@ pub mod tests {
             single: Vec::new(),
             asks_rights: true,
             rights: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn the_releases_show_where_helm_keeps_them() {
+        use futures::StreamExt;
+        let client = crate::connection::tests::server(|_| futures::stream::empty().boxed());
+        let shows = |kinds: &[&str], driver: Option<&str>| {
+            let mut cluster = cluster(client.clone());
+            cluster.kinds.retain(|kind| kinds.contains(&&*kind.api.kind));
+            let env = driver.map(|driver| ("HELM_DRIVER".into(), driver.into())).into_iter().collect();
+            cluster.connection = crate::connection::tests::connection_with(client.clone(), env);
+            cluster.can_list_helm_releases()
+        };
+        let (secrets, maps) = (&["Secret"][..], &["ConfigMap"][..]);
+        for driver in [None, Some(""), Some("secret"), Some("configmap"), Some("configmaps")] {
+            let is_map = driver.is_some_and(|driver| driver.starts_with("configmap"));
+            assert!(shows(&["Secret", "ConfigMap"], driver) && shows(secrets, driver), "{driver:?}");
+            assert_eq!(shows(maps, driver), is_map, "{driver:?}");
+            assert!(!shows(&[], driver) && !shows(&["Pod"], driver), "{driver:?}");
         }
     }
 

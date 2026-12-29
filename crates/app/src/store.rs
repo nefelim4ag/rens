@@ -267,14 +267,11 @@ impl Store {
                         return;
                     }
                 }
-                if let Some((entries, problems)) = found {
+                let is_new = if let Some((entries, problems)) = found {
                     let updated = this.update(cx, |this, cx| {
                         // The user added or deleted a cluster in the meantime, so this answer is too old.
                         if this.sources() != asked {
                             return false;
-                        }
-                        if has_env && !std::mem::replace(&mut this.is_read, true) {
-                            cx.notify();
                         }
                         if this.found != entries || this.notes != problems {
                             this.notes = problems;
@@ -282,11 +279,20 @@ impl Store {
                         }
                         true
                     });
-                    match updated {
-                        Ok(true) => {}
-                        Ok(false) => last.clear(),
-                        Err(_) => return,
-                    }
+                    let Ok(is_new) = updated else { return };
+                    is_new
+                } else {
+                    true
+                };
+                if !is_new {
+                    last.clear();
+                } else if has_env {
+                    // Often the answer of the shell adds no files, and then nothing else tells that the clusters are complete.
+                    _ = this.update(cx, |this, cx| {
+                        if !std::mem::replace(&mut this.is_read, true) {
+                            cx.notify();
+                        }
+                    });
                 }
                 let pause = cx.background_executor().timer(Duration::from_secs(3));
                 // The clusters of `KUBECONFIG` come as soon as the login shell answers.
@@ -624,9 +630,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use futures::FutureExt as _;
-    use gpui_kit::{Task, TestAppContext};
+    use gpui_kit::{AppContext as _, Task, TestAppContext};
     use rens_core::shell_env::Env;
-    use super::{Notice, init_test_profile, scan, store};
+    use super::{Notice, Store, init_test_profile, scan, store};
 
     #[gpui_kit::test]
     fn a_failed_save_is_told_and_tried_again(cx: &mut TestAppContext) {
@@ -670,6 +676,29 @@ mod tests {
         assert!(sources(&files).contains(&files.clone().into()));
         // The folder of the app is not the one of the shell, so such a path has no meaning here.
         assert!(!sources("config").contains(&"config".into()));
+    }
+
+    #[gpui_kit::test]
+    fn the_clusters_are_complete_when_the_shell_answered(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::write(profile.path().join("config"), "contexts: [{name: a, context: {cluster: c, user: ''}}]\nclusters: [{name: c, cluster: {server: 'https://c'}}]\n").unwrap();
+        cx.update(|cx| init_test_profile(profile.path(), cx));
+        let store = cx.update(|cx| store(cx));
+        let (say, said) = futures::channel::oneshot::channel::<()>();
+        cx.update(|cx| store.update(cx, |store, cx| {
+            store.state.preferences.sync(&[profile.path().join("config")]);
+            store.is_read = false;
+            store.env = cx.background_spawn(async move {
+                _ = said.await;
+                Ok(Arc::new(Env::new()))
+            }).shared();
+            store._sync = Store::follow_files(cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!((store.read(cx).entries.len(), store.read(cx).is_read), (1, false)));
+        say.send(()).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(store.read(cx).is_read));
     }
 
     #[test]

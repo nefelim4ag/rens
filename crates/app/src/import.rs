@@ -29,12 +29,13 @@ struct Found {
 /// Reads the files and changes nothing.
 fn look(own: &Path, env: Option<&Env>) -> Vec<Found> {
     let count = |state: &State, env| scan(&sources(state, own, env), &[]).0.len();
+    // It is here also without a cluster, because the user can get a kubeconfig later.
     let kubeconfig = Found { title: KUBECONFIG, clusters: count(&State::default(), env), app: None, notes: Vec::new() };
     let apps = APPS.into_iter().filter_map(|title| {
         let (state, notes) = State::of_app(&app_folder(title))?;
         Some(Found { title, clusters: count(&state, None), app: Some(state), notes })
     });
-    Some(kubeconfig).filter(|k| k.clusters > 0).into_iter().chain(apps).collect()
+    [kubeconfig].into_iter().chain(apps).collect()
 }
 
 pub struct ImportPage {
@@ -101,7 +102,8 @@ fn text_of(found: &Found, settings: Option<&str>) -> String {
         Some(app) => format!("The settings come from {app}."),
         None => "Your settings of Rens stay.".to_owned(),
     };
-    format!("{clusters}, the hotbars and the favorites. {settings} Rens follows the same kubeconfigs as {title}.")
+    let more = if title == "Freelens" { ", the hotbars and the favorites" } else { " and the hotbars" };
+    format!("{clusters}{more}. {settings} Rens follows the same kubeconfigs as {title}.")
 }
 
 impl Render for ImportPage {
@@ -133,7 +135,6 @@ impl Render for ImportPage {
                     .child(div().pl(px(22.)).text_size(px(12.)).text_color(p.text_color_secondary).child(text_of(found, settings)))
             })
             .collect();
-        let nothing = rows.is_empty() && !self.is_looking;
         let can_import = self.found.iter().any(|f| wanted(&f));
         // A file that the user chose on this page is in the catalog already.
         let paths: Vec<PathBuf> = if self.is_first { store(cx).read(cx).state.preferences.paths() } else { Vec::new() };
@@ -144,7 +145,6 @@ impl Render for ImportPage {
                 .child("Choose what Rens imports. It only reads the files of other apps and does not change them.")
                 .children(rows)
                 .when(self.is_looking, |el| el.child(div().flex().items_center().gap(px(8.)).text_color(p.text_color_secondary).child(ui::spinner(cx)).child("Looking for clusters...")))
-                .when(nothing, |el| el.child("Rens found no kubeconfig, no Freelens and no OpenLens on this computer."))
                 .children(paths.iter().map(|path| div().text_color(p.text_color_secondary).child(format!("Rens follows {}", path.display()))))
                 .child(
                     div()
@@ -155,5 +155,16 @@ impl Render for ImportPage {
                         .child(sync),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KUBECONFIG, look};
+
+    #[test]
+    fn the_usual_kubeconfigs_are_always_offered() {
+        let own = tempfile::tempdir().unwrap();
+        assert_eq!(look(own.path(), None).iter().filter(|found| found.title == KUBECONFIG && found.app.is_none()).count(), 1);
     }
 }

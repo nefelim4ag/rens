@@ -71,7 +71,8 @@ status and every known difference.
 On its first start, Rens asks what to import:
 
 - **Kubeconfig**: the files in `~/.kube` and the files of the variable `KUBECONFIG`. Rens follows them from then on.
-- **Freelens** and **OpenLens**: the clusters, hotbars, favorites and settings. If you choose both, the settings come from Freelens.
+- **Freelens** and **OpenLens**: the clusters, hotbars and settings, and the favorites of Freelens. Rens then follows the same kubeconfigs.
+  If you choose both, the settings come from Freelens.
 
 You can also choose other files, or start empty. Rens only reads the files of the other apps, so you can keep them.
 Later, **Import** on the Welcome page adds what is missing. It does not change your settings of Rens.

@@ -34,6 +34,16 @@ pub fn arrange<'a>(rows: impl IntoIterator<Item = &'a Arc<Row>>, filter: &str, b
     found
 }
 
+/// Brings the changes into a copy of the rows that was filled since they came. The old rows that come back are those of the copy.
+pub fn replay(rows: &mut HashMap<Arc<str>, Arc<Row>>, changes: Vec<Change>) -> Vec<Change> {
+    let one = |(old, new): Change| match (old, new) {
+        (_, Some(new)) => (rows.insert(new.uid.clone(), new.clone()), Some(new)),
+        (Some(old), None) => (rows.remove(&old.uid), None),
+        (None, None) => (None, None),
+    };
+    changes.into_iter().map(one).collect()
+}
+
 /// Brings the changes into the result of `arrange` with the same `filter` and `by`. `false` when an old row is not in its place, so the order is not right.
 pub fn change(visible: &mut Vec<Arc<Row>>, changes: impl IntoIterator<Item = Change>, filter: &str, by: By) -> bool {
     let mut is_right = true;
@@ -90,6 +100,19 @@ mod tests {
         assert!(fill(&mut rows, &mut visible, 1, |row| row.cells[1] = Cell::int(8)));
         assert_eq!(visible.iter().map(Arc::as_ptr).collect::<Vec<_>>(), before);
         assert!(visible.iter().all(|r| r.cells[1] == Cell::int(8) && Arc::ptr_eq(r, &rows[&r.uid])));
+    }
+
+    #[test]
+    fn changes_during_a_fill_are_not_lost() {
+        let mut rows: HashMap<_, _> = (0..5).map(|i| row(i, i)).map(|r| (r.uid.clone(), r)).collect();
+        let changes = vec![(Some(rows["u1"].clone()), None), (Some(rows["u2"].clone()), Some(row(2, 9))), (None, Some(row(7, 7))), (Some(row(2, 9)), Some(row(2, 8)))];
+        let mut visible = arrange(rows.values(), "", (1, true));
+        fill(&mut rows, &mut visible, 1, |row| row.cells[1] = Cell::int(-i64::from(row.uid.as_bytes()[1])));
+        let mut visible = arrange(rows.values(), "", (1, true));
+        let changes = replay(&mut rows, changes);
+        assert!(change(&mut visible, changes, "", (1, true)));
+        assert!(visible == arrange(rows.values(), "", (1, true)));
+        assert_eq!((rows.len(), rows.contains_key("u1"), rows["u2"].cells[0].plain()), (5, false, "pod-8".into()));
     }
 
     #[test]

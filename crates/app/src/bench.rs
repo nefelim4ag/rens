@@ -10,7 +10,7 @@ use rens_core::model::{Brick, Cell, ObjectRef, Row, Tone};
 use rens_core::table;
 use rens_core::watch::Update;
 
-use crate::list::{Layout, ListView, ROW_HEIGHT};
+use crate::list::{Layout, ListView, ROW_HEIGHT, sort};
 use crate::theme::pal;
 
 const ROWS: usize = 10_000;
@@ -87,25 +87,29 @@ impl Bench {
             for count in [MANY, ROWS] {
                 let (all, new) = (rows(count, 0), rows(100, 1));
                 let started = Instant::now();
-                let mut visible = table::arrange(&all, "", (0, true));
+                let sorted = sort(all.clone(), None, "", (0, true));
                 println!("sort in the background, {count} rows: {:?}", started.elapsed());
                 let changes: Vec<_> = new.iter().zip(&all).map(|(new, old)| (Some(old.clone()), Some(new.clone()))).collect();
-                let times = changes.len() as u32;
+                let (times, mut visible) = (changes.len() as u32, sorted.visible.clone());
                 let started = Instant::now();
                 table::change(&mut visible, changes, "", (0, true));
                 println!("one changed row of {count}: {:?}", started.elapsed() / times);
                 let started = Instant::now();
-                list.update_rows(Update::Reset(None, all), cx);
+                list.update_rows(Update::Reset(None, all.clone()), cx);
                 let begun = started.elapsed();
                 let started = Instant::now();
-                list.end_sort(visible, (0, true), cx);
+                list.end_sort(sorted, cx);
                 println!("the UI thread, {count} new rows: {begun:?} before the sort and {:?} after it", started.elapsed());
-                // The sort that `end_sort` left still shares the rows, so the first change copies them.
-                list.set_fill(|_| (), cx);
+                let fill = |row: &mut Row| row.cells[3] = Cell::Number(1., format!("{:.3}", row.name.len() as f64).into());
                 let started = Instant::now();
-                list.set_fill(|row| row.cells[3] = Cell::Number(1., format!("{:.3}", row.name.len() as f64).into()), cx);
-                println!("the UI thread, one new cell in each of {count} rows: {:?}", started.elapsed());
-                list.set_fill(|_| (), cx);
+                let sorted = sort(all, Some(&fill), "", (0, true));
+                println!("one new cell in each of {count} rows in the background: {:?}", started.elapsed());
+                let started = Instant::now();
+                list.set_fill(fill, cx);
+                let begun = started.elapsed();
+                let started = Instant::now();
+                list.end_sort(sorted, cx);
+                println!("the UI thread, one new cell in each of {count} rows: {begun:?} before the sort and {:?} after it", started.elapsed());
             }
             list
         });

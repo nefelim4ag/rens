@@ -53,7 +53,7 @@ pub enum ListEvent {
     Remove(Vec<Arc<Row>>),
 }
 
-type Fill = Box<dyn Fn(&mut Row)>;
+type Fill = Arc<dyn Fn(&mut Row) + Send + Sync>;
 
 /// The column whose edge is dragged.
 struct Resize(usize);
@@ -65,7 +65,17 @@ struct Sorting {
     changes: Vec<Change>,
     /// The order, the search or too many rows changed, so another sort must follow.
     again: bool,
+    /// All rows changed, so the ones of the sort are not of use any more.
+    is_old: bool,
     _task: Option<Task<()>>,
+}
+
+/// What a sort in the background makes.
+pub struct Sorted {
+    pub visible: Vec<Arc<Row>>,
+    pub by: By,
+    /// All rows, when the sort filled their cells too.
+    pub filled: Option<HashMap<Arc<str>, Arc<Row>>>,
 }
 
 pub struct ListView {
@@ -93,12 +103,27 @@ pub struct ListView {
     loaded: bool,
     /// See `set_fill`.
     fill: Option<Fill>,
+    /// The rows do not have the cells of the newest `fill`.
+    is_unfilled: bool,
     errors: Errors,
     error: Option<SharedString>,
     /// Left edges and widths of the head cells in the last frame.
     edges: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub scroll: UniformListScrollHandle,
     _search: Subscription,
+}
+
+/// The work of a sort in the background.
+pub fn sort(rows: Vec<Arc<Row>>, fill: Option<&(dyn Fn(&mut Row) + Send + Sync)>, filter: &str, by: By) -> Sorted {
+    let Some(fill) = fill else { return Sorted { visible: table::arrange(&rows, filter, by), by, filled: None } };
+    let filled = |row: Arc<Row>| {
+        // The list still has the old row, so this is always a copy.
+        let mut row = Row::clone(&row);
+        fill(&mut row);
+        (row.uid.clone(), Arc::new(row))
+    };
+    let rows: HashMap<_, _> = rows.into_iter().map(filled).collect();
+    Sorted { visible: table::arrange(rows.values(), filter, by), by, filled: Some(rows) }
 }
 
 impl EventEmitter<ListEvent> for ListView {}
@@ -131,6 +156,7 @@ impl ListView {
             open: None,
             loaded: false,
             fill: None,
+            is_unfilled: false,
             errors: Errors::default(),
             error: None,
             edges: Rc::default(),
@@ -145,6 +171,9 @@ impl ListView {
         match update {
             Update::Reset(scope, rows) => {
                 self.rows.retain(|_, row| scope.is_some() && row.namespace != scope);
+                if let Some(sorting) = &mut self.sorting {
+                    sorting.is_old = true;
+                }
                 self.loaded |= scope.is_none();
                 for row in rows {
                     let row = self.filled(row);
@@ -155,13 +184,8 @@ impl ListView {
                 let changes = self.change_rows(rows, deleted);
                 self.selected.retain(|uid| self.rows.contains_key(uid));
                 if let Some(sorting) = &mut self.sorting {
-                    if sorting.changes.len() + changes.len() > MANY_CHANGES {
-                        sorting.again = true;
-                        sorting.changes.clear();
-                    }
-                    if !sorting.again {
-                        sorting.changes.extend(changes);
-                    }
+                    sorting.changes.extend(changes);
+                    sorting.again |= sorting.changes.len() > MANY_CHANGES;
                     return cx.notify();
                 }
                 // A list has thousands of rows, and most changes are of a few of them.
@@ -202,15 +226,19 @@ impl ListView {
     }
 
     /// Sets the cells that come from other objects than the one of the row. `fill` runs on each row, now and on each change.
-    pub fn set_fill(&mut self, fill: impl Fn(&mut Row) + 'static, cx: &mut Context<Self>) {
+    /// With many rows the screen changes later.
+    pub fn set_fill(&mut self, fill: impl Fn(&mut Row) + Send + Sync + 'static, cx: &mut Context<Self>) {
+        let fill: Fill = Arc::new(fill);
+        self.fill = Some(fill.clone());
+        cx.notify();
+        if self.rows.len() > SORT_NOW || self.sorting.is_some() {
+            self.is_unfilled = true;
+            return self.refresh(cx);
+        }
         let (column, _) = self.sorted();
-        let is_moved = table::fill(&mut self.rows, &mut self.visible, column, &fill);
-        self.fill = Some(Box::new(fill));
-        // A sort that runs now has the rows without the new values.
-        if is_moved || self.sorting.is_some() {
+        if table::fill(&mut self.rows, &mut self.visible, column, &*fill) {
             self.refresh(cx);
         }
-        cx.notify();
     }
 
     pub fn set_placeholder(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -241,28 +269,43 @@ impl ListView {
             return;
         }
         let by = self.sorted();
+        let fill = self.fill.clone().filter(|_| std::mem::take(&mut self.is_unfilled));
         if self.rows.len() <= SORT_NOW {
+            if let Some(fill) = fill {
+                table::fill(&mut self.rows, &mut self.visible, by.0, &*fill);
+            }
             self.visible = table::arrange(self.rows.values(), &self.filter, by);
             self.visible.truncate(self.compact.unwrap_or(usize::MAX));
             return;
         }
         let (rows, filter) = (self.rows.values().cloned().collect::<Vec<_>>(), self.filter.clone());
         let task = cx.spawn(async move |this, cx| {
-            let visible = cx.background_spawn(async move { table::arrange(&rows, &filter, by) }).await;
+            let sorted = cx.background_spawn(async move { sort(rows, fill.as_deref(), &filter, by) }).await;
             // The list can be closed before the end of the sort.
-            _ = this.update(cx, |this, cx| this.end_sort(visible, by, cx));
+            _ = this.update(cx, |this, cx| this.end_sort(sorted, cx));
         });
         self.sorting = Some(Sorting { _task: Some(task), ..Sorting::default() });
     }
 
-    pub fn end_sort(&mut self, mut visible: Vec<Arc<Row>>, by: By, cx: &mut Context<Self>) {
-        let Some(sorting) = self.sorting.take() else { return };
-        let is_right = !sorting.again && table::change(&mut visible, sorting.changes, &self.filter, by);
+    pub fn end_sort(&mut self, sorted: Sorted, cx: &mut Context<Self>) {
+        let Some(mut sorting) = self.sorting.take() else { return };
+        let Sorted { mut visible, by, filled } = sorted;
+        let mut old_rows = None;
+        match filled {
+            Some(_) if sorting.is_old => self.is_unfilled = true,
+            Some(mut rows) => {
+                sorting.changes = table::replay(&mut rows, sorting.changes);
+                old_rows = Some(std::mem::replace(&mut self.rows, rows));
+            }
+            None => {}
+        }
+        // With thousands of changes a new sort is faster.
+        let is_right = !sorting.again && !sorting.is_old && table::change(&mut visible, sorting.changes, &self.filter, by);
         visible.truncate(self.compact.unwrap_or(usize::MAX));
         // A result that is not the last one is still newer than the rows on the screen.
         let old = std::mem::replace(&mut self.visible, visible);
-        // It can be the last owner of thousands of rows.
-        cx.background_spawn(async move { drop(old) }).detach();
+        // They can be the last owners of thousands of rows.
+        cx.background_spawn(async move { drop((old, old_rows)) }).detach();
         cx.notify();
         if !is_right {
             self.refresh(cx);
@@ -728,7 +771,7 @@ mod tests {
     /// The changes during a sort in the background are not lost, and the search and the order of now win.
     #[gpui_kit::test]
     fn a_long_list_is_sorted_in_the_background(cx: &mut TestAppContext) {
-        let count = SORT_NOW + 1;
+        let count = SORT_NOW + 10;
         let profile = tempfile::tempdir().unwrap();
         let (list, _window) = crate::store::test_window(profile.path(), cx, |window, cx| ListView::new("Namespaces", kind().columns.to_vec().into(), Layout::default(), window, cx));
         let rows: Vec<_> = (0..count).map(|i| row(i, &format!("n{i}"))).collect();
@@ -758,12 +801,38 @@ mod tests {
         wanted.sort_by(|a, b| rens_core::model::natural(b, a));
         assert_eq!(names(&list, cx), wanted);
 
-        // New values of a column that does not sort leave the rows where they are.
+        // New values come in the background too, and a change in the meantime gets them at once.
+        let all_have = |list: &ListView, value: i64| {
+            let last = list.columns.len() - 1;
+            list.rows.values().chain(&list.visible).all(|r| r.cells[last] == Cell::int(value))
+        };
         list.update(cx, |list, cx| {
             let last = list.columns.len() - 1;
             list.set_fill(move |row| row.cells[last] = Cell::int(1), cx);
-            assert!(list.sorting.is_none() && list.visible.iter().all(|r| r.cells[last] == Cell::int(1)));
+            assert!(!all_have(list, 1));
+            list.update_rows(Update::Change(vec![row(0, "n10x")], vec!["u100".into()]), cx);
         });
+        cx.run_until_parked();
+        wanted.retain(|n| n != "n100");
         assert_eq!(names(&list, cx), wanted);
+        list.update(cx, |list, cx| {
+            assert!(all_have(list, 1) && !list.rows.contains_key("u100"));
+            // Newer values and a new list during a fill.
+            let last = list.columns.len() - 1;
+            list.set_fill(move |row| row.cells[last] = Cell::int(2), cx);
+            list.set_fill(move |row| row.cells[last] = Cell::int(3), cx);
+            list.update_rows(Update::Reset(None, (0..count).map(|i| row(i, &format!("m{i}"))).collect()), cx);
+            list.filter = "m5".into();
+        });
+        cx.run_until_parked();
+        list.update(cx, |list, cx| {
+            assert!(list.sorting.is_none() && all_have(list, 3) && list.rows.len() == count);
+            assert!(list.visible.iter().all(|r| r.name.starts_with("m5")) && !list.visible.is_empty());
+            // Few rows get the values at once.
+            list.update_rows(Update::Reset(None, vec![row(0, "m5")]), cx);
+            let last = list.columns.len() - 1;
+            list.set_fill(move |row| row.cells[last] = Cell::int(4), cx);
+            assert!(list.sorting.is_none() && all_have(list, 4));
+        });
     }
 }

@@ -141,10 +141,10 @@ A list of more than 2,000 rows is now sorted and searched in the background. Unt
 | UI thread, the first list of 50,000 rows | not measured | 4.1 to 5.4 ms |
 | Background, sort of 10,000 rows | none | 7 to 7.5 ms |
 | Background, sort of 50,000 rows | none | 53 to 55 ms |
-| UI thread, a new number in each of 10,000 rows | not measured | 2.8 to 3.3 ms |
-| UI thread, a new number in each of 50,000 rows | not measured | 19 to 21 ms |
+| UI thread, a new number in each of 10,000 rows | 2.8 to 3.3 ms | 0.14 ms |
+| UI thread, a new number in each of 50,000 rows | 19 to 21 ms | 0.45 ms |
+| Background, a new number in each of 50,000 rows and a sort | none | 108 ms |
 | CPU time of a frame, p95 | 2.5 to 5.7 ms | 2.2 to 6.0 ms |
 
 Other programs used the processor during these runs. The time of a frame follows that load, and the two versions do not differ.
 The window drew 30 frames in a second, so these numbers do not show that 120 frames are possible.
-The new numbers of the metrics still come on the UI thread, each 10 s in the list of pods.

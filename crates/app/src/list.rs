@@ -14,6 +14,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rens_core::kinds::Column;
 use rens_core::model::{Brick, Cell, Issue, Meter, ObjectRef, Row};
+use rens_core::table::{self, By, Change};
 use rens_core::watch::{Errors, Update};
 
 use crate::icons::Icons;
@@ -22,6 +23,10 @@ use crate::ui::{self, px};
 
 pub const ROW_HEIGHT: f32 = 33.;
 const MIN_WIDTH: f32 = 40.;
+/// A sort of so many rows takes about a millisecond. A longer one runs in the background, so that no frame waits for it.
+const SORT_NOW: usize = 2000;
+/// More changes than this are slower than a new sort.
+const MANY_CHANGES: usize = 1000;
 
 /// How the user arranged a list. The page stores it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -53,11 +58,22 @@ type Fill = Box<dyn Fn(&mut Row)>;
 /// The column whose edge is dragged.
 struct Resize(usize);
 
+/// A sort in the background. Until its end the screen keeps the old rows.
+#[derive(Default)]
+struct Sorting {
+    /// What changed since its start. The result does not have it.
+    changes: Vec<Change>,
+    /// The order, the search or too many rows changed, so another sort must follow.
+    again: bool,
+    _task: Option<Task<()>>,
+}
+
 pub struct ListView {
     title: SharedString,
     columns: Arc<[Column]>,
     rows: HashMap<Arc<str>, Arc<Row>>,
     visible: Vec<Arc<Row>>,
+    sorting: Option<Sorting>,
     filter: String,
     search: Entity<InputState>,
     /// Sits between the count and the search field.
@@ -102,6 +118,7 @@ impl ListView {
             columns,
             rows: HashMap::new(),
             visible: Vec::new(),
+            sorting: None,
             filter: String::new(),
             search,
             filters: None,
@@ -129,33 +146,35 @@ impl ListView {
             Update::Reset(scope, rows) => {
                 self.rows.retain(|_, row| scope.is_some() && row.namespace != scope);
                 self.loaded |= scope.is_none();
-                self.insert(rows);
-            }
-            // A list has thousands of rows, and most changes are of a few of them.
-            Update::Change(rows, deleted) if self.compact.is_none() && rows.len() + deleted.len() <= 1000 => {
-                let (by, new) = (self.sorted(), rows.iter().map(|r| r.uid.clone()).collect::<HashSet<_>>());
-                let mut is_right = true;
-                for uid in deleted.iter().chain(&new) {
-                    if let Some(old) = self.rows.remove(uid) {
-                        is_right &= take(&mut self.visible, &old, by) || !self.is_found(&old);
-                    }
-                }
-                self.insert(rows);
-                let shown: Vec<_> = new.iter().filter_map(|uid| self.rows.get(uid)).filter(|r| self.is_found(r)).cloned().collect();
-                shown.into_iter().for_each(|row| put(&mut self.visible, row, by));
-                if is_right {
-                    self.selected.retain(|uid| self.rows.contains_key(uid));
-                    return cx.notify();
+                for row in rows {
+                    let row = self.filled(row);
+                    self.rows.insert(row.uid.clone(), row);
                 }
             }
             Update::Change(rows, deleted) => {
-                for uid in deleted {
-                    self.rows.remove(&uid);
+                let changes = self.change_rows(rows, deleted);
+                self.selected.retain(|uid| self.rows.contains_key(uid));
+                if let Some(sorting) = &mut self.sorting {
+                    if sorting.changes.len() + changes.len() > MANY_CHANGES {
+                        sorting.again = true;
+                        sorting.changes.clear();
+                    }
+                    if !sorting.again {
+                        sorting.changes.extend(changes);
+                    }
+                    return cx.notify();
                 }
-                self.insert(rows);
+                // A list has thousands of rows, and most changes are of a few of them.
+                let by = self.sorted();
+                if self.compact.is_none() && changes.len() <= MANY_CHANGES && table::change(&mut self.visible, changes, &self.filter, by) {
+                    return cx.notify();
+                }
             }
-            Update::Complete => self.loaded = true,
-            Update::Failed(..) => {}
+            Update::Complete => {
+                self.loaded = true;
+                return cx.notify();
+            }
+            Update::Failed(..) => return cx.notify(),
         }
         self.selected.retain(|uid| self.rows.contains_key(uid));
         self.refresh(cx);
@@ -166,22 +185,32 @@ impl ListView {
         self.loaded.then(|| self.rows.values().cloned().collect())
     }
 
-    fn insert(&mut self, rows: Vec<Arc<Row>>) {
-        self.rows.extend(rows.into_iter().map(|mut row| {
-            if let Some(fill) = &self.fill {
-                fill(Arc::make_mut(&mut row));
-            }
-            (row.uid.clone(), row)
-        }));
+    fn filled(&self, mut row: Arc<Row>) -> Arc<Row> {
+        if let Some(fill) = &self.fill {
+            fill(Arc::make_mut(&mut row));
+        }
+        row
+    }
+
+    fn change_rows(&mut self, rows: Vec<Arc<Row>>, deleted: Vec<Arc<str>>) -> Vec<Change> {
+        let mut changes: Vec<Change> = deleted.iter().filter_map(|uid| Some((Some(self.rows.remove(uid)?), None))).collect();
+        for row in rows {
+            let row = self.filled(row);
+            changes.push((self.rows.insert(row.uid.clone(), row.clone()), Some(row)));
+        }
+        changes
     }
 
     /// Sets the cells that come from other objects than the one of the row. `fill` runs on each row, now and on each change.
     pub fn set_fill(&mut self, fill: impl Fn(&mut Row) + 'static, cx: &mut Context<Self>) {
+        let (column, _) = self.sorted();
+        let is_moved = table::fill(&mut self.rows, &mut self.visible, column, &fill);
         self.fill = Some(Box::new(fill));
-        if let Some(fill) = &self.fill {
-            fill_all(&mut self.rows, &mut self.visible, fill);
+        // A sort that runs now has the rows without the new values.
+        if is_moved || self.sorting.is_some() {
+            self.refresh(cx);
         }
-        self.refresh(cx);
+        cx.notify();
     }
 
     pub fn set_placeholder(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,26 +227,46 @@ impl ListView {
         cx.notify();
     }
 
-    fn sorted(&self) -> (usize, bool) {
+    fn sorted(&self) -> By {
         let by = |(id, ascending): &(String, bool)| Some((self.columns.iter().position(|c| c.id == *id)?, *ascending));
         self.layout.sort.as_ref().and_then(by).unwrap_or_else(|| (self.columns.iter().position(|c| c.sortable).unwrap_or_default(), true))
     }
 
-    /// The text in the search field is in the row.
-    fn is_found(&self, row: &Row) -> bool {
-        self.filter.is_empty() || row.matches(&self.filter)
+    /// Finds and sorts the rows again. With many rows the screen changes later, when the sort is done.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        // One sort at a time, so that fast typing does not fill all threads.
+        if let Some(sorting) = &mut self.sorting {
+            sorting.again = true;
+            return;
+        }
+        let by = self.sorted();
+        if self.rows.len() <= SORT_NOW {
+            self.visible = table::arrange(self.rows.values(), &self.filter, by);
+            self.visible.truncate(self.compact.unwrap_or(usize::MAX));
+            return;
+        }
+        let (rows, filter) = (self.rows.values().cloned().collect::<Vec<_>>(), self.filter.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let visible = cx.background_spawn(async move { table::arrange(&rows, &filter, by) }).await;
+            // The list can be closed before the end of the sort.
+            _ = this.update(cx, |this, cx| this.end_sort(visible, by, cx));
+        });
+        self.sorting = Some(Sorting { _task: Some(task), ..Sorting::default() });
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let by = self.sorted();
-        // The memory of the old list is used again.
-        let mut visible = std::mem::take(&mut self.visible);
-        visible.clear();
-        visible.extend(self.rows.values().filter(|r| self.is_found(r)).cloned());
-        visible.sort_unstable_by(|a, b| order(a, b, by));
+    pub fn end_sort(&mut self, mut visible: Vec<Arc<Row>>, by: By, cx: &mut Context<Self>) {
+        let Some(sorting) = self.sorting.take() else { return };
+        let is_right = !sorting.again && table::change(&mut visible, sorting.changes, &self.filter, by);
         visible.truncate(self.compact.unwrap_or(usize::MAX));
-        self.visible = visible;
+        // A result that is not the last one is still newer than the rows on the screen.
+        let old = std::mem::replace(&mut self.visible, visible);
+        // It can be the last owner of thousands of rows.
+        cx.background_spawn(async move { drop(old) }).detach();
         cx.notify();
+        if !is_right {
+            self.refresh(cx);
+        }
     }
 
     /// How many rows are on the screen, and how many there are.
@@ -596,38 +645,6 @@ pub fn brick(brick: &Brick, cx: &App) -> Div {
     div().size(px(8.)).rounded(px(2.)).map(|el| if brick.filled { el.bg(color) } else { el.border_1().border_color(color) })
 }
 
-/// `by` is a column and whether the smallest value comes first. No two rows are equal.
-fn order(a: &Row, b: &Row, (column, ascending): (usize, bool)) -> std::cmp::Ordering {
-    let order = match (a.cells.get(column), b.cells.get(column)) {
-        (Some(a), Some(b)) => a.compare(b),
-        _ => std::cmp::Ordering::Equal,
-    };
-    let order = if ascending { order } else { order.reverse() };
-    order.then_with(|| a.uid.cmp(&b.uid))
-}
-
-/// Runs `fill` on all rows. `visible` is empty after that, because a row that it shares would be copied.
-fn fill_all(rows: &mut HashMap<Arc<str>, Arc<Row>>, visible: &mut Vec<Arc<Row>>, fill: impl Fn(&mut Row)) {
-    visible.clear();
-    rows.values_mut().for_each(|row| fill(Arc::make_mut(row)));
-}
-
-/// Removes a row from a sorted list. `false` when it is not there.
-fn take(rows: &mut Vec<Arc<Row>>, old: &Row, by: (usize, bool)) -> bool {
-    let at = rows.partition_point(|row| order(row, old, by).is_lt());
-    let is_there = rows.get(at).is_some_and(|row| row.uid == old.uid);
-    if is_there {
-        rows.remove(at);
-    }
-    is_there
-}
-
-/// Adds a row to a sorted list.
-fn put(rows: &mut Vec<Arc<Row>>, new: Arc<Row>, by: (usize, bool)) {
-    let at = rows.partition_point(|row| order(row, &new, by).is_lt());
-    rows.insert(at, new);
-}
-
 fn link(ix: usize, text: &Arc<str>, color: Hsla) -> Stateful<Div> {
     div().id(("link", ix)).truncate().underline().text_color(color).child(SharedString::from(text.clone()))
 }
@@ -639,7 +656,7 @@ impl Render for ListView {
         let count = self.visible.len();
         let note = match &self.error {
             Some(error) => Some((error.clone(), p.color_error)),
-            None if !self.loaded && count == 0 => Some(("Loading ...".into(), p.text_color_secondary)),
+            None if count == 0 && (!self.loaded || self.sorting.is_some()) => Some(("Loading ...".into(), p.text_color_secondary)),
             None if count == 0 => Some(("Item list is empty".into(), p.text_color_secondary)),
             None => None,
         };
@@ -687,46 +704,66 @@ impl Render for ListView {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
+    use gpui_kit::{Entity, TestAppContext};
+    use rens_core::kinds::{KINDS, Kind};
     use rens_core::model::{Cell, Row};
+    use rens_core::watch::Update;
 
-    use super::{fill_all, order, put, take};
+    use super::{Layout, ListView, SORT_NOW};
 
-    fn row(uid: usize, value: usize) -> Arc<Row> {
-        let kind = rens_core::kinds::KINDS.iter().find(|k| k.api.kind == "Namespace").unwrap();
-        let mut row = kind.row(&serde_json::json!({"metadata": {"name": "n", "uid": uid.to_string()}}));
-        row.cells = [Cell::text(format!("pod-{value}")), Cell::int(value as i64 % 3)].into();
-        Arc::new(row)
+    fn kind() -> &'static Arc<Kind> {
+        KINDS.iter().find(|k| k.api.kind == "Namespace").unwrap()
     }
 
-    #[test]
-    fn a_fill_does_not_copy_the_rows() {
-        let mut rows: HashMap<_, _> = (0..50).map(|i| row(i, i)).map(|r| (r.uid.clone(), r)).collect();
-        let mut visible: Vec<_> = rows.values().cloned().collect();
-        let places: HashMap<_, _> = rows.iter().map(|(uid, r)| (uid.clone(), Arc::as_ptr(r))).collect();
-        fill_all(&mut rows, &mut visible, |row| row.cells[1] = Cell::int(7));
-        assert!(rows.iter().all(|(uid, r)| Arc::as_ptr(r) == places[uid] && r.cells[1] == Cell::int(7)));
+    fn row(uid: usize, name: &str) -> Arc<Row> {
+        Arc::new(kind().row(&serde_json::json!({"metadata": {"name": name, "uid": format!("u{uid}")}})))
     }
 
-    #[test]
-    fn changed_rows_go_to_their_place() {
-        for by in [(0, true), (0, false), (1, true), (1, false), (9, true)] {
-            let mut all: Vec<_> = (0..50).map(|i| row(i, i * 7 % 50)).collect();
-            let mut sorted = all.clone();
-            sorted.sort_by(|a, b| order(a, b, by));
-            for i in 0..200 {
-                let at = i * 13 % 50;
-                let new = row(at, i * 31 % 70);
-                assert!(take(&mut sorted, &all[at], by));
-                assert!(!take(&mut sorted, &all[at], by));
-                put(&mut sorted, new.clone(), by);
-                all[at] = new;
-                let mut wanted = all.clone();
-                wanted.sort_by(|a, b| order(a, b, by));
-                assert!(sorted == wanted);
-            }
-        }
+    fn names(list: &Entity<ListView>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| list.read(cx).visible.iter().map(|r| r.name.to_string()).collect())
+    }
+
+    /// The changes during a sort in the background are not lost, and the search and the order of now win.
+    #[gpui_kit::test]
+    fn a_long_list_is_sorted_in_the_background(cx: &mut TestAppContext) {
+        let count = SORT_NOW + 1;
+        let profile = tempfile::tempdir().unwrap();
+        let (list, _window) = crate::store::test_window(profile.path(), cx, |window, cx| ListView::new("Namespaces", kind().columns.to_vec().into(), Layout::default(), window, cx));
+        let rows: Vec<_> = (0..count).map(|i| row(i, &format!("n{i}"))).collect();
+        list.update(cx, |list, cx| {
+            list.update_rows(Update::Reset(None, rows), cx);
+            assert!(list.visible.is_empty() && list.sorting.is_some());
+            list.update_rows(Update::Change(vec![row(0, "z"), row(count, "a")], vec!["u1".into()]), cx);
+            list.update_rows(Update::Change(vec![row(0, "zz")], Vec::new()), cx);
+            list.update_rows(Update::Complete, cx);
+        });
+        cx.run_until_parked();
+        let shown = names(&list, cx);
+        assert_eq!((shown.len(), &*shown[0], &*shown[1], &*shown[count - 1]), (count, "a", "n2", "zz"));
+
+        // The user changes the order and the search while a sort runs.
+        list.update(cx, |list, cx| {
+            let name = list.columns.iter().position(|c| c.id == "name").unwrap();
+            list.sort_by(name, cx);
+            list.filter = "n10".into();
+            list.refresh(cx);
+            list.update_rows(Update::Change(vec![row(0, "n10x")], vec!["u10".into()]), cx);
+            // The old rows stay on the screen until the end.
+            assert_eq!(list.visible.len(), count);
+        });
+        cx.run_until_parked();
+        let mut wanted: Vec<_> = (0..count).map(|i| format!("n{i}")).filter(|n| n.starts_with("n10") && n != "n10").chain(["n10x".into()]).collect();
+        wanted.sort_by(|a, b| rens_core::model::natural(b, a));
+        assert_eq!(names(&list, cx), wanted);
+
+        // New values of a column that does not sort leave the rows where they are.
+        list.update(cx, |list, cx| {
+            let last = list.columns.len() - 1;
+            list.set_fill(move |row| row.cells[last] = Cell::int(1), cx);
+            assert!(list.sorting.is_none() && list.visible.iter().all(|r| r.cells[last] == Cell::int(1)));
+        });
+        assert_eq!(names(&list, cx), wanted);
     }
 }

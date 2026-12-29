@@ -25,6 +25,7 @@ pub mod programs;
 pub mod prometheus;
 pub mod shell_env;
 pub mod state;
+pub mod table;
 pub mod theme;
 pub mod update;
 pub mod usage;

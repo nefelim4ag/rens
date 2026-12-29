@@ -5,6 +5,9 @@ macro_rules! secondary {
     ($key:literal) => { if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) } };
 }
 
+#[cfg(all(feature = "engine-gpui", feature = "engine-fast"))]
+compile_error!("Choose one engine: use `--no-default-features` with `engine-fast`.");
+
 mod act;
 mod bench;
 mod cards;

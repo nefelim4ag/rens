@@ -217,9 +217,13 @@ jobs:
 
           **Windows:** the executable is unsigned. Install kubectl and Helm separately and add them to PATH.'
           # A release made on the GitHub website already exists here: keep its text and add the files.
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null ||
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null; then
+            # The text of the tag, without its title, says what changed.
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+            message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message)
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Rens $version" --generate-notes \
-            --notes "$notes"
+              --title "Rens $version" \
+              --notes "$(printf '## What changed\n\n%s\n\n## Install\n\n%s' "${message#*$'\n\n'}" "$notes")"
+          fi
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
             ./*.dmg ./*.zip ./*.tar.gz SHA256SUMS

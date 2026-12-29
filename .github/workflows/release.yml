@@ -2,8 +2,7 @@ name: Test and release
 
 on:
   push:
-    branches: [develop]
-    tags: ["v*"]
+    branches: [develop, main]
   pull_request:
   workflow_dispatch:
 
@@ -49,12 +48,8 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Expected v$version from Cargo.toml"
-            exit 1
-          fi
-          if [[ "$GITHUB_REF_TYPE" == tag ]] && ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::A release tag must be on main"
+          if [[ "$BASE" == main || "$GITHUB_REF" == refs/heads/main ]] && git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+            echo "::error::Rens $version is released already. Set a new version in Cargo.toml"
             exit 1
           fi
           if [[ "$BASE" == main && "$HEAD" != "release/$version" && "$HEAD" != "hotfix/$version" ]]; then
@@ -86,7 +81,8 @@ jobs:
         run: cargo test --workspace --locked --profile ci
 
       - name: Build release
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || github.base_ref == 'main'
+        # A pull request only runs the tests. Its merge into main builds the same code once and publishes it.
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
         run: cargo build --locked --release -p rens
         id: release
 
@@ -113,7 +109,7 @@ jobs:
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
             security list-keychains -d user -s "$keychain" login.keychain-db
             export SIGN="$signer"
-          elif [[ "$GITHUB_REF_TYPE" == tag || "$GITHUB_BASE_REF" == main ]]; then
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
             # Another signature would make the release a new app for macOS.
             echo "::error::A release needs the secrets MACOS_CERTIFICATE and MACOS_CERTIFICATE_PASSWORD"
             exit 1
@@ -187,10 +183,11 @@ jobs:
 
   publish:
     needs: [build, live]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -203,7 +200,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          dmg=$(ls Rens-*-macos-arm64.dmg)
+          version=${dmg#Rens-}
+          version=${version%-macos-arm64.dmg}
           sha256sum "Rens-$version-macos-arm64.dmg" "Rens-$version-windows-x64.zip" "Rens-$version-linux-x64.tar.gz" > SHA256SUMS
           notes='Download the DMG for Apple Silicon, the ZIP for Windows x64, or the tar.gz for Linux x64.
 
@@ -216,14 +215,14 @@ jobs:
           Apple did not notarize the app. If you download the DMG with a browser, allow Rens in System Settings, Privacy & Security, Open Anyway.
 
           **Windows:** the executable is unsigned. Install kubectl and Helm separately and add them to PATH.'
-          # A release made on the GitHub website already exists here: keep its text and add the files.
-          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null; then
-            # The text of the tag, without its title, says what changed.
-            tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
-            message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message)
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "Rens $version" \
-              --notes "$(printf '## What changed\n\n%s\n\n## Install\n\n%s' "${message#*$'\n\n'}" "$notes")"
+          # The text of the merged pull request says what changed.
+          changes=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state merged --limit 20 --json body,mergeCommit \
+            --jq '.[] | select(.mergeCommit.oid == env.GITHUB_SHA) | .body')
+          if [[ -z "$changes" ]]; then
+            echo "::error::The pull request has no text. Write there what changed, then run this job again"
+            exit 1
           fi
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+          # This also makes the tag. It comes last, so a build that fails leaves no tag and no release.
+          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Rens $version" \
+            --notes "$(printf '## What changed\n\n%s\n\n## Install\n\n%s' "$changes" "$notes")" \
             ./*.dmg ./*.zip ./*.tar.gz SHA256SUMS

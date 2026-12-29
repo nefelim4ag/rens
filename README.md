@@ -149,7 +149,7 @@ cargo t --locked
 cargo lint --locked
 ```
 
-Every pull request, push to `develop` and release tag runs
+Every pull request and each push to `develop` or `main` runs
 `cargo test --workspace --locked --profile ci` on macOS, Windows and Linux.
 The GPUI test renders the main window with a temporary profile, clicks the
 toolbar buttons and checks navigation between the catalog and preferences.
@@ -173,8 +173,8 @@ to a Developer ID Application identity for distribution.
 ### Release builds
 
 The [release workflow](.github/workflows/release.yml) builds all three packages.
-Only a pushed version tag on `main` publishes a release. A pull request to `main`
-builds the packages without publishing them, and so does a manual run on a branch.
+A merge into `main` builds them once, makes the version tag and publishes the release.
+A manual run on another branch builds the packages without publishing them.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branches and the release steps.
 
 ## License

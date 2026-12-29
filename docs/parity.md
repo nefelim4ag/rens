@@ -182,6 +182,7 @@ All actions were tested through the UI on a kind cluster.
 
 ### Differences
 
+- On Linux and Windows, Ctrl+Shift+C and Ctrl+Shift+V copy and paste in a terminal. Freelens opens the catalog with Ctrl+Shift+C.
 - The terminal does not forward mouse events to programs or support input via an IME.
 - Shell sessions in Windows containers are unsupported.
 - Log selection covers whole lines.
@@ -224,7 +225,7 @@ All actions were tested through the UI on a kind cluster.
 - [x] Zoom In
 - [x] Zoom Out
 
-Keyboard shortcuts match Freelens. Selecting items directly from the native menu remains untested.
+Keyboard shortcuts match Freelens, except for copy and paste in a terminal. Selecting items directly from the native menu remains untested.
 
 ## Application preferences
 

@@ -381,6 +381,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", BackTab, Some("Terminal")),
         KeyBinding::new("escape", Escape, Some("Terminal")),
     ]);
+    // Ctrl+C is for the program, so copy and paste have a Shift as in the other terminals.
+    if cfg!(not(target_os = "macos")) {
+        cx.bind_keys([
+            // GPUI Kit copies with it in the whole window.
+            KeyBinding::new("ctrl-c", NoAction, Some("Terminal")),
+            KeyBinding::new("ctrl-shift-c", Copy, Some("Terminal")),
+            KeyBinding::new("ctrl-shift-v", Paste, Some("Terminal")),
+        ]);
+    }
 }
 
 fn copies_on_select(cx: &App) -> bool {
@@ -804,5 +813,73 @@ mod tests {
     fn a_paste_cannot_end_itself() {
         assert_eq!(pasted("a\nb", false), b"a\rb");
         assert_eq!(pasted("a\x1b[201~\nrm x\r\n", true), b"\x1b[200~a[201~\rrm x\r\x1b[201~");
+    }
+
+    /// ⌘C and ⌘V do this on macOS.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[gpui_kit::test]
+    fn the_keys_copy_paste_and_interrupt(cx: &mut gpui_kit::TestAppContext) {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        use gpui_kit::{AppContext, ClipboardItem, Focusable, test::TestWindowExt};
+
+        struct Holder(gpui_kit::Entity<super::Terminal>);
+
+        impl gpui_kit::Render for Holder {
+            fn render(&mut self, _: &mut gpui_kit::Window, _: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
+                self.0.clone()
+            }
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        // The program shows each byte that it gets.
+        let program = super::Program {
+            path: "/bin/sh".into(),
+            args: vec!["-c".into(), "stty raw -echo; echo ready; exec cat -v".into()],
+            env: std::env::vars().collect(),
+            folder: profile.path().into(),
+        };
+        let terminal = cx.update(|cx| super::Terminal::open(program, super::Keep::default(), cx)).unwrap();
+        let shown = terminal.clone();
+        let (_, window) = crate::store::test_window(profile.path(), cx, |_, _| Holder(shown));
+        cx.update(crate::init_keys);
+        let term = cx.update(|cx| terminal.read(cx).term.clone());
+        let wait = |text: &str| {
+            for _ in 0..500 {
+                let term = term.lock();
+                let all = term.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(Line(5), Column(20)));
+                drop(term);
+                if all.contains(text) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the terminal does not show {text}");
+        };
+        let mut press = |key: &str| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.focus(&terminal.focus_handle(cx), cx);
+                window.render_frame(cx);
+                window.press(key, cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| cx.read_from_clipboard()).and_then(|item| item.text())
+        };
+        wait("ready");
+        let mut selection = Selection::new(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left);
+        selection.update(Point::new(Line(0), Column(4)), Side::Right);
+        term.lock().selection = Some(selection);
+        assert_eq!(press("ctrl-shift-c").as_deref(), Some("ready"));
+
+        press("ctrl-c");
+        wait("^C");
+
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("pasted".into())));
+        let mut press = |key: &str| {
+            cx.update_window(window.into(), |_, window, cx| window.press(key, cx)).unwrap();
+        };
+        press("ctrl-shift-v");
+        wait("pasted");
     }
 }

@@ -48,11 +48,14 @@ not have, so nothing goes back into `develop`.
 
    If the release needs a fix, merge the fix into `develop` and push `develop` to the release branch again.
 
-3. Merge the pull request. Then push the tag from `main`.
+3. Merge the pull request. Then push the tag from `main`. The second text of the tag becomes the
+   release notes. Write one line for each change that a user can see, and say what is different now.
+   Do not list commits, merges or internal work.
 
    ```sh
    git switch main && git pull
-   git tag -a v0.2.0 -m "Rens 0.2.0"
+   git tag -a v0.2.0 -m "Rens 0.2.0" -m "- A long annotation takes one line. A click opens it.
+   - The list of pods says why a pod has a warning."
    git push origin v0.2.0
    ```
 

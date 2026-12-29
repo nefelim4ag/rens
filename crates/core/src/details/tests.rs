@@ -16,7 +16,7 @@ fn print(parts: &[Part]) -> String {
         .map(|part| match part {
             Part::Text(t) | Part::Url(t) => t.clone(),
             Part::Status(t, tone) => format!("{t}<{tone:?}>"),
-            Part::Badge(t, ..) => format!("[{t}]"),
+            Part::Badge(t, ..) | Part::Annotation(t) => format!("[{t}]"),
             Part::Link(t, to) => format!("{t}->{}/{}/{}", to.kind, to.namespace.as_deref().unwrap_or(""), to.name),
             Part::Time(t) => format!("@{t}"),
             Part::Bool(b) => b.to_string(),

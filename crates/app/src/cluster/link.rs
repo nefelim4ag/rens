@@ -317,9 +317,17 @@ impl ClusterPane {
                     _ => None,
                 });
                 let Ok(Some((cluster, settings))) = asked else { return };
-                // The next try can be better. Until then the old list stays.
-                let Ok(cluster) = ask(async move { cluster.refresh(&settings).await }).await else { continue };
-                let cluster = Arc::new(cluster);
+                let cluster = match ask(async move { cluster.refresh(&settings).await }).await {
+                    Ok(cluster) => Arc::new(cluster),
+                    // The next try can be better. Until then the old list stays.
+                    Err(error) => {
+                        if reopens {
+                            // The user waits for the new settings.
+                            _ = this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(format!("Rens could not check your permissions with the new settings: {error}")), cx));
+                        }
+                        continue;
+                    }
+                };
                 _ = this.update_in(cx, |this, window, cx| {
                     if let Some(dock) = &this.dock {
                         dock.update(cx, |dock, cx| {

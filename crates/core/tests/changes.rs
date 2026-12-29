@@ -150,6 +150,44 @@ fn the_menu_knows_the_role() {
     });
 }
 
+/// A user who may read the pods everywhere, but not the namespaces, sees all pods.
+/// It needs only an API server, without nodes.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn a_role_for_one_kind_needs_no_namespaces() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let (name, rbac) = (unique_name("live"), "rbac.authorization.k8s.io");
+        let role = target(&cluster, rbac, "ClusterRole", None, &name);
+        role.create(json!({"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}]})).await.unwrap();
+        let bound = target(&cluster, rbac, "ClusterRoleBinding", None, &name);
+        bound.create(json!({"roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": name}, "subjects": [{"kind": "User", "name": name, "apiGroup": rbac}]})).await.unwrap();
+        let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
+        config.auth_info.impersonate = Some(name.clone());
+        let settings = ClusterSettings::default();
+        let mut limited = cluster.refresh(&settings).await.unwrap();
+        limited.client = kube::Client::try_from(config).unwrap();
+        for _ in 0..50 {
+            // The server needs a moment to see the new role.
+            if let Ok(new) = limited.refresh(&settings).await {
+                limited = new;
+            }
+            if limited.kinds.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!((limited.kinds.len(), limited.namespaces.len()), (1, 0));
+        let pods = limited.kind("", "Pod").unwrap().clone();
+        // The app asks with the known namespaces when the user chose none.
+        let rows = limited.rows(pods.clone(), limited.query(&pods, &limited.namespaces).unwrap()).await.unwrap();
+        assert!(rows.iter().any(|row| row.namespace.as_deref() == Some("kube-system")));
+        for target in [role, bound] {
+            target.delete(Delete::Normal).await.unwrap();
+        }
+    });
+}
+
 /// A user who may list the namespaces, but read objects only in two of them, and watch nothing.
 /// It needs only an API server, without nodes.
 #[test]

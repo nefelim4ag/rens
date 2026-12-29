@@ -117,7 +117,7 @@ async fn load(client: Client, connection: Connection, watches: Watches, version:
         let names = if namespaces.is_empty() { &guess[..] } else { &namespaces };
         let all: Vec<_> = kinds.iter().map(|k| (k.api.clone(), k.namespaced)).chain(custom.iter().map(|c| (c.api.clone(), c.namespaced))).collect();
         access = Access::load(&client, names, &all, strict).await?;
-        if namespaces.is_empty() && access.is_limited() {
+        if namespaces.is_empty() && access.is_by_namespace() {
             namespaces = guess.to_vec();
         }
         // The user named these, so they stay.
@@ -167,7 +167,7 @@ async fn may_create_all(client: &Client, strict: bool) -> Result<bool> {
 }
 
 /// The groups of Kubernetes itself and of the metrics servers. Other groups with the end `.k8s.io` can come from a CRD.
-const BUILT_IN: [&str; 26] = [
+pub(crate) const BUILT_IN: [&str; 26] = [
     "", "apps", "autoscaling", "batch", "extensions", "policy", "admissionregistration.k8s.io", "apiextensions.k8s.io", "apiregistration.k8s.io", "authentication.k8s.io",
     "authorization.k8s.io", "certificates.k8s.io", "coordination.k8s.io", "discovery.k8s.io", "events.k8s.io", "flowcontrol.apiserver.k8s.io", "internal.apiserver.k8s.io",
     "networking.k8s.io", "node.k8s.io", "rbac.authorization.k8s.io", "resource.k8s.io", "scheduling.k8s.io", "storage.k8s.io", "storagemigration.k8s.io", "metrics.k8s.io", "custom.metrics.k8s.io",

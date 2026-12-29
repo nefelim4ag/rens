@@ -12,7 +12,7 @@ use kube::{Api, Client};
 use tokio::time::Instant;
 
 use crate::Result;
-use crate::cluster::{optional, timed};
+use crate::cluster::{BUILT_IN, optional, timed};
 
 /// How many requests run at the same time.
 const AT_ONCE: usize = 16;
@@ -153,18 +153,19 @@ impl Access {
             }
         }
         let all_shown = kinds.iter().any(|(kind, namespaced)| *namespaced && everywhere(kind) == Some(true));
-        // A namespace without one clear answer stays, because perhaps the server is only slow.
+        // A usual kind without an answer keeps its namespace. There can be hundreds of custom kinds, so only a clear yes counts for them.
         let is_shown = |namespace: &String, rules: &Rules| {
-            let mut told = kinds.iter().filter_map(|(kind, _)| single.get(&(kind.clone(), Some(namespace.clone()))));
-            kinds.iter().any(|(kind, namespaced)| *namespaced && rules.allow("list", kind)) || !rules.complete && (told.clone().next().is_none() || told.any(|yes| *yes))
+            kinds.iter().filter(|(_, namespaced)| *namespaced).any(|(kind, _)| {
+                rules.allow("list", kind) || !rules.complete && single.get(&(kind.clone(), Some(namespace.clone()))).copied().unwrap_or(BUILT_IN.contains(&&*kind.0))
+            })
         };
         let shown = (!all_shown).then(|| by_namespace.iter().filter(|(n, rules)| is_shown(n, rules)).map(|(n, _)| n.clone()).collect());
         Ok(Self(Some(Known { lists, gets, shown })))
     }
 
-    /// Whether the role does not allow all.
-    pub(crate) fn is_limited(&self) -> bool {
-        self.0.is_some()
+    /// Whether each kind is only in some namespaces, so that Rens has to know their names.
+    pub(crate) fn is_by_namespace(&self) -> bool {
+        self.0.as_ref().is_some_and(|known| known.shown.is_some())
     }
 
     pub(crate) fn may_list(&self, api: &ApiResource) -> bool {
@@ -308,6 +309,15 @@ pub(crate) mod tests {
         let access = load(&client, &["a", "b"]);
         assert_eq!(places(&access, "Pod", &[]), Some(vec!["a".into()]));
         assert!(!access.may_list(&api("Secret")) && access.shows("a") && !access.shows("b"));
+    }
+
+    #[test]
+    fn a_kind_without_an_answer_keeps_its_namespace() {
+        // A clear no for all kinds but one.
+        let (client, _) = server(|_| told(&[], true), |_, resource, namespace| (resource != "configmaps" || namespace.is_empty()).then_some(false));
+        let access = load(&client, &["a"]);
+        assert!(access.shows("a") && !access.may_list(&api("Pod")));
+        assert_eq!(places(&access, "ConfigMap", &[]), Some(vec!["a".into()]));
     }
 
     #[test]

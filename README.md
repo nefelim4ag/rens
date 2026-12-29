@@ -80,6 +80,8 @@ Rens asks the cluster what your role allows and shows only that:
 - Without the right to watch, Rens reads a list again every 10 seconds. The list says so.
 - If you may not list the namespaces, add their names to **Accessible Namespaces** in the settings of the cluster.
 
+Some clusters, mostly managed ones, cannot tell all rights at once. Then Rens asks one question for each kind
+and namespace, but not longer than 5 seconds. What has no answer by then stays visible.
 Rens checks the role again every 15 minutes.
 
 ## Download

@@ -17,7 +17,8 @@ use rens_core::helm::{self, Change, Helm, NewRepository, Release};
 use rens_core::logs::{self, Source};
 use rens_core::shell_env::Env;
 use rens_core::menu::{Action, Debug};
-use rens_core::state::{ClusterSettings, Preferences};
+use rens_core::prometheus::{Prometheus, Provider};
+use rens_core::state::{ClusterPreferences, ClusterSettings, Preferences};
 use rens_core::watch::{self, Items, Query};
 use rens_core::Error;
 use serde_json::{Value, json};
@@ -185,6 +186,53 @@ fn a_role_for_one_kind_needs_no_namespaces() {
         for target in [role, bound] {
             target.delete(Delete::Normal).await.unwrap();
         }
+    });
+}
+
+/// A user who has rights only in the namespace of Prometheus. It needs the chart `prometheus-community/prometheus` in `monitoring`.
+#[test]
+#[ignore = "changes the kind cluster rens-test"]
+fn a_limited_role_finds_prometheus() {
+    RUNTIME.block_on(async {
+        let (cluster, _) = test_cluster().await;
+        let (name, rbac) = (unique_name("live"), "rbac.authorization.k8s.io");
+        let who = json!([{"kind": "User", "name": name, "apiGroup": rbac}]);
+        let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
+        config.auth_info.impersonate = Some(name.clone());
+        let settings = ClusterSettings { accessible_namespaces: vec!["demo".into(), "monitoring".into()], ..Default::default() };
+        let mut limited = cluster.refresh(&ClusterSettings::default(), None).await.unwrap();
+        limited.client = kube::Client::try_from(config).unwrap();
+        // The server needs a moment to see the new role, so each search is a new one.
+        let (mut results, mut made) = (Vec::new(), Vec::new());
+        for (resource, verb) in [("services", "list"), ("services/proxy", "create")] {
+            let own = format!("{name}-{verb}");
+            let role = target(&cluster, rbac, "Role", Some("monitoring"), &own);
+            role.create(json!({"rules": [{"apiGroups": [""], "resources": [resource], "verbs": [verb]}]})).await.unwrap();
+            let binding = target(&cluster, rbac, "RoleBinding", Some("monitoring"), &own);
+            binding.create(json!({"roleRef": {"apiGroup": rbac, "kind": "Role", "name": own}, "subjects": who})).await.unwrap();
+            made.extend([role, binding]);
+            let mut result = Err(String::new());
+            for _ in 0..50 {
+                if let Ok(new) = limited.refresh(&settings, None).await {
+                    limited = new;
+                }
+                let source = Prometheus::new(limited.client.clone(), ClusterPreferences::default());
+                source.look_in(&limited);
+                result = source.provider().await.map_err(|error| error.to_string());
+                let is_done = if verb == "list" { result.as_ref().is_err_and(|text| text.contains("does not work")) } else { result.is_ok() };
+                if is_done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            results.push(result);
+        }
+        for one in made {
+            one.delete(Delete::Normal).await.unwrap();
+        }
+        println!("{results:?}");
+        assert!(results[0].as_ref().is_err_and(|text| text.starts_with("Prometheus monitoring/prometheus-server does not work") && text.contains("services/proxy")));
+        assert_eq!(results[1], Ok(Provider::Helm));
     });
 }
 

@@ -45,10 +45,12 @@ impl ClusterPane {
     /// The metrics with the settings of now.
     pub(super) fn source(&mut self, cluster: &Cluster, cx: &App) -> Arc<Prometheus> {
         let settings = store(cx).read(cx).settings(&self.entry.id).preferences;
-        match &self.source {
+        let source = match &self.source {
             Some(source) if source.is_for(&settings) => source.clone(),
             _ => self.source.insert(Arc::new(Prometheus::new(cluster.client.clone(), settings))).clone(),
-        }
+        };
+        source.look_in(cluster);
+        source
     }
 
     /// The namespaces that the user chose.

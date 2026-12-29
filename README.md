@@ -94,6 +94,11 @@ Rens asks the cluster what your role allows and shows only that:
 - Without the right to watch, Rens reads a list again every 10 seconds. The list says so.
 - If you may not list the namespaces, add their names to **Accessible Namespaces** in the settings of the cluster.
 
+For the charts, Rens looks for Prometheus in the services of the whole cluster, or of the namespaces where you may list them.
+It takes the first one that answers with numbers. Your role needs `list` for `services`, and `create` for `services/proxy`
+in the namespace of Prometheus. With the request method GET in the settings it needs `get` instead of `create`.
+If there are no charts, their place shows the reason.
+
 Some clusters, mostly managed ones, cannot tell all rights at once. Then Rens asks one question for each kind
 and namespace. After 3 seconds you can work, and the questions go on in the background. The page on the screen comes first.
 Until there is an answer, the namespace is hidden, and the filter shows how many namespaces are checked.

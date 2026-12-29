@@ -212,6 +212,9 @@ impl ClusterPane {
                 cx.notify();
             });
         }
+        if let Some(source) = &self.source {
+            source.look_in(&cluster);
+        }
         self.status = Status::Ready(cluster);
         cx.notify();
     }
@@ -481,7 +484,8 @@ mod tests {
     use rens_core::kubeconfig::Entry;
     use serde_json::{Value, json};
 
-    use super::{ClusterPane, Health, Step};
+    use super::{ClusterPane, Health, Range, Scope, Status, Step};
+    use crate::metrics::Feed;
 
     /// An API server with five namespaces. The user has the services everywhere, the pods of `n1` by a role, those of `n3` by a webhook, which answers only after `told`, and a custom resource in `n2`.
     fn api_server(told: Arc<AtomicBool>) -> String {
@@ -622,6 +626,17 @@ mod tests {
             assert_eq!((names(pane, cx), pane.namespaces.read(cx).checked), (vec!["n1".into(), "n3".into()], None));
             assert_eq!(pane.list.as_ref().unwrap().entity_id(), list);
         });
+
+        // The charts say why they are empty.
+        let feed = cx.update(|cx| {
+            let Status::Ready(cluster) = &pane.read(cx).status else { panic!("not connected") };
+            let cluster = cluster.clone();
+            let source = pane.update(cx, |pane, cx| pane.source(&cluster, cx));
+            cx.new(|_| Feed::new(source, Scope::Nodes, vec!["cpuUsage"]))
+        });
+        cx.update(|cx| feed.update(cx, |feed, cx| feed.tick(Range::default(), cx)));
+        wait(&pane, cx, "reason", |_, cx| !feed.read(cx).waiting);
+        cx.update(|cx| assert_eq!(feed.read(cx).error.as_deref(), Some("No Prometheus is in this cluster.")));
 
         // The services are everywhere.
         let open = |page: &'static str, cx: &mut TestAppContext| cx.update_window(window.into(), |_, window, cx| pane.update(cx, |pane, cx| pane.navigate(page.into(), window, cx))).unwrap();

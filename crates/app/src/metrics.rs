@@ -32,6 +32,8 @@ pub struct Feed {
     range: Range,
     asked: Option<Instant>,
     pub answer: Option<(Times, Answer)>,
+    /// Why there is no answer.
+    pub error: Option<SharedString>,
     /// The first answer for this range is not here yet.
     pub waiting: bool,
     asking: bool,
@@ -40,7 +42,7 @@ pub struct Feed {
 
 impl Feed {
     pub fn new(source: Arc<Prometheus>, scope: Scope, names: Vec<&'static str>) -> Self {
-        Self { source, scope, names, range: Range::default(), asked: None, answer: None, waiting: true, asking: false, _work: Task::ready(()) }
+        Self { source, scope, names, range: Range::default(), asked: None, answer: None, error: None, waiting: true, asking: false, _work: Task::ready(()) }
     }
 
     pub fn is_for(&self, scope: &Scope, names: &[&'static str]) -> bool {
@@ -50,18 +52,20 @@ impl Feed {
     /// Runs each second while the numbers are on the screen, and asks for new ones each minute.
     pub fn tick(&mut self, range: Range, cx: &mut Context<Self>) {
         let same = self.range == range;
-        if same && self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        // The reason of a failure can be gone soon, for example when Rens learns more about the role.
+        let pause = Duration::from_secs(if self.error.is_some() { 20 } else { 60 });
+        if same && self.asked.is_some_and(|t| t.elapsed() < pause) {
             return;
         }
         if !same {
-            self.answer = None;
+            (self.answer, self.error) = (None, None);
             cx.notify();
         } else if self.asking {
             // A slow Prometheus gets one question at a time.
             return;
         }
         (self.range, self.asked) = (range, Some(Instant::now()));
-        (self.waiting, self.asking) = (self.answer.is_none(), true);
+        (self.waiting, self.asking) = (self.answer.is_none() && self.error.is_none(), true);
         let (source, scope, names, times) = (self.source.clone(), self.scope.clone(), self.names.clone(), range.window(now()));
         let work = ask(async move { source.ask(&scope, &names, times).await });
         // This stops waiting for the answer to the question before.
@@ -69,8 +73,11 @@ impl Feed {
             let answer = work.await;
             // The page can be closed before the answer comes.
             _ = this.update(cx, |this, cx| {
-                // The page says that there are no numbers. A cluster without Prometheus is not a fault.
-                this.answer = answer.ok().map(|a| (times, a));
+                // The page says why there are no numbers. A cluster without Prometheus is not a fault.
+                (this.answer, this.error) = match answer {
+                    Ok(answer) => (Some((times, answer)), None),
+                    Err(error) => (None, Some(error.to_string().into())),
+                };
                 (this.waiting, this.asking) = (false, false);
                 cx.notify();
             });
@@ -185,8 +192,14 @@ pub fn switches<T: PartialEq + Copy + 'static>(
     }))
 }
 
-pub fn no_metrics() -> Div {
-    div().size_full().flex().items_center().justify_center().gap(px(8.)).child(ui::material("info", ui::ICON)).child("Metrics not available at the moment")
+pub fn no_metrics(error: Option<SharedString>) -> Div {
+    let text = error.unwrap_or_else(|| "Metrics not available at the moment".into());
+    div().size_full().flex().items_center().justify_center().gap(px(8.)).p(px(8.)).overflow_hidden().child(ui::material("info", ui::ICON)).child(reason(text))
+}
+
+/// Why there are no numbers. The text of a server can be long.
+pub fn reason(text: SharedString) -> impl IntoElement {
+    div().id("no-metrics").min_w_0().max_w(px(560.)).line_clamp(6).aria_label(text.clone()).child(text).test_support()
 }
 
 /// The charts of an object or of a container in the details panel.
@@ -251,7 +264,7 @@ impl Render for Charts {
         let graph = if self.feed.read(cx).waiting {
             div().size_full().flex().items_center().justify_center().child(ui::spinner(cx)).into_any_element()
         } else if self.chart.read(cx).is_empty() {
-            no_metrics().into_any_element()
+            no_metrics(self.feed.read(cx).error.clone()).into_any_element()
         } else {
             self.chart.clone().into_any_element()
         };
@@ -285,6 +298,25 @@ mod tests {
             let tabs = ["CPU", "Memory", "Network", "Filesystem"].into_iter().enumerate().map(|(n, title)| (n, title, true));
             div().w(px(600.)).flex().flex_col().child(super::range_menu("c", Some(&self.0), cx)).child(super::switches(tabs, 0, true, cx, |_, _, _| ()))
         }
+    }
+
+    struct Reason;
+
+    impl Render for Reason {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(400.)).h(px(240.)).child(super::no_metrics(Some("the server does not answer ".repeat(100).into())))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_long_reason_stays_in_the_place_of_the_chart(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_, window) = crate::store::test_window(profile.path(), cx, |_, _| Reason);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let text = window.find("no-metrics").bounds();
+            assert!(text.right() <= px(400.) && text.bottom() <= px(240.) && text.size.height > px(40.), "{text:?}");
+        }).unwrap();
     }
 
     #[gpui_kit::test]

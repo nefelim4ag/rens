@@ -200,7 +200,7 @@ fn a_limited_role_sees_only_its_own() {
         let own = target(&cluster, "", "Namespace", None, &name);
         own.create(json!({})).await.unwrap();
         let everywhere = target(&cluster, rbac, "ClusterRole", None, &name);
-        everywhere.create(json!({"rules": [{"apiGroups": [""], "resources": ["namespaces", "events"], "verbs": ["get", "list"]}]})).await.unwrap();
+        everywhere.create(json!({"rules": [{"apiGroups": ["", "batch"], "resources": ["namespaces", "events", "jobs", "cronjobs"], "verbs": ["get", "list"]}]})).await.unwrap();
         let bound = target(&cluster, rbac, "ClusterRoleBinding", None, &name);
         bound.create(json!({"roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": name}, "subjects": who})).await.unwrap();
         let mut made = vec![everywhere, bound];
@@ -232,10 +232,11 @@ fn a_limited_role_sees_only_its_own() {
         }
         assert_eq!(limited.namespaces, ["demo", &name]);
         assert!(!limited.namespaces_are_fixed && !limited.shows("kube-system") && cluster.shows("kube-system"));
-        assert_eq!(limited.kinds.iter().map(|k| &*k.api.kind).collect::<Vec<_>>(), ["ConfigMap", "Namespace", "Event"]);
-        // The role allows the events of the whole cluster, but that opens no other namespace.
-        let events = limited.kind("", "Event").unwrap().clone();
-        assert_eq!(limited.query(&events, &[]).unwrap().namespaces, ["demo", &name]);
+        assert_eq!(limited.kinds.iter().map(|k| &*k.api.kind).collect::<Vec<_>>(), ["Job", "CronJob", "ConfigMap", "Namespace", "Event"]);
+        // The role allows these kinds in the whole cluster, but that opens no other namespace.
+        for (group, kind) in [("", "Event"), ("batch", "Job"), ("batch", "CronJob")] {
+            assert_eq!(limited.query(limited.kind(group, kind).unwrap(), &[]).unwrap().namespaces, ["demo", &name]);
+        }
 
         // The custom resource shows without the right to read its CRD.
         assert_eq!(limited.custom.iter().map(|c| c.crd_name()).collect::<Vec<_>>(), ["widgets.example.com"]);

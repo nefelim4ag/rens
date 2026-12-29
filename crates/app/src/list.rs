@@ -13,7 +13,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rens_core::kinds::Column;
-use rens_core::model::{Brick, Cell, Meter, ObjectRef, Row};
+use rens_core::model::{Brick, Cell, Issue, Meter, ObjectRef, Row};
 use rens_core::watch::{Errors, Update};
 
 use crate::icons::Icons;
@@ -420,8 +420,6 @@ impl ListView {
                         .filter(|(ix, _)| self.is_shown(*ix))
                         .map(|(ix, (column, cell))| {
                             let content = match (&*column.id, cell) {
-                                ("warning", Cell::Bool(true)) => div().text_color(p.color_warning).child(ui::material("warning_amber", ui::ICON_SMALLEST)).into_any_element(),
-                                ("warning", _) => Empty.into_any_element(),
                                 ("icon", _) => self.icons.as_ref().map_or_else(|| Empty.into_any_element(), |icons| crate::charts::picture(&cell.plain(), ui::ICON_SMALL, icons, cx)),
                                 ("repository", Cell::Text(name)) if ["stable", "incubator"].contains(&&**name) => {
                                     div().text_color(if &**name == "stable" { p.helm_stable_repo } else { p.helm_incubator_repo }).child(SharedString::from(name.clone())).into_any_element()
@@ -535,8 +533,27 @@ pub fn render_cell<V: EventEmitter<ListEvent>>(ix: usize, cell: &Cell, now: i64,
             .gap(px(6.))
             .children(tags.iter().map(|(text, t)| div().text_color(tone(*t, cx)).child(SharedString::from(text.clone()))))
             .into_any_element(),
+        Cell::Issue(issue) => render_issue(issue, now, cx),
         Cell::Bricks(bricks) => div().flex().gap(px(7.)).children(bricks.iter().map(|b| brick(b, cx))).into_any_element(),
     }
+}
+
+/// A warning icon. Its tip says what is wrong.
+fn render_issue(issue: &Issue, now: i64, cx: &App) -> AnyElement {
+    let tip = SharedString::from(match &issue.event {
+        Some((text, time)) if *time > 0 => format!("{text}\n{} ago", rens_core::format::age(now - time)),
+        Some((text, _)) => text.to_string(),
+        None => issue.own.to_string(),
+    });
+    div()
+        .id("issue")
+        .role(Role::Image)
+        .aria_label(tip.clone())
+        .text_color(pal(cx).color_warning)
+        .child(ui::material("warning_amber", ui::ICON_SMALLEST))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).max_w(px(500.)).build(window, cx))
+        .test_support()
+        .into_any_element()
 }
 
 /// A bar of what is in use, with what is asked for behind it, over the text.

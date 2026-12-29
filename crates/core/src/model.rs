@@ -70,6 +70,17 @@ pub enum Cell {
     Bricks(Box<[Brick]>),
     Link(Arc<str>, Box<ObjectRef>),
     Meter(Box<Meter>),
+    /// The object needs attention.
+    Issue(Box<Issue>),
+}
+
+/// Why an object needs attention.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Issue {
+    /// What the object itself says.
+    pub own: Box<str>,
+    /// The text of the newest warning event and its time. It comes later, and Kubernetes deletes old events.
+    pub event: Option<(Arc<str>, i64)>,
 }
 
 /// A used part of a whole, drawn as a bar over a text.
@@ -101,6 +112,7 @@ impl Cell {
             Self::Bool(value) => if *value { "True" } else { "False" }.into(),
             Self::Text(t) | Self::Namespace(t) | Self::Number(_, t) | Self::Status(t, _) | Self::Link(t, _) => t.to_string(),
             Self::Meter(meter) => meter.text.to_string(),
+            Self::Issue(issue) => issue.event.as_ref().map_or(&*issue.own, |(text, _)| text).to_owned(),
             Self::Tags(tags) => tags.iter().map(|(t, _)| &**t).collect::<Vec<_>>().join(", "),
         }
     }

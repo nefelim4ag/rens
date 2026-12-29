@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use super::{all, badge_list, field, filled, if_filled, lines, linked, tip, words};
-use crate::details::{Detail, Part, item, plain, yaml};
+use crate::details::{Detail, Part, annotations, item, plain, yaml};
 use crate::json::{Json, text};
 use crate::kinds::cells;
 
@@ -99,7 +99,7 @@ fn fields(pod: &Value, volume: &str, kind: &str, v: &Value) -> Vec<Detail> {
             let template = v.at("/volumeClaimTemplate");
             let mut out = vec![item("PVC Template Name", plain(format!("{}-{volume}", pod.str("/metadata/name"))))];
             out.extend(badge_list("Template Labels", template.labels("/metadata/labels")));
-            out.extend(badge_list("Template Annotations", template.labels("/metadata/annotations")));
+            out.extend(annotations("Template Annotations", template.labels("/metadata/annotations")));
             out.push(Detail::Code("Template PVC Spec".into(), yaml(template.at("/spec")), "yaml"));
             out
         }

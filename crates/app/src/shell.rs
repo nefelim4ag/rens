@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{TitleBar, WindowExt as _};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
@@ -648,17 +648,16 @@ impl Shell {
         let dim = p.text_color_dimmed;
         let newer = if let Update::Newer(version) = &store(cx).read(cx).update { Some(version.clone()) } else { None };
         let (can_back, can_forward) = (!self.back.is_empty(), !self.forward.is_empty());
-        div()
-            .id("top-bar")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(16.))
-            .h(px(40.))
-            // The buttons of the window do not become smaller.
-            .pl(px(HOTBAR_WIDTH + 16.).max(gpui_kit::px(80.)))
-            .pr(px(16.))
-            .bg(p.layout_background)
+        // The buttons of the window do not become smaller.
+        let start = px(HOTBAR_WIDTH + 16.).max(gpui_kit::px(80.));
+        // A press on a button must not become a move of the window, and two fast clicks must not maximize it.
+        let group = || {
+            div().flex().flex_none().items_center().gap(px(16.)).on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+        };
+        let left = group()
             .child(ui::icon_button("home", "home", "Catalog", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Catalog, window, cx))).test_support())
             .child(
                 ui::icon_button("back", "arrow_back", "Back", ui::ICON, cx)
@@ -671,16 +670,24 @@ impl Shell {
                     .when(!can_forward, |el| el.text_color(dim))
                     .on_click(cx.listener(|this, _, window, cx| this.step(false, window, cx)))
                     .test_support(),
-            )
-            .child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, |event, window, _| {
-                if event.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
-            }))
+            );
+        let right = group()
             .children(newer.map(|version| {
                 let page = rens_core::update::page(&version);
                 div().id("update").flex_none().px(px(10.)).py(px(3.)).rounded(px(3.)).bg(p.primary).text_color(p.sidebar_active_color).text_size(px(12.)).cursor_pointer().role(Role::Link).child(format!("Rens {version} is available")).on_click(move |_, _, cx| cx.open_url(&page)).test_support()
             }))
             .child(ui::icon_button("terminals", "terminal", "Terminal", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Terminal, window, cx))).test_support())
-            .child(ui::icon_button("preferences", "settings", "Preferences", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Preferences, window, cx))).test_support())
+            .child(ui::icon_button("preferences", "settings", "Preferences", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Preferences, window, cx))).test_support());
+        let bar = div().flex().flex_1().min_w_0().h_full().items_center().gap(px(16.)).pr(px(16.)).child(left);
+        if cfg!(target_os = "linux") {
+            // It moves the window and adds the buttons of the window, unless the desktop draws a title bar.
+            let bar = bar.child(div().flex_1()).child(right);
+            return TitleBar::new().h(px(40.)).pl(start).border_b_0().bg(p.layout_background).text_color(p.text_color_primary).child(bar).into_any_element();
+        }
+        let space = div().flex_1().h_full().on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+        });
+        div().id("top-bar").flex().flex_none().h(px(40.)).pl(start).bg(p.layout_background).child(bar.child(space).child(right)).into_any_element()
     }
 
     fn render_hotbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -818,6 +825,8 @@ impl Render for Shell {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    #[cfg(target_os = "linux")]
+    use gpui_kit::{Decorations, Tiling};
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt};
     use super::{Page, Shell, Update};
 
@@ -842,6 +851,33 @@ mod tests {
             }).unwrap();
             assert_eq!(cx.opened_url().as_deref(), Some(url));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn the_top_bar_has_the_buttons_of_the_window(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let (_shell, window) = open(profile.path(), cx);
+        // The desktop draws its own title bar with these buttons.
+        cx.simulate_window_decorations_change(window.into(), Decorations::Server);
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("close").is_none());
+        }).unwrap();
+        cx.simulate_window_decorations_change(window.into(), Decorations::Client { tiling: Tiling::default() });
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for button in ["minimize", "maximize", "close", "preferences"] {
+                assert!(window.find(button).visible(), "{button} is not on the screen");
+            }
+            // A test window cannot become larger: it stops the test when it is asked to.
+            window.double_click("home", cx);
+            window.click("close", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui_kit::test]

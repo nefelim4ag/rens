@@ -248,6 +248,31 @@ fn problem(uid: &str, reason: &str, message: &str, object: &str, time: Option<i6
     }
 }
 
+/// The newest warning of each object.
+fn newest(warnings: &Items<Warning>) -> HashMap<&str, &Arc<Warning>> {
+    let mut newest: HashMap<&str, &Arc<Warning>> = HashMap::new();
+    for warning in warnings.iter() {
+        let known = newest.entry(&warning.object).or_insert(warning);
+        if (warning.last_seen, &warning.uid) > (known.last_seen, &known.uid) {
+            *known = warning;
+        }
+    }
+    newest
+}
+
+/// The text and the time of the newest warning of each pod, by the uid of the pod.
+pub fn pod_warnings(warnings: &Items<Warning>) -> HashMap<Box<str>, (Arc<str>, i64)> {
+    let text = |w: &Warning| [&w.row.cells[0], &w.row.cells[1]].map(Cell::plain).join(": ").into();
+    newest(warnings).values().filter_map(|w| Some((w.pod.clone()?, (text(w), w.last_seen)))).collect()
+}
+
+/// Puts the newest warning into the cell of a pod with issues. A healthy pod has no such cell.
+pub fn fill_warning(row: &mut Row, column: usize, warnings: &HashMap<Box<str>, (Arc<str>, i64)>) {
+    if let Some(Cell::Issue(issue)) = row.cells.get_mut(column) {
+        issue.event = warnings.get(&*row.uid).cloned();
+    }
+}
+
 /// Bad conditions of nodes, and the newest warning of each object. A healthy pod is not a problem any more.
 pub fn issues(nodes: &Items<Node>, pods: &Items<Pod>, warnings: &Items<Warning>) -> Vec<Arc<Row>> {
     let of_nodes = nodes.iter().flat_map(|node| {
@@ -257,19 +282,12 @@ pub fn issues(nodes: &Items<Node>, pods: &Items<Pod>, warnings: &Items<Warning>)
             Arc::new(row)
         })
     });
-    let mut newest: HashMap<&str, &Arc<Warning>> = HashMap::new();
-    for warning in warnings.iter() {
-        let known = newest.entry(&warning.object).or_insert(warning);
-        if (warning.last_seen, &warning.uid) > (known.last_seen, &known.uid) {
-            *known = warning;
-        }
-    }
     let matters = |warning: &&&Arc<Warning>| match &warning.pod {
         None => true,
         // The two system priority classes start far above this number.
         Some(uid) => pods.get(uid).is_some_and(|pod| pod.issues || pod.priority >= 500_000),
     };
-    of_nodes.chain(newest.values().filter(matters).map(|w| w.row.clone())).collect()
+    of_nodes.chain(newest(warnings).values().filter(matters).map(|w| w.row.clone())).collect()
 }
 
 /// The facts about all nodes for the strip over the cluster overview.
@@ -636,6 +654,18 @@ mod tests {
         let mut found: Vec<_> = issues(&items(&[node("n1", "worker", "v1.30.0")], Node::read), &pods, &warnings).iter().map(|r| r.cells[0].plain()).collect();
         found.sort_unstable();
         assert_eq!(found, ["Full", "job", "system", "waits"]);
+
+        let kind = crate::kinds::KINDS.iter().find(|k| k.api.kind == "Pod").unwrap();
+        let (column, texts) = (kind.column("warning").unwrap(), pod_warnings(&warnings));
+        let mut row = kind.row(&pod("p2", "Pending", "", ""));
+        fill_warning(&mut row, column, &texts);
+        assert_eq!(row.cells[column].plain(), "waits: m");
+        // The event is deleted.
+        fill_warning(&mut row, column, &HashMap::new());
+        assert_eq!(row.cells[column].plain(), "The pod is not ready: Pending");
+        let mut row = kind.row(&pod("p1", "Succeeded", "", ""));
+        fill_warning(&mut row, column, &texts);
+        assert_eq!(row.cells[column], Cell::Empty);
     }
 
     #[test]

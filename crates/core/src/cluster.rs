@@ -123,6 +123,8 @@ async fn load(client: Client, connection: Connection, watches: Watches, version:
         // The user named these, so they stay.
         if settings.accessible_namespaces.is_empty() {
             namespaces.retain(|name| access.shows(name));
+        } else {
+            access.show(&namespaces);
         }
     }
     let single = kinds.iter().map(|k| &k.api).chain(custom.iter().map(|c| &c.api)).filter(|api| !access.may_list(api) && access.may_get(api)).cloned().collect();

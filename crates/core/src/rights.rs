@@ -49,8 +49,12 @@ impl Rights {
         Self { known: Mutex::default(), before: self.lock().clone() }
     }
 
+    fn answer(&self, right: &Right) -> Option<bool> {
+        self.lock().get(right).or_else(|| self.before.get(right)).copied()
+    }
+
     fn is_denied(&self, right: &Right) -> bool {
-        self.lock().get(right).or_else(|| self.before.get(right)) == Some(&false)
+        self.answer(right) == Some(false)
     }
 }
 
@@ -188,11 +192,11 @@ impl Cluster {
         // Most roles allow all names of a namespace, so this is one question for each namespace.
         let any = |one: &T| Right { name: String::new(), ..right(one) };
         self.ask_all(all.iter().map(any).collect()).await;
-        // A role can still allow single names.
-        // shortcut: only the first 100 names are asked for, use the rules of the namespace if somebody deletes more of them.
+        // A role can still allow single names. After a no for the namespace, a name needs a clear yes.
+        // shortcut: the names after the first 100 stay out, use the rules of the namespace if a role allows more of them.
         let named = all.iter().filter(|one| self.rights.is_denied(&any(one))).take(100).map(&right).collect();
         self.ask_all(named).await;
-        all.into_iter().partition(|one| !(self.rights.is_denied(&any(one)) && self.rights.is_denied(&right(one))))
+        all.into_iter().partition(|one| !self.rights.is_denied(&any(one)) || self.rights.answer(&right(one)) == Some(true))
     }
 
     /// The objects that the user may delete, and the others.
@@ -283,6 +287,11 @@ mod tests {
             assert_eq!((names(&yes), names(&no)), (vec!["a".into(), "b".into(), "mine".into()], vec!["other".into()]));
             // Two namespaces, then the two names of `half`.
             assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+            // No name slips through because there are too many to ask for.
+            let many = (0..150).map(|ix| target("half", &format!("many-{ix}"))).collect();
+            let (yes, no) = cluster.split_deletable(many).await;
+            assert_eq!((yes.len(), no.len()), (0, 150));
 
             let release = |namespace: &str| Release { kind: "Secret".into(), object: "sh.helm.release.v1.web.v2".into(), namespace: Some(namespace.into()), ..Release::default() };
             for name in ["open", "half"] {

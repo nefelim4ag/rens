@@ -143,6 +143,8 @@ pub struct Drawer {
     _usages: Task<()>,
     /// The question that waits for its answer.
     _rights: Option<Task<()>>,
+    /// The cluster that got the last question.
+    rights_from: Option<Arc<Cluster>>,
     note: Option<SharedString>,
     scroll: ScrollHandle,
     _watch: Task<()>,
@@ -181,8 +183,10 @@ impl Drawer {
         });
         // The buttons of the ports show which ones are forwarded.
         let _forwards = cx.observe(&dock, |this, _, cx| {
-            // The cluster can be a new one, and it does not know the answers.
-            this.ask_rights(cx);
+            // A new cluster does not know the answers.
+            if !this.has_asked(cx) {
+                this.ask_rights(cx);
+            }
             cx.notify();
         });
         // The user can choose another range.
@@ -210,12 +214,19 @@ impl Drawer {
             usages_asked: None,
             _usages: Task::ready(()),
             _rights: None,
+            rights_from: None,
             note: Some("Loading ...".into()),
             scroll: ScrollHandle::new(),
             _watch,
             _forwards,
             _store,
         }
+    }
+
+    /// Whether the cluster of now got the question about the rights.
+    fn has_asked(&self, cx: &App) -> bool {
+        let now = self.dock.read(cx).link.as_ref().map(|link| &link.cluster);
+        now.zip(self.rights_from.as_ref()).is_some_and(|(now, asked)| Arc::ptr_eq(now, asked))
     }
 
     /// The buttons at the top need to know what the user may do.
@@ -225,6 +236,7 @@ impl Drawer {
             return;
         }
         let Some(cluster) = self.dock.read(cx).link.as_ref().map(|link| link.cluster.clone()) else { return };
+        self.rights_from = Some(cluster.clone());
         let (object, uid) = ((*self.object).clone(), self.uid.clone());
         let work = ask(async move { Ok(cluster.ask_rights(&object).await) });
         self._rights = Some(cx.spawn(async move |this, cx| {
@@ -235,8 +247,8 @@ impl Drawer {
                 if is_new {
                     cx.notify();
                 }
-                // The panel can have another object now.
-                if this.uid != uid {
+                // The panel can have another object or another cluster now.
+                if this.uid != uid || (this.dock.read(cx).link.is_some() && !this.has_asked(cx)) {
                     this.ask_rights(cx);
                 }
             });

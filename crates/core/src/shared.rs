@@ -131,6 +131,7 @@ impl Watches {
         });
         let queue = {
             let mut state = lock(&shared.state);
+            // shortcut: the rows are copied under the lock. Measure it with 50,000 rows in 100 namespaces, and keep ready copies if the UI waits too long.
             let queue = Arc::new(Queue { updates: Mutex::new(state.items.replay().into()), news: Notify::new() });
             state.readers.push(queue.clone());
             queue

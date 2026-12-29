@@ -59,21 +59,59 @@ impl ClusterPane {
         }
     }
 
-    /// The CPU and the memory of the pods, from metrics-server.
-    pub(super) fn follow_pods(&self, cluster: &Cluster, query: &Query, kind: &Kind, list: &Entity<ListView>, cx: &mut Context<Self>) -> Option<Task<()>> {
-        let (cpu, memory) = (kind.column("cpuUsage")?, kind.column("memoryUsage")?);
-        let (client, query, list) = (cluster.client.clone(), query.clone(), list.downgrade());
-        Some(cx.spawn(async move |this, cx| {
-            loop {
-                let (client, query) = (client.clone(), query.clone());
-                // Without metrics-server the cells say that there is no number.
-                let usages = run(async move { usage::pods(&client, &query.namespaces, &query.fallback).await }).await.unwrap_or_default();
-                let filled = list.update(cx, |list, cx| list.set_fill(move |row| fill_pod(row, cpu, memory, &usages), cx));
-                if filled.is_err() || !Self::pause(&this, 10, cx).await {
+    /// The CPU and the memory of the pods, from metrics-server, and the newest warning of each pod with issues.
+    pub(super) fn follow_pods(&self, cluster: &Cluster, query: &Query, kind: &Kind, list: &Entity<ListView>, cx: &mut Context<Self>) -> Vec<Task<()>> {
+        type Texts = HashMap<Box<str>, (Arc<str>, i64)>;
+        // There are no usages before the first answer.
+        type Known = Rc<RefCell<(Option<Rc<Usages>>, Rc<Texts>)>>;
+        let (Some(cpu), Some(memory), Some(warning)) = (kind.column("cpuUsage"), kind.column("memoryUsage"), kind.column("warning")) else { return Vec::new() };
+        let fill = move |known: &Known, list: &WeakEntity<ListView>, cx: &mut AsyncApp| {
+            let (usages, texts) = known.borrow().clone();
+            let fill = move |row: &mut Row| {
+                if let Some(usages) = &usages {
+                    fill_pod(row, cpu, memory, usages);
+                }
+                fill_warning(row, warning, &texts);
+            };
+            list.update(cx, |list, cx| list.set_fill(fill, cx)).is_ok()
+        };
+        let known = Known::default();
+        let poll = cx.spawn({
+            let (known, client, query, list) = (known.clone(), cluster.client.clone(), query.clone(), list.downgrade());
+            async move |this, cx| {
+                loop {
+                    let (client, query) = (client.clone(), query.clone());
+                    // Without metrics-server the cells say that there is no number.
+                    let usages = run(async move { usage::pods(&client, &query.namespaces, &query.fallback).await }).await.unwrap_or_default();
+                    known.borrow_mut().0 = Some(Rc::new(usages));
+                    if !fill(&known, &list, cx) || !Self::pause(&this, 10, cx).await {
+                        return;
+                    }
+                }
+            }
+        });
+        let Some(events) = cluster.kind("", "Event").cloned() else { return vec![poll] };
+        let query = Query { fields: "type=Warning,involvedObject.kind=Pod".into(), ..query.clone() };
+        let mut updates = watch::follow(cluster.client.clone(), events, query, Warning::read);
+        let list = list.downgrade();
+        let watch = cx.spawn(async move |_, cx| {
+            let mut warnings = Items::default();
+            while let Some(update) = updates.updates.next().await {
+                // Without the right to read events, the tip has only what the pod says.
+                if warnings.apply(update).is_err() {
+                    continue;
+                }
+                let texts = pod_warnings(&warnings);
+                if texts == *known.borrow().1 {
+                    continue;
+                }
+                known.borrow_mut().1 = Rc::new(texts);
+                if !fill(&known, &list, cx) {
                     return;
                 }
             }
-        }))
+        });
+        vec![poll, watch]
     }
 
     /// What the nodes have in use, and what their pods ask for.
@@ -202,7 +240,7 @@ impl ClusterPane {
         self.keeps = Some((table.clone(), namespaces.clone()));
         self._extra = match &*table {
             "storage_volume_claims" => vec![self.follow_claims(cluster, query.clone(), &list, cx)],
-            "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx).into_iter().collect(),
+            "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx),
             "nodes" => self.follow_nodes(cluster, &list, cx),
             _ => Vec::new(),
         };

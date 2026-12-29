@@ -33,7 +33,7 @@ use rens_core::helm::{Chart, RELEASES as RELEASE_LABELS, Release, latest};
 use rens_core::kinds::{Kind, Menu, group_of};
 use rens_core::kubeconfig::Entry;
 use rens_core::model::{Cell, ObjectRef, Row};
-use rens_core::overview::{Pod, PodName, Requests, fill_node, fill_pod, requests};
+use rens_core::overview::{Pod, PodName, Requests, Warning, fill_node, fill_pod, fill_warning, pod_warnings, requests};
 use rens_core::prometheus::{Answer, Prometheus, Range, Scope};
 use rens_core::state::Favorite;
 use rens_core::usage::{self, Usages};

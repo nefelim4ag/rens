@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::{Kind, preferred_version};
 use crate::format;
 use crate::json::{Json, seconds, text};
-use crate::model::{Brick, Cell, Meter, ObjectRef, Tone, shared};
+use crate::model::{Brick, Cell, Issue, Meter, ObjectRef, Tone, shared};
 
 type Cells = Vec<Cell>;
 
@@ -163,6 +163,28 @@ pub(crate) fn has_issues(pod: &Value) -> bool {
         || pod.list("/spec/readinessGates").iter().any(|g| !is_true(g.str("/conditionType")))
 }
 
+/// What a pod with issues says about them: its own message, then its containers, then its conditions.
+fn issue(pod: &Value) -> String {
+    let line = |parts: &[&str]| parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(": ");
+    let mut lines = vec![line(&[pod.str("/status/reason"), pod.str("/status/message")])];
+    lines.extend(container_statuses(pod).map(|s| {
+        let (name, waiting, ended) = (s.str("/name"), s.at("/state/waiting"), s.at("/state/terminated"));
+        match ended.at("/exitCode").as_i64() {
+            Some(code) if code != 0 => line(&[name, ended.str("/reason"), &format!("exit code {code}"), ended.str("/message").trim()]),
+            _ if waiting.has("/reason") => line(&[name, waiting.str("/reason"), waiting.str("/message")]),
+            _ => String::new(),
+        }
+    }));
+    lines.retain(|l| !l.is_empty());
+    if lines.is_empty() {
+        let bad = pod.list("/status/conditions").iter().filter(|c| c.str("/status") == "False" && c.has("/message"));
+        lines.extend(bad.map(|c| line(&[c.str("/reason"), c.str("/message")])));
+        // Ready and ContainersReady say the same.
+        lines.dedup();
+    }
+    if lines.is_empty() { format!("The pod is not ready: {}", pod_status(pod)) } else { lines.join("\n") }
+}
+
 pub fn pod(pod: &Value) -> Cells {
     let ports: Vec<_> =
         pod.list("/spec/containers").iter().flat_map(|c| c.list("/ports")).map(|p| p.int("/containerPort")).collect();
@@ -170,7 +192,7 @@ pub fn pod(pod: &Value) -> Cells {
     let restarts = pod.list("/status/containerStatuses").iter().chain(of_sidecars).map(|s| s.int("/restartCount")).sum();
     let owner = pod.list("/metadata/ownerReferences").first();
     vec![
-        Cell::Bool(has_issues(pod)),
+        if has_issues(pod) { Cell::Issue(Box::new(Issue { own: issue(pod).into(), event: None })) } else { Cell::Empty },
         Cell::Bricks(bricks(pod).into()),
         match ports.first() {
             None => Cell::text(shared("-")),

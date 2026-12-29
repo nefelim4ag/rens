@@ -60,7 +60,7 @@ fn pod() {
     assert_eq!(at("ports").plain(), "80, 443");
     assert_eq!(at("owners").plain(), "ReplicaSet");
     assert_eq!(at("status"), &Cell::Status("Running".into(), Tone::Ok));
-    assert_eq!(at("warning"), &Cell::Bool(false));
+    assert_eq!(at("warning"), &Cell::Empty);
     assert_eq!((&*row.owners[0], &*row.claims[0], &*row.labels[0]), ("r1", "data", "app=web"));
     assert!(row.matches("web-1") && row.matches("app=web") && row.matches("n1") && !row.matches("nope"));
 
@@ -69,10 +69,14 @@ fn pod() {
     meshed["status"]["initContainerStatuses"] = json!([{"name": "proxy", "restartCount": 4}, {"name": "setup", "restartCount": 100}]);
     assert_eq!(cell("Pod", meshed, "restarts"), Cell::int(7));
 
-    let crash = pod("Running", false, json!({"waiting": {"reason": "CrashLoopBackOff"}}));
-    assert_eq!(cell("Pod", crash, "warning"), Cell::Bool(true));
+    let issue = |pod| cell("Pod", pod, "warning").plain();
+    assert_eq!(issue(pod("Running", false, json!({"waiting": {"reason": "CrashLoopBackOff", "message": "back-off 5m0s"}}))), "c: CrashLoopBackOff: back-off 5m0s");
+    assert_eq!(issue(pod("Failed", false, json!({"terminated": {"reason": "Error", "exitCode": 1}}))), "c: Error: exit code 1");
+    let waits = json!({"status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "0/3 nodes are available"}]}});
+    assert_eq!(issue(waits), "Unschedulable: 0/3 nodes are available");
+    assert_eq!(issue(json!({"status": {"phase": "Failed", "reason": "Evicted", "message": "low on memory"}})), "Evicted: low on memory");
     let done = pod("Succeeded", false, json!({"terminated": {"exitCode": 0}}));
-    assert_eq!(cell("Pod", done, "warning"), Cell::Bool(false));
+    assert_eq!(cell("Pod", done, "warning"), Cell::Empty);
 
     let mut leaving = running;
     leaving["metadata"]["deletionTimestamp"] = json!("2024-01-01T00:00:00Z");

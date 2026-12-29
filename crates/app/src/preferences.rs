@@ -489,6 +489,7 @@ impl PreferencesPage {
             .child(title("Kubeconfig Syncs"))
             .child(div().flex().child(sync))
             .child(section("Synced Items", cx).children(synced).when(now.sync_kubeconfig_entries.is_empty(), |el| el.child(div().text_color(p.text_color_secondary).child("No files and folders have been synced yet"))))
+            .child(switch("kubeconfig-env", "Sync the files of the variable KUBECONFIG", now.sync_kubeconfig_env, |p, on| p.sync_kubeconfig_env = on))
             .when(!removed.is_empty(), |el| el.child(section("Clusters deleted from the catalog", cx).children(removed)))
             .child(title("Helm"))
             .child(self.field(HELM, false, cx))

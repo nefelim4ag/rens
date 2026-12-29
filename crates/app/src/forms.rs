@@ -64,7 +64,7 @@ impl AddCluster {
     }
 }
 
-fn page(title: impl Into<SharedString>, cx: &App) -> Div {
+pub fn page(title: impl Into<SharedString>, cx: &App) -> Div {
     let p = pal(cx);
     let title = div().text_size(px(20.)).text_color(p.text_color_accent).child(title.into());
     div().w_full().max_w(px(740.)).flex().flex_col().gap(px(16.)).child(title)

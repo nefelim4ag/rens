@@ -53,6 +53,18 @@ pub struct Port {
     pub label: String,
 }
 
+/// The fields that one program owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedFields {
+    /// The cluster keeps one entry for each program, operation, version and part of the object.
+    pub key: String,
+    /// `kubelet: Update (status)`
+    pub label: String,
+    /// The last change, in seconds since the epoch.
+    pub time: Option<i64>,
+    pub yaml: String,
+}
+
 /// Other objects that belong to the open one. The app lists them with a watcher of its own.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Related {
@@ -96,8 +108,12 @@ pub enum Detail {
     Tokens(String),
     /// A secret that pods of a service account get.
     Mounted(ObjectRef),
+    /// The name of a service in the DNS of the cluster, without the domain of the cluster. See `dns_name`.
+    DnsName(String),
     /// Charts over time.
     Metrics(Metrics),
+    /// One row for all of them. The fields of each one are collapsed until the user opens them.
+    ManagedFields(Vec<ManagedFields>),
     /// Collapsed until the user opens it. The first field is the text beside the switch.
     Fold(String, Vec<Self>),
 }
@@ -149,6 +165,47 @@ pub fn decode_bytes(base64: &str) -> Option<Vec<u8>> {
     Some(bytes.0)
 }
 
+/// The config map that has the domain of the cluster. The API of Kubernetes does not tell the domain.
+///
+/// shortcut: only the usual name of `CoreDNS`, add the other names if users have another domain in such a cluster.
+pub fn dns_config() -> ObjectRef {
+    ObjectRef { api_version: "v1".into(), kind: "ConfigMap".into(), namespace: Some("kube-system".into()), name: "coredns".into() }
+}
+
+/// The full name of a service, and whether its domain comes from the cluster. Without `dns_config` it has the default domain.
+pub fn dns_name(name: &str, config: Option<&Value>) -> (String, bool) {
+    let domain = config.and_then(|c| {
+        // `kubernetes cluster.local in-addr.arpa ip6.arpa {`
+        let mut zones = c.str("/data/Corefile").lines().map(str::split_whitespace).find_map(|mut words| (words.next() == Some("kubernetes")).then_some(words))?;
+        let zone = zones.next()?.trim_end_matches('.');
+        let is_name = !zone.is_empty() && zone.rsplit('.').next() != Some("arpa") && zone.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        is_name.then_some(zone)
+    });
+    (format!("{name}.{}", domain.unwrap_or("cluster.local")), domain.is_some())
+}
+
+fn managed_fields(entry: &Value) -> Option<ManagedFields> {
+    let (manager, operation, subresource) = (entry.str("/manager"), entry.str("/operation"), entry.str("/subresource"));
+    if manager.is_empty() || operation.is_empty() {
+        return None;
+    }
+    let part = if subresource.is_empty() { String::new() } else { format!(" ({subresource})") };
+    let label = format!("{manager}: {operation}{part}");
+    Some(ManagedFields { key: format!("{label} {}", entry.str("/apiVersion")), label, time: entry.time("/time"), yaml: plain_keys(&yaml(entry.at("/fieldsV1"))) })
+}
+
+/// The writer puts each key with a colon in quotes, and all keys of managed fields have one. YAML and `kubectl` need no quotes for `f:spec`.
+fn plain_keys(yaml: &str) -> String {
+    let plain = |line: &str| {
+        let (start, rest) = line.split_once('"')?;
+        let (key, end) = rest.rsplit_once("\":")?;
+        let key: String = serde_json::from_str(&format!("\"{key}\"")).ok()?;
+        let is_plain = ["f:", "k:", "v:", "i:"].iter().any(|p| key.starts_with(p)) && !key.contains(": ") && !key.contains(" #") && !key.ends_with([' ', ':']) && !key.contains(char::is_control);
+        (start.trim().is_empty() && is_plain).then(|| format!("{start}{key}:{end}"))
+    };
+    yaml.lines().map(|line| plain(line).unwrap_or_else(|| line.to_owned()) + "\n").collect()
+}
+
 /// The part that all kinds have.
 fn common(object: &Value) -> Vec<Detail> {
     let namespace = object.str("/metadata/namespace");
@@ -162,6 +219,10 @@ fn common(object: &Value) -> Vec<Detail> {
     out.push(item("Name", plain(object.str("/metadata/name"))));
     if !namespace.is_empty() {
         out.push(item("Namespace", vec![link("v1", "Namespace", None, namespace)]));
+    }
+    // Other groups have services too, such as Knative.
+    if object.str("/apiVersion") == "v1" && object.str("/kind") == "Service" {
+        out.push(Detail::DnsName(format!("{}.{namespace}.svc", object.str("/metadata/name"))));
     }
     let labels = object.labels("/metadata/labels");
     if !labels.is_empty() {
@@ -193,15 +254,9 @@ fn common(object: &Value) -> Vec<Detail> {
         }
         out.push(item("Controlled By", parts));
     }
-    for entry in object.list("/metadata/managedFields") {
-        let (manager, operation, subresource) = (entry.str("/manager"), entry.str("/operation"), entry.str("/subresource"));
-        if manager.is_empty() || operation.is_empty() {
-            continue;
-        }
-        let part = if subresource.is_empty() { String::new() } else { format!(" ({subresource})") };
-        let mut fields: Vec<_> = entry.time("/time").map(|t| item("Time", vec![Part::Time(t)])).into_iter().collect();
-        fields.push(Detail::Code("Fields".into(), yaml(entry.at("/fieldsV1")), "yaml"));
-        out.push(Detail::Fold(format!("Managed Fields of {manager}: {operation}{part}"), fields));
+    let managed: Vec<_> = object.list("/metadata/managedFields").iter().filter_map(managed_fields).collect();
+    if !managed.is_empty() {
+        out.push(Detail::ManagedFields(managed));
     }
     out
 }

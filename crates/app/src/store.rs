@@ -168,17 +168,7 @@ pub fn init(cx: &mut App) -> Result<()> {
     .detach();
     cx.on_app_quit({
         let store = store.clone();
-        move |cx| {
-            store.update(cx, |store, _| {
-                if store.save.take().is_some() {
-                    // Nobody can see a message now.
-                    if let Err(error) = store.state.save(&store.path) {
-                        warn!(%error, "cannot save the settings");
-                    }
-                }
-            });
-            async {}
-        }
+        move |cx| store.update(cx, Store::save_at_end)
     })
     .detach();
     cx.set_global(Handle(store));
@@ -499,9 +489,7 @@ impl Store {
     async fn keep_tokens(this: &WeakEntity<Self>, cx: &mut AsyncApp) {
         let Ok(new) = this.read_with(cx, |this, _| if this.no_keychain { Vec::new() } else { this.state.new_tokens() }) else { return };
         for (cluster, token) in new {
-            // Each token has a name of its own. The file with the old name then works until the new file is there.
-            let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-            let id = format!("rens://prometheus/{cluster}/{time}");
+            let id = token_id(&cluster);
             let write = this.update(cx, |this, cx| {
                 this.kept_tokens.insert(id.clone());
                 cx.write_credentials(&id, "rens", token.0.as_bytes())
@@ -524,6 +512,40 @@ impl Store {
                     }
                 }
             });
+        }
+    }
+
+    /// Writes the changes that still wait. The app ends in 200 ms, and until then nothing else can use the store.
+    fn save_at_end(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        // Nobody can see a message now.
+        let save = |state: &State, path: &Path| {
+            if let Err(error) = state.save(path) {
+                warn!(%error, "cannot save the settings");
+            }
+        };
+        let mut writes = Vec::new();
+        if self.save.take().is_some() {
+            // A new token is in this file only until the keychain has it. If the time is too short, the next start moves the token.
+            // shortcut: the token is on the disk for a moment, give each token to the keychain when the user types it if it must never be there.
+            save(&self.state, &self.path);
+            let new = if self.no_keychain { Vec::new() } else { self.state.new_tokens() };
+            writes.extend(new.into_iter().map(|(cluster, token)| {
+                let id = token_id(&cluster);
+                let write = cx.write_credentials(&id, "rens", token.0.as_bytes());
+                (cluster, token, id, write)
+            }));
+        }
+        let (mut state, path) = (self.state.clone(), self.path.clone());
+        async move {
+            for (cluster, token, id, write) in writes {
+                match write.await {
+                    Ok(()) => {
+                        state.keep_token(&cluster, &token, &id);
+                        save(&state, &path);
+                    }
+                    Err(error) => warn!(%error, "the keychain did not take a Prometheus token, so the token is in the settings file"),
+                }
+            }
         }
     }
 
@@ -579,6 +601,12 @@ impl Store {
     pub fn change_view(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterView)) {
         self.change(cx, |state| change(state.views.entry(id.to_owned()).or_default()));
     }
+}
+
+/// Each token has a name of its own. The file with the old name then works until the new file is there.
+fn token_id(cluster: &str) -> String {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("rens://prometheus/{cluster}/{time}")
 }
 
 pub fn settings_of(entry: &Entry) -> ClusterSettings {
@@ -744,5 +772,25 @@ mod tests {
         cx.update(|cx| store.update(cx, |store, cx| store.change(cx, |state| state.clusters.clear())));
         assert!(!settle().contains("rens://"));
         cx.update(|cx| assert!(store.read(cx).kept_tokens.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_token_goes_to_the_keychain_when_the_app_ends_at_once(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("state.json");
+        std::fs::write(&path, r#"{"clusters": [{"id": "c", "preferences": {"prometheus": {"bearerToken": "s3cret"}}}]}"#).unwrap();
+        cx.update(|cx| init_test_profile(profile.path(), cx));
+        let store = cx.update(|cx| store(cx));
+        // The usual save waits for 500 ms, and the app ends before that.
+        let end = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.change(cx, |_| ());
+                store.save_at_end(cx)
+            })
+        });
+        cx.executor().spawn(end).detach();
+        cx.run_until_parked();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("s3cret") && text.contains("rens://prometheus/c/"), "{text}");
     }
 }

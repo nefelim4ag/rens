@@ -71,6 +71,16 @@ pub async fn load_or_own(shell: Option<&str>) -> (Env, Option<crate::Error>) {
     }
 }
 
+/// An interactive shell must not take the terminal that Rens, or a test of it, was started from.
+/// A new process group is not enough: zsh finds the terminal through `/dev/tty` and stops until it is in the foreground.
+/// A new session has no terminal.
+#[cfg(unix)]
+pub(crate) fn without_terminal(command: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs between fork and exec, and `setsid` is async-signal-safe and allocates nothing.
+    unsafe { command.pre_exec(|| nix::unistd::setsid().map(drop).map_err(Into::into)) }
+}
+
 /// Runs the shell of the user once and reads what its start-up files export.
 #[cfg(unix)]
 pub async fn load(shell: Option<&str>) -> Result<Env> {
@@ -87,13 +97,7 @@ pub async fn load(shell: Option<&str>) -> Result<Env> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    // An interactive shell must not take the terminal that Rens may have been started from.
-    // A new process group is not enough: zsh finds the terminal through `/dev/tty` and stops until it is in the foreground.
-    // A new session has no terminal.
-    // SAFETY: the closure runs between fork and exec, and `setsid` is async-signal-safe and allocates nothing.
-    unsafe {
-        command.pre_exec(|| nix::unistd::setsid().map(drop).map_err(Into::into));
-    }
+    without_terminal(command.as_std_mut());
     let output = tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
         .map_err(|_| Error::Command(format!("{shell} did not finish in 30 s. Check its start-up files.")))?

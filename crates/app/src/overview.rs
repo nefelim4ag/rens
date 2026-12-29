@@ -525,6 +525,8 @@ impl WorkloadsOverview {
                     }
                 }
             }));
+        } else {
+            events.update(cx, |list, cx| list.set_error(Some("Your role does not allow you to list the events.".into()), cx));
         }
         Self { filter, chosen, counts: Vec::new(), errors: Vec::new(), events, _watches, _events }
     }

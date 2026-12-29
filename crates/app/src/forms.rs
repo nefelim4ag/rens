@@ -192,9 +192,9 @@ const METRICS: &[(Field, IsShown)] = &[
     (
         (
             TOKEN,
-            "The token of a service account that can read the metrics. Rens sends it only to the ingress or route above, and keeps it in its settings file.",
-            |s| service(s).bearer_token,
-            |s, v| change_service(s, |p| p.bearer_token = v),
+            "The token of a service account that can read the metrics. Rens sends it only to the ingress or route above, and keeps it in the keychain of the system.",
+            |s| service(s).bearer_token.0,
+            |s, v| change_service(s, |p| p.set_token(v)),
         ),
         |p| p == Some(Provider::OpenShift),
     ),

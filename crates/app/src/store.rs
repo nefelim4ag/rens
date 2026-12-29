@@ -5,10 +5,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::{FutureExt as _, StreamExt as _};
-use futures::future::Shared;
+use futures::future::{Either, Shared, select};
 use gpui_kit::*;
 use rens_core::cluster::RUNTIME;
 use rens_core::format::set_zone;
@@ -16,7 +16,7 @@ use rens_core::http::{self, Net};
 use rens_core::kubeconfig::{self, Entry};
 use rens_core::programs::{self, Loaded};
 use rens_core::shell_env::{self, Env};
-use rens_core::state::{self, ClusterSettings, ClusterView, State};
+use rens_core::state::{self, ClusterSettings, ClusterView, State, Token};
 use rens_core::theme::{self, Themes};
 use rens_core::{Error, Result, files, update};
 
@@ -38,6 +38,12 @@ pub struct Store {
     themes: Rc<Themes>,
     /// There are changes that the file does not have.
     save: Option<Task<()>>,
+    /// Why a token did not come from the keychain. The catalog shows it.
+    pub token_note: Option<String>,
+    /// The names of the tokens that the keychain of the system can have.
+    kept_tokens: HashSet<String>,
+    /// The keychain did not take a token in this run of the app, so Rens does not ask it again.
+    no_keychain: bool,
     /// Keeps a second copy of the app away from the file.
     _lock: Option<File>,
     pub update: Update,
@@ -83,6 +89,9 @@ pub fn init_test_profile(folder: &Path, cx: &mut App) {
         shell_note: None,
         env: Task::ready(Ok(Arc::new(Env::new()))).shared(),
         save: None,
+        token_note: None,
+        kept_tokens: HashSet::new(),
+        no_keychain: false,
         _lock: None,
         update: Update::Unknown,
         _sync: Task::ready(()),
@@ -134,6 +143,7 @@ pub fn init(cx: &mut App) -> Result<()> {
     rens_core::cli::clean();
     set_zone(&state.preferences.locale_timezone);
     let store = cx.new(|cx| Store::new(state, path, lock, notes, cx));
+    store.update(cx, |store, cx| store.read_tokens(cx));
     let asked = store.downgrade();
     cx.spawn(async move |cx| {
         // The start of the app has more important work.
@@ -270,7 +280,7 @@ impl Store {
             eprintln!("rens: import: {note}");
         }
         let themes = Rc::new(Themes::read(&themes_beside(&path)));
-        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, shell_note: None, env, themes, save: None, _lock: lock, update: Update::Unknown, _sync }
+        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, shell_note: None, env, themes, save: None, token_note: None, kept_tokens: HashSet::new(), no_keychain: false, _lock: lock, update: Update::Unknown, _sync }
     }
 
     fn set_found(&mut self, found: Vec<Entry>, cx: &mut Context<Self>) {
@@ -420,15 +430,101 @@ impl Store {
         cx.notify();
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
+            Self::keep_tokens(&this, cx).await;
             let Ok((state, path)) = this.read_with(cx, |this, _| (this.state.clone(), this.path.clone())) else { return };
+            let used: HashSet<_> = state.token_ids().map(str::to_owned).collect();
             let saved = cx.background_spawn(async move { state.save(&path) }).await;
             // Without the store the app has ended.
             _ = this.update(cx, |this, cx| match saved {
-                Ok(()) => this.save = None,
+                Ok(()) => {
+                    this.save = None;
+                    this.forget_tokens(&used, cx);
+                }
                 // `save` stays, so the end of the app tries again.
                 Err(error) => cx.emit(Notice(format!("Your settings are not saved: {error}"), true)),
             });
         }));
+    }
+
+    /// Gives new tokens to the keychain of the system. A token that it does not take stays in the settings file, so it is not lost.
+    async fn keep_tokens(this: &WeakEntity<Self>, cx: &mut AsyncApp) {
+        let Ok(new) = this.read_with(cx, |this, _| if this.no_keychain { Vec::new() } else { this.state.new_tokens() }) else { return };
+        for (cluster, token) in new {
+            // Each token has a name of its own. The file with the old name then works until the new file is there.
+            let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let id = format!("rens://prometheus/{cluster}/{time}");
+            let write = this.update(cx, |this, cx| {
+                this.kept_tokens.insert(id.clone());
+                cx.write_credentials(&id, "rens", token.0.as_bytes())
+            });
+            let Ok(write) = write else { return };
+            // The system can ask the user for a password, and the other settings must not wait for that without an end.
+            let written = match select(write, cx.background_executor().timer(Duration::from_secs(30))).await {
+                Either::Left((written, _)) => written.map_err(|e| e.to_string()),
+                Either::Right(_) => Err("it did not answer in 30 s".to_owned()),
+            };
+            // Without the store the app has ended.
+            _ = this.update(cx, |this, cx| match written {
+                Ok(()) => {
+                    this.state.keep_token(&cluster, &token, &id);
+                    this.token_note = None;
+                }
+                Err(error) => {
+                    if !std::mem::replace(&mut this.no_keychain, true) {
+                        cx.emit(Notice(format!("The keychain of the system did not take the Prometheus token, so the token is in the settings file of Rens: {error}"), true));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Deletes the tokens that the saved file does not name any more.
+    fn forget_tokens(&mut self, used: &HashSet<String>, cx: &mut Context<Self>) {
+        let (kept, old) = std::mem::take(&mut self.kept_tokens).into_iter().partition(|id| used.contains(id));
+        self.kept_tokens = kept;
+        for id in old {
+            let deleted = cx.delete_credentials(&id);
+            cx.background_spawn(async move {
+                if let Err(error) = deleted.await {
+                    eprintln!("rens: perhaps an old Prometheus token is still in the keychain as {id}: {error}");
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Reads the tokens from the keychain of the system. A token that is still in the file moves to the keychain.
+    fn read_tokens(&mut self, cx: &mut Context<Self>) {
+        self.kept_tokens = self.state.token_ids().map(str::to_owned).collect();
+        for id in self.kept_tokens.clone() {
+            let read = cx.read_credentials(&id);
+            cx.spawn(async move |this, cx| {
+                let problem = match read.await {
+                    Ok(Some((_, token))) => {
+                        let token = Token(String::from_utf8_lossy(&token).into_owned());
+                        // Without the store the app has ended.
+                        _ = this.update(cx, |this, cx| {
+                            this.state.set_kept_token(&id, &token);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Ok(None) => "it is not there".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                let text = format!("Rens cannot read a Prometheus token from the keychain of the system: {problem}. Type the token again in the settings of the cluster.");
+                eprintln!("rens: {text}");
+                // There can be no window yet, so a message would get lost.
+                _ = this.update(cx, |this, cx| {
+                    this.token_note = Some(text);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if !self.state.new_tokens().is_empty() {
+            self.change(cx, |_| ());
+        }
     }
 
     pub fn change_view(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut ClusterView)) {
@@ -493,5 +589,32 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         assert!(!save(125));
         assert_eq!((told.get(), path.is_file()), (1, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_token_moves_from_the_file_to_the_keychain(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("state.json");
+        std::fs::write(&path, r#"{"clusters": [{"id": "c", "preferences": {"prometheus": {"bearerToken": "s3cret"}}}]}"#).unwrap();
+        cx.update(|cx| init_test_profile(profile.path(), cx));
+        let store = cx.update(|cx| store(cx));
+        let settle = || {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        cx.update(|cx| store.update(cx, |store, cx| store.read_tokens(cx)));
+        let text = settle();
+        assert!(!text.contains("s3cret") && text.contains("rens://prometheus/c/"), "{text}");
+        let service = |cx: &gpui_kit::App| store.read(cx).settings("c").preferences.prometheus.unwrap();
+        // The app still has it, and one name in the keychain.
+        cx.update(|cx| assert_eq!((service(cx).bearer_token.0.as_str(), store.read(cx).kept_tokens.len()), ("s3cret", 1)));
+        // The keychain of a test is always empty. The name stays, because the token can come back.
+        cx.update(|cx| store.update(cx, |store, cx| store.read_tokens(cx)));
+        assert!(settle().contains("rens://prometheus/c/"));
+        cx.update(|cx| assert!(store.read(cx).token_note.is_some()));
+        cx.update(|cx| store.update(cx, |store, cx| store.change(cx, |state| state.clusters.clear())));
+        assert!(!settle().contains("rens://"));
+        cx.update(|cx| assert!(store.read(cx).kept_tokens.is_empty()));
     }
 }

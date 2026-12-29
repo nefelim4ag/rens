@@ -121,6 +121,10 @@ Until version 0.1.6 the folder on Linux was `~/.config/Rens`. Version 0.1.7 move
 its content to the new folder at the first start. The kubeconfigs of running terminals
 and of Helm are in `~/.config/rens/run`, and only you can read them.
 
+A bearer token for Prometheus is not in this file. Rens keeps it in the keychain of the system:
+Keychain on macOS, Credential Manager on Windows and the Secret Service on Linux. Without
+a keychain, Rens tells you and keeps the token in `state.json`, which only you can read.
+
 To use another profile, set `RENS_STATE` to the full path of its `state.json` before
 you start Rens. Rens reads and writes that file in place. It looks for the `themes`
 and `kubeconfigs` directories alongside it. Only one copy of Rens can use a profile

@@ -232,7 +232,7 @@ impl Prometheus {
         } else {
             let mut config = Config::new(direct.trim_end_matches('/').parse().map_err(|e| Error::Invalid(format!("the address {direct} is not a URL: {e}")))?);
             if !own.bearer_token.is_empty() {
-                config.auth_info.token = Some(own.bearer_token.clone().into());
+                config.auth_info.token = Some(own.bearer_token.0.clone().into());
             }
             (Client::try_from(config)?, prefix.to_owned())
         };

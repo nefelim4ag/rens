@@ -650,8 +650,13 @@ impl Shell {
         let (can_back, can_forward) = (!self.back.is_empty(), !self.forward.is_empty());
         // The buttons of the window do not become smaller.
         let start = px(HOTBAR_WIDTH + 16.).max(gpui_kit::px(80.));
-        // A press on a button must not become a move of the window.
-        let group = || div().flex().flex_none().items_center().gap(px(16.)).on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
+        // A press on a button must not become a move of the window, and two fast clicks must not maximize it.
+        let group = || {
+            div().flex().flex_none().items_center().gap(px(16.)).on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+        };
         let left = group()
             .child(ui::icon_button("home", "home", "Catalog", ui::ICON, cx).on_click(cx.listener(|this, _, window, cx| this.go(Page::Catalog, window, cx))).test_support())
             .child(
@@ -867,6 +872,8 @@ mod tests {
             for button in ["minimize", "maximize", "close", "preferences"] {
                 assert!(window.find(button).visible(), "{button} is not on the screen");
             }
+            // A test window cannot become larger: it stops the test when it is asked to.
+            window.double_click("home", cx);
             window.click("close", cx);
         }).unwrap();
         cx.run_until_parked();

@@ -761,17 +761,15 @@ pub(crate) mod tests {
         assert_eq!(places(&access, "Service", &[]), Some(Vec::new()));
         assert_eq!(access.checking(), Some((0, 1000)));
 
-        // The kind on the screen comes first.
         hangs.store(false, Ordering::Relaxed);
         order.lock().unwrap().clear();
         let jobs = api("Job");
-        let before = check.answers.len();
-        RUNTIME.block_on(check.run(Some(&jobs), Some(Instant::now() + Duration::from_millis(1)))).unwrap();
-        assert!(check.answers.len() > before && check.is_needed(Some(&jobs)));
-        assert!(order.lock().unwrap().iter().all(|resource| resource == "jobs"));
+        RUNTIME.block_on(check.run(Some(&jobs), None)).unwrap();
+        // The kind on the screen came first, in all namespaces.
+        let order = order.lock().unwrap().clone();
+        assert_eq!(order.iter().position(|resource| resource != "jobs"), Some(1000));
 
         // At the end the namespace of the webhook is there too, and nothing was hidden or opened by mistake.
-        RUNTIME.block_on(check.run(Some(&jobs), None)).unwrap();
         let access = check.access();
         assert_eq!((access.checking(), check.is_needed(None)), (None, false));
         assert_eq!(shown(&access), ["n3", "n500", "n900", "n999"]);

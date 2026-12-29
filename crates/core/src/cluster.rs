@@ -142,12 +142,17 @@ async fn may_create_all(client: &Client, strict: bool) -> Result<bool> {
         verb: Some("create".into()),
         ..Default::default()
     };
+    Ok(optional(allowed(client, attributes).await, strict)?.unwrap_or_default())
+}
+
+/// Asks the API server whether the user has this right.
+pub(crate) async fn allowed(client: &Client, right: ResourceAttributes) -> Result<bool> {
     let review = SelfSubjectAccessReview {
-        spec: SelfSubjectAccessReviewSpec { resource_attributes: Some(attributes), ..Default::default() },
+        spec: SelfSubjectAccessReviewSpec { resource_attributes: Some(right), ..Default::default() },
         ..Default::default()
     };
-    let answer = timed(Api::<SelfSubjectAccessReview>::all(client.clone()).create(&PostParams::default(), &review)).await;
-    Ok(optional(answer, strict)?.and_then(|r| r.status).is_some_and(|s| s.allowed))
+    let answer = timed(Api::<SelfSubjectAccessReview>::all(client.clone()).create(&PostParams::default(), &review)).await?;
+    Ok(answer.status.is_some_and(|s| s.allowed))
 }
 
 /// What the user may list, as the API server reports it.

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use rens_core::actions::{names, Delete, NODE_SHELL_NAMESPACE, NodeShell, Target, unique_name};
-use rens_core::cli::{self, Cli, Forward};
+use rens_core::cli::{self, Cli};
+use rens_core::forward::{Forward, Wanted};
 use rens_core::cluster::{Cluster, RUNTIME, connect};
 use rens_core::edit;
 use rens_core::helm::{self, Change, Helm, NewRepository, Release};
@@ -159,7 +160,8 @@ fn a_pod_with_logs_resize_and_forward() {
         let error = pod.save(&second, &edit::changes(&second, &now).unwrap().unwrap()).await.unwrap_err().to_string();
         assert!(error.contains("cannot be removed"), "{error}");
 
-        let mut forward = Forward::start(&cli, "demo", &format!("pod/{name}"), "8080", 0, "127.0.0.1").await.unwrap();
+        let wanted = |local| Wanted { namespace: "demo".into(), kind: "Pod".into(), name: name.clone(), port: 8080, local, addresses: "127.0.0.1".into() };
+        let mut forward = Forward::start(cluster.connection.clone(), wanted(0)).await.unwrap().unwrap();
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", forward.port)).await.unwrap();
         stream.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
         let mut answer = vec![0; 200];
@@ -167,8 +169,10 @@ fn a_pod_with_logs_resize_and_forward() {
         assert!(String::from_utf8_lossy(&answer[..n]).starts_with("HTTP/1.0 200"), "{answer:?}");
         assert!(forward.is_running());
         let port = forward.port;
-        let busy = Forward::start(&cli, "demo", &format!("pod/{name}"), "8080", port, "127.0.0.1").await;
+        let busy = Forward::start(cluster.connection.clone(), wanted(port)).await;
         assert!(busy.is_err_and(|e| e.to_string().contains("unable to")));
+        let mut old = Forward::with_kubectl(&cli, &wanted(0)).await.unwrap();
+        assert!(old.is_running() && old.is_kubectl());
         drop(forward);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());

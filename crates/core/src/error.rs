@@ -10,6 +10,8 @@ pub enum Error {
     Forbidden(String),
     /// Somebody else changed the object at the same time. The text says what they changed.
     Conflict(String),
+    /// The object does not exist, or it ended for good.
+    Gone(String),
     /// The kubeconfig has another address for this cluster now.
     Moved(String),
     Io(std::io::Error),
@@ -24,7 +26,7 @@ impl fmt::Display for Error {
         match self {
             Self::Theme(m) => write!(f, "theme: {m}"),
             Self::Kubeconfig(m) => write!(f, "kubeconfig: {m}"),
-            Self::Kube(m) | Self::Forbidden(m) | Self::Conflict(m) | Self::Moved(m) | Self::Command(m) | Self::Invalid(m) => f.write_str(m),
+            Self::Kube(m) | Self::Forbidden(m) | Self::Conflict(m) | Self::Gone(m) | Self::Moved(m) | Self::Command(m) | Self::Invalid(m) => f.write_str(m),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -45,7 +47,11 @@ impl From<kube::Error> for Error {
             && !status.message.is_empty()
         {
             let text = status.message.clone();
-            return if status.code == 403 { Self::Forbidden(text) } else { Self::Kube(text) };
+            return match status.code {
+                403 => Self::Forbidden(text),
+                404 => Self::Gone(text),
+                _ => Self::Kube(text),
+            };
         }
         // The `Display` of this one prints the output of the plugin as a list of bytes.
         if let kube::Error::Auth(kube::client::AuthError::AuthExecRun { cmd, out }) = &e {

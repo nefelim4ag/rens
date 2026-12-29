@@ -80,6 +80,13 @@ impl Connection {
         self.state.borrow().file.clone()
     }
 
+    /// Ends when the connection of now is lost. A stream that has left the HTTP client, such as a port-forward, does not know it.
+    pub fn lost(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut changes = self.state.subscribe();
+        let number = changes.borrow().number;
+        async move { _ = changes.wait_for(|s| s.number != number).await }
+    }
+
     /// Whether the API server answers. An answer that says no is an answer too.
     pub async fn check(&self) -> Result<()> {
         let client = self.state.borrow().client.clone();
@@ -218,7 +225,7 @@ pub mod tests {
     use super::*;
     use crate::cluster::RUNTIME;
 
-    fn connection(client: Client) -> Connection {
+    pub fn connection(client: Client) -> Connection {
         let recipe = Recipe { path: PathBuf::new(), context: String::new(), settings: ClusterSettings::default(), env: Env::new(), login: Arc::default() };
         Connection { state: Arc::new(Sender::new(State { client: Some(client), number: 0, file: Arc::default(), server: Uri::default() })), recipe: Arc::new(recipe), namespace: String::new() }
     }

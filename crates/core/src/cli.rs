@@ -326,14 +326,14 @@ fn isolated(mut config: Kubeconfig, path: &Path, context: &str, proxy: &str) -> 
     Ok(config)
 }
 
-/// A running `kubectl port-forward`. It stops when this is dropped.
-pub struct Forward {
+/// A running `kubectl port-forward`, for a user whose role does not allow the request of Rens. It stops when this is dropped.
+pub struct KubectlForward {
     child: Child,
     /// The port on this computer.
     pub port: u16,
 }
 
-impl Forward {
+impl KubectlForward {
     /// `target` is `pod/name` or `service/name`. The local port 0 means any free one.
     pub async fn start(cli: &Cli, namespace: &str, target: &str, port: &str, local: u16, addresses: &str) -> Result<Self> {
         let local = if local == 0 { String::new() } else { local.to_string() };

@@ -26,6 +26,8 @@ gh pr create --base develop --fill
   logs, metrics and permissions. A user without `kubectl` must see everything.
 - Use `kubectl` only for `apply`, `attach`, `create`, `debug`, `drain`, `exec` and `port-forward`.
   The list is `VERBS` in `crates/core/src/cli.rs`. Debug builds and tests stop on any other command.
+- A port-forward goes through `kube` (`crates/core/src/forward.rs`). It uses `kubectl` only when the role
+  of the user does not have the verb `get` for `pods/portforward`.
 - Other changes also go through `kube`, for example a save in the editor, a deletion or a scale.
   A deletion names the `uid` of the object, and a save in the editor names its version.
   So Rens does not delete or overwrite the work of somebody else.

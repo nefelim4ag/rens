@@ -11,9 +11,9 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use rens_core::actions::run;
-use rens_core::cli::Forward;
+use rens_core::actions::ask;
 use rens_core::details::Port;
+use rens_core::forward::{Forward, Wanted};
 use rens_core::kinds::Column;
 use rens_core::model::{Cell, ObjectRef, Row, Tone};
 use rens_core::state::PortForward;
@@ -22,7 +22,7 @@ use crate::dock::Dock;
 use crate::store::store;
 use crate::ui::{self, px};
 
-/// The programs that forward now, by the key of their port. A dropped one ends.
+/// What forwards now, by the key of the port. A dropped one ends.
 #[derive(Default)]
 pub struct Forwards {
     running: HashMap<String, Forward>,
@@ -120,7 +120,7 @@ impl Dock {
     }
 
     pub fn start_forward(&mut self, forward: PortForward, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Two programs cannot have the same local port.
+        // Two forwards cannot have the same local port.
         if self.forwards.starts.get(&key(&forward)).is_some_and(|(_, other)| *other == forward) {
             return;
         }
@@ -140,26 +140,34 @@ impl Dock {
         .detach();
     }
 
-    /// Runs kubectl for a forward and saves it with the local port that it got.
+    /// Starts a forward and saves it with the local port that it got.
     /// `None` when the user stopped it, removed it or started it again before it was ready.
     fn launch(&mut self, forward: PortForward, window: &mut Window, cx: &mut Context<Self>) -> Task<Result<Option<PortForward>, String>> {
         let id = key(&forward);
-        // The old program can hold the port.
+        // The old one can hold the port.
         self.forwards.running.remove(&id);
         let number = self.forwards.begin(id.clone(), forward.clone());
-        let cli = self.cli(cx);
+        let connection = self.link.as_ref().map(|link| link.cluster.connection.clone());
         cx.spawn_in(window, async move |this, cx| {
             let mut forward = forward;
-            let work = forward.clone();
-            let started = match cli.await {
-                Ok(cli) => run(async move {
-                    let target = format!("{}/{}", work.kind.to_lowercase(), work.name);
-                    Forward::start(&cli, &work.namespace, &target, &work.port.to_string(), work.local, address(&work)).await
-                })
-                .await
-                .map_err(|e| e.to_string()),
-                Err(error) => Err(error),
+            let wanted = Wanted {
+                namespace: forward.namespace.clone(),
+                kind: forward.kind.clone(),
+                name: forward.name.clone(),
+                port: forward.port,
+                local: forward.local,
+                addresses: address(&forward).to_owned(),
             };
+            let started = async {
+                let closed = || "The cluster is disconnected.".to_owned();
+                let (connection, own) = (connection.ok_or_else(closed)?, wanted.clone());
+                if let Some(started) = ask(async move { Forward::start(connection, own).await }).await.map_err(|e| e.to_string())? {
+                    return Ok(started);
+                }
+                let cli = this.update(cx, |this, cx| this.cli(cx)).map_err(|_| closed())?.await?;
+                ask(async move { Forward::with_kubectl(&cli, &wanted).await }).await.map_err(|e| e.to_string())
+            };
+            let started = started.await;
             if let Ok(running) = &started {
                 (forward.local, forward.active) = (running.port, true);
             } else {
@@ -216,16 +224,16 @@ impl Dock {
         self.forwards.running.values_mut().any(|f| !f.is_running())
     }
 
-    /// Starts all forwards again after the connection was lost.
+    /// Starts the forwards of kubectl again after the connection was lost. The others go on with the new connection.
     pub fn renew_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut all: Vec<_> = self.forwards.running.keys().filter_map(|id| self.forward(id, cx)).map(|(forward, _)| forward).collect();
+        let mut all: Vec<_> = self.forwards.running.iter().filter(|(_, f)| f.is_kubectl()).filter_map(|(id, _)| self.forward(id, cx)).map(|(forward, _)| forward).collect();
         all.extend(self.forwards.starts.drain().map(|(_, (_, forward))| forward));
         for forward in all {
             self.start_forward(forward, false, window, cx);
         }
     }
 
-    /// Finds the forwards whose program ended, for example because the pod is gone.
+    /// Finds the forwards that ended, for example because the pod is gone.
     pub fn check_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ended: Vec<_> = self.forwards.running.iter_mut().filter_map(|(id, f)| (!f.is_running()).then(|| id.clone())).collect();
         for id in ended {

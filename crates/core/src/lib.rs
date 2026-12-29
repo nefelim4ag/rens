@@ -7,6 +7,7 @@ pub mod connection;
 pub mod edit;
 pub mod error;
 pub mod files;
+pub mod forward;
 pub mod helm;
 pub mod http;
 pub mod kubeconfig;

@@ -296,7 +296,7 @@ Keyboard shortcuts match Freelens. Selecting items directly from the native menu
 - [x] Delete a cluster from the catalog. Freelens removes the context from the kubeconfig. Rens deletes only a pasted kubeconfig. It hides a cluster from any other file, and you can restore it in Preferences.
 - [x] Weblinks
 - [~] Add clusters from pasted text or files. The native file picker remains untested in the UI.
-- [x] Kubeconfig synchronization
+- [x] Kubeconfig synchronization. A switch in Preferences turns the files of the variable `KUBECONFIG` off.
 - [x] Create, rename, delete, drag and auto-hide hotbars
 - [x] Open the Welcome page from the Help menu
 - [x] Favorites and Favorites Overview
@@ -314,7 +314,8 @@ Keyboard shortcuts match Freelens. Selecting items directly from the native menu
 - [x] Helm charts, releases and repositories
 - [x] Open a standalone terminal with the button on the right of the top bar.
 - [x] System tray. Tests invoked menu items programmatically. Mouse clicks remain untested. When the window closes, Rens disconnects from clusters and stops port forwarding.
-- [x] Import data from Freelens
+- [x] Import data from kubeconfigs, Freelens and OpenLens. Rens asks at the first start. An import from the Welcome page only adds. Tests used artificial folders of both apps.
+- [~] Rens opens the last page, cluster and window again. A window without its display opens in the center. Tabs of the dock and the details of an object do not open again. Tests ran on macOS with one display. The full screen remains untested.
 - [x] Connection loss. The bottom bar turns orange and shows when the connection dropped, the error, a countdown to the next attempt and a `Try now` button. Rows stay visible. Lists, logs and port forwarding resume automatically. Freelens has no equivalent bar.
 - [~] System sleep. Rens starts reconnecting immediately on wake. Tests simulated a sleep event. Actual system sleep remains untested. Pod terminals do not reconnect automatically.
 

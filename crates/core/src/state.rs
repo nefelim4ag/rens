@@ -54,6 +54,29 @@ stored! {
         views: BTreeMap<String, ClusterView>,
         /// The clusters that the user deleted from the catalog and whose kubeconfig stays.
         removed_clusters: Vec<RemovedCluster>,
+        /// The user did not choose yet what Rens imports.
+        first_start: bool,
+        last_page: LastPage,
+        window: Option<WindowPlace>,
+    }
+
+    /// The page that the user saw last. Without a name it is the catalog.
+    struct LastPage {
+        name: String,
+        /// The id of the cluster, if the page belongs to one.
+        cluster: String,
+    }
+
+    /// Where the window was. The numbers start at the corner of its display.
+    struct WindowPlace {
+        /// The UUID of the display.
+        display: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        is_maximized: bool,
+        is_fullscreen: bool,
     }
 
     struct RemovedCluster {
@@ -265,12 +288,18 @@ pub struct Preferences {
     /// The columns whose visibility is not the default, by table.
     pub hidden_table_columns: Vec<(String, Vec<String>)>,
     pub sync_kubeconfig_entries: Vec<SyncEntry>,
+    /// Follows the files of `KUBECONFIG` too.
+    pub sync_kubeconfig_env: bool,
     pub editor_configuration: EditorPreferences,
     pub terminal_config: TerminalPreferences,
     pub cluster_page_menu_order: BTreeMap<String, i64>,
 }
 
 impl Hotbar {
+    fn is_used(&self) -> bool {
+        self.items.iter().any(Option::is_some)
+    }
+
     /// Puts an item in another cell. An item that is there moves towards the cell that is now empty.
     pub fn move_item(&mut self, from: usize, to: usize) {
         if from == to || to >= self.items.len() {
@@ -337,10 +366,15 @@ impl Preferences {
         next.unwrap_or(now)
     }
 
+    /// The kubeconfig files and folders that the user chose.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.sync_kubeconfig_entries.iter().map(|e| files::expand(&e.file_path)).collect()
+    }
+
     /// Follows these kubeconfig files and folders too.
     pub fn sync(&mut self, paths: &[PathBuf]) {
         for path in paths {
-            if !self.sync_kubeconfig_entries.iter().any(|e| files::expand(&e.file_path) == *path) {
+            if !self.paths().contains(path) {
                 self.sync_kubeconfig_entries.push(SyncEntry { file_path: path.display().to_string() });
             }
         }
@@ -383,6 +417,7 @@ impl Default for Preferences {
             terminal_copy_on_select: false,
             hidden_table_columns: Vec::new(),
             sync_kubeconfig_entries: vec![SyncEntry { file_path: files::home().join(".kube").display().to_string() }],
+            sync_kubeconfig_env: true,
             editor_configuration: parsed(),
             terminal_config: parsed(),
             cluster_page_menu_order: BTreeMap::new(),
@@ -391,27 +426,82 @@ impl Default for Preferences {
 }
 
 impl State {
-    /// The state of an earlier run. On the first run it comes from Freelens, if that is installed.
-    /// The notes say which parts could not be read.
-    pub fn load(path: &Path, freelens: &Path) -> Result<(Self, Vec<String>)> {
-        let (mut state, notes) = if path.exists() {
+    /// The state of an earlier run. On the first run it is empty and follows no kubeconfig, because the user chooses that.
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut state = if path.exists() {
             let text = files::read_text(path, LIMIT)?;
-            let state = serde_json::from_str(&text)
-                .map_err(|e| Error::Invalid(format!("{} is damaged: {e}. Fix it or move it away.", path.display())))?;
-            (state, Vec::new())
+            serde_json::from_str(&text).map_err(|e| Error::Invalid(format!("{} is damaged: {e}. Fix it or move it away.", path.display())))?
         } else {
-            Self::import(freelens)
+            let preferences = Preferences { sync_kubeconfig_entries: Vec::new(), sync_kubeconfig_env: false, ..Default::default() };
+            Self { first_start: true, preferences, ..Default::default() }
         };
-        if state.hotbars.is_empty() {
-            state.hotbars.push(Hotbar { id: "default".into(), name: "Default".into(), items: vec![None; HOTBAR_CELLS] });
+        state.complete();
+        Ok(state)
+    }
+
+    /// There is always an active hotbar, and each one has all cells.
+    fn complete(&mut self) {
+        if self.hotbars.is_empty() {
+            self.hotbars.push(Hotbar { id: "default".into(), name: "Default".into(), items: Vec::new() });
         }
-        if !state.hotbars.iter().any(|h| h.id == state.active_hotbar_id) {
-            state.active_hotbar_id = state.hotbars.first().map(|h| h.id.clone()).unwrap_or_default();
+        if !self.hotbars.iter().any(|h| h.id == self.active_hotbar_id) {
+            self.active_hotbar_id = self.hotbars.first().map(|h| h.id.clone()).unwrap_or_default();
         }
-        for hotbar in &mut state.hotbars {
+        for hotbar in &mut self.hotbars {
             hotbar.items.resize(hotbar.items.len().max(HOTBAR_CELLS), None);
         }
-        Ok((state, notes))
+    }
+
+    /// Takes the choice of the user: the usual kubeconfigs, and the states of other apps, as `of_app` reads them.
+    /// On the first start the settings of the first app count. Later an import only adds.
+    pub fn import(&mut self, kubeconfig: bool, apps: Vec<Self>) {
+        let mut with_settings = std::mem::take(&mut self.first_start);
+        if kubeconfig {
+            self.preferences.sync(&[files::home().join(".kube")]);
+            self.preferences.sync_kubeconfig_env = true;
+        }
+        for app in apps {
+            self.add(app, std::mem::take(&mut with_settings));
+        }
+        self.complete();
+    }
+
+    /// Adds what the `other` state has and this one does not.
+    fn add(&mut self, other: Self, with_settings: bool) {
+        let mut followed = other.preferences.paths();
+        if with_settings {
+            followed.extend(self.preferences.paths());
+            self.preferences = Preferences { sync_kubeconfig_env: self.preferences.sync_kubeconfig_env, ..other.preferences };
+            self.favorites.use_short_names = other.favorites.use_short_names;
+            if !other.hotbars.is_empty() {
+                self.hotbars.retain(Hotbar::is_used);
+                self.active_hotbar_id = other.active_hotbar_id;
+            }
+        }
+        self.preferences.sync(&followed);
+        for cluster in other.clusters {
+            if self.settings(&cluster.id).is_none() && !self.is_removed(&cluster.id) {
+                self.clusters.push(cluster);
+            }
+        }
+        for hotbar in other.hotbars {
+            if (with_settings || hotbar.is_used()) && !self.hotbars.iter().any(|h| h.id == hotbar.id) {
+                self.hotbars.push(hotbar);
+            }
+        }
+        for favorite in other.favorites.items {
+            if !self.favorites.items.iter().any(|f| f.id == favorite.id) {
+                self.favorites.items.push(favorite);
+            }
+        }
+        for link in other.web_links {
+            if !self.web_links.iter().any(|l| l.id == link.id) {
+                self.web_links.push(link);
+            }
+        }
+        for (id, view) in other.views {
+            self.views.entry(id).or_insert(view);
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -423,8 +513,12 @@ impl State {
         files::write_private(path, &text)
     }
 
-    /// Reads the stores of Freelens and changes nothing there. A broken part keeps its default.
-    fn import(folder: &Path) -> (Self, Vec<String>) {
+    /// Reads the stores of Freelens or `OpenLens` and changes nothing there. `None`: the folder has none.
+    /// A broken part keeps its default, and the notes name it.
+    pub fn of_app(folder: &Path) -> Option<(Self, Vec<String>)> {
+        if !["lens-cluster-store.json", "lens-user-store.json"].iter().any(|file| folder.join(file).exists()) {
+            return None;
+        }
         let mut notes = Vec::new();
         let mut store = |file: &str| {
             let path = folder.join(file);
@@ -448,8 +542,7 @@ impl State {
             favorites: field_by_field(&favorites, "favorites", &mut notes),
             web_links: each(links.at("/weblinks"), "web link", &mut notes),
             preferences: field_by_field(user.at("/preferences"), "preference", &mut notes),
-            views: BTreeMap::new(),
-            removed_clusters: Vec::new(),
+            ..Default::default()
         };
         for cluster in &state.clusters {
             let path = format!("lens-local-storage/{}.json", cluster.id);
@@ -470,7 +563,7 @@ impl State {
             };
             state.views.insert(cluster.id.clone(), view);
         }
-        (state, notes)
+        Some((state, notes))
     }
 
     pub fn settings(&self, id: &str) -> Option<&ClusterSettings> {
@@ -689,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn import_then_save_then_load() {
+    fn a_first_start_imports_then_saves_then_loads() {
         let dir = TempDir::new("state");
         let freelens = dir.0.join("Freelens");
         std::fs::create_dir_all(freelens.join("lens-local-storage")).unwrap();
@@ -707,8 +800,13 @@ mod tests {
         write("lens-local-storage/a.json", r#"{"sidebar": {"width": 240, "expanded": {"x": true}}, "selected_namespaces": ["prod"], "table_settings": {"sortParams": {"nodes": {"sortBy": "age", "orderBy": "desc"}}}}"#);
 
         let path = dir.0.join("Rens/state.json");
-        let (state, notes) = State::load(&path, &freelens).unwrap();
+        let mut state = State::load(&path).unwrap();
+        assert!(state.first_start && state.preferences.paths().is_empty() && !state.preferences.sync_kubeconfig_env);
+        let (app, notes) = State::of_app(&freelens).unwrap();
         assert_eq!(notes.len(), 3, "{notes:?}");
+        state.import(false, vec![app]);
+        // Freelens follows this folder, but it does not know `KUBECONFIG`.
+        assert!(!state.first_start && state.preferences.paths() == [files::home().join(".kube")] && !state.preferences.sync_kubeconfig_env);
         assert_eq!(state.clusters.len(), 1);
         assert_eq!(state.clusters[0].preferences.cluster_name, "Dev");
         assert_eq!(state.clusters[0].preferences.prometheus.as_ref().unwrap().port, 80);
@@ -719,11 +817,55 @@ mod tests {
         let view = &state.views["a"];
         assert_eq!((view.sidebar_width, &view.sort["nodes"]), (240., &("age".to_owned(), false)));
 
+        state.last_page = LastPage { name: "cluster".into(), cluster: "a".into() };
+        state.window = Some(WindowPlace { display: "d".into(), x: 1., y: 2.5, width: 800., height: 600., ..Default::default() });
         state.save(&path).unwrap();
-        assert_eq!(State::load(&path, &freelens).unwrap(), (state, Vec::new()));
+        assert_eq!(State::load(&path).unwrap(), state);
+        // Nobody who used an older version sees the page of the first start.
+        std::fs::write(&path, "{}").unwrap();
+        let old = State::load(&path).unwrap();
+        assert!(!old.first_start && old.preferences.sync_kubeconfig_env && old.preferences.paths().len() == 1);
 
         std::fs::write(&path, "{").unwrap();
-        assert!(State::load(&path, &freelens).is_err());
+        assert!(State::load(&path).is_err());
+        assert!(State::of_app(&dir.0.join("none")).is_none());
+    }
+
+    #[test]
+    fn only_the_first_import_changes_the_settings() {
+        let dir = TempDir::new("apps");
+        let app = |zoom: u32, folder: &str, cluster: &str, used: bool| {
+            let item = used.then(|| HotbarItem { entity: HotbarEntity { uid: cluster.into(), ..Default::default() } });
+            State {
+                clusters: ["both", cluster].map(|id| ClusterSettings { id: id.into(), context_name: folder.into(), ..Default::default() }).into(),
+                hotbars: vec![Hotbar { id: format!("h-{cluster}"), items: vec![item], ..Default::default() }],
+                active_hotbar_id: format!("h-{cluster}"),
+                web_links: vec![WebLink { id: "docs".into(), name: folder.into(), ..Default::default() }],
+                preferences: Preferences { zoom, sync_kubeconfig_entries: vec![SyncEntry { file_path: folder.into() }], ..Default::default() },
+                ..Default::default()
+            }
+        };
+        let mut state = State::load(&dir.0.join("state.json")).unwrap();
+        // The user chose a file on the page before the import.
+        state.preferences.sync(&["/own".into()]);
+        state.import(true, vec![app(125, "/freelens", "f", false), app(150, "/openlens", "o", true)]);
+        let names = |state: &State| state.clusters.iter().map(|c| format!("{} {}", c.id, c.context_name)).collect::<Vec<_>>();
+        let hotbars = |state: &State| state.hotbars.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&state), ["both /freelens", "f /freelens", "o /openlens"]);
+        assert_eq!((hotbars(&state), state.active_hotbar_id.as_str(), state.preferences.zoom), (vec!["h-f".into(), "h-o".into()], "h-f", 125));
+        assert_eq!((state.web_links.len(), state.preferences.paths().len(), state.preferences.sync_kubeconfig_env), (1, 4, true));
+
+        // The user changed Rens and imports again.
+        state.preferences.zoom = 90;
+        state.active_hotbar_id = "h-o".into();
+        state.clusters[0].preferences.cluster_name = "mine".into();
+        let gone = Entry { id: "f".into(), path: "/freelens/f".into(), context: "f".into(), server: String::new() };
+        state.remove_cluster(&gone, &[], Path::new("/r"));
+        let before = state.clone();
+        state.import(true, vec![app(125, "/freelens", "f", false), app(150, "/openlens", "o", true)]);
+        assert_eq!(state, before);
+        state.import(false, vec![app(200, "/new", "n", true)]);
+        assert_eq!((state.clusters.len(), state.hotbars.len(), state.preferences.zoom, state.active_hotbar_id.as_str()), (3, 3, 90, "h-o"));
     }
 
     /// A state with a context of the user and two pasted ones in `folder`.
@@ -779,7 +921,7 @@ mod tests {
         assert!(!old.exists() && new.join("kubeconfigs/abc").exists());
         assert!(!move_folder(&old, &new).unwrap());
 
-        let (read, _) = State::load(&new.join("state.json"), &dir.0.join("none")).unwrap();
+        let read = State::load(&new.join("state.json")).unwrap();
         let read = read.moved(&old, &new).unwrap();
         let path = new.join("kubeconfigs/abc");
         let (one, two) = (kubeconfig::id(&path, "one"), kubeconfig::id(&path, "two"));
@@ -809,7 +951,7 @@ mod tests {
         assert!(!format!("{state:?}").contains("s3cret"));
         // Without the keychain the token must not be lost.
         state.save(&path).unwrap();
-        let (mut state, _) = State::load(&path, &dir.0.join("none")).unwrap();
+        let mut state = State::load(&path).unwrap();
         let new = state.new_tokens();
         assert_eq!(new, [("c".to_owned(), Token("s3cret".into()))]);
         // The user typed another token while the keychain took this one.
@@ -819,7 +961,7 @@ mod tests {
         assert!(state.new_tokens().is_empty());
         state.save(&path).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("s3cret"));
-        let (mut state, _) = State::load(&path, &dir.0.join("none")).unwrap();
+        let mut state = State::load(&path).unwrap();
         assert_eq!(state.token_ids().collect::<Vec<_>>(), ["id-1"]);
         state.set_kept_token("id-1", &new[0].1);
         let service = state.clusters[0].preferences.prometheus.as_mut().unwrap();
@@ -842,12 +984,12 @@ mod tests {
     }
 
     #[test]
-    fn first_run_without_freelens() {
+    fn a_first_start_can_be_empty() {
         let dir = TempDir::new("empty");
-        let (state, notes) = State::load(&dir.0.join("state.json"), &dir.0.join("none")).unwrap();
-        assert!(notes.is_empty() && state.clusters.is_empty());
-        assert_eq!(state.preferences.sync_kubeconfig_entries.len(), 1);
-        assert_eq!(state.hotbars.len(), 1);
+        let mut state = State::load(&dir.0.join("state.json")).unwrap();
+        state.import(false, Vec::new());
+        assert!(!state.first_start && state.clusters.is_empty() && state.preferences.paths().is_empty());
+        assert_eq!((state.hotbars.len(), state.hotbars[0].items.len()), (1, HOTBAR_CELLS));
     }
 
     #[test]

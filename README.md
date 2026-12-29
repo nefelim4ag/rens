@@ -66,10 +66,17 @@ The Windows and Linux builds pass the automated tests, but nobody has checked th
 windows by hand yet. The [feature checklist](docs/parity.md) lists each feature, its test
 status and every known difference.
 
-### Move from Freelens
+### The first start
 
-On its first start, Rens imports your clusters, hotbars, favorites and settings from Freelens.
-It only reads the Freelens files, so you can keep both apps.
+On its first start, Rens asks what to import:
+
+- **Kubeconfig**: the files in `~/.kube` and the files of the variable `KUBECONFIG`. Rens follows them from then on.
+- **Freelens** and **OpenLens**: the clusters, hotbars, favorites and settings. If you choose both, the settings come from Freelens.
+
+You can also choose other files, or start empty. Rens only reads the files of the other apps, so you can keep them.
+Later, **Import** on the Welcome page adds what is missing. It does not change your settings of Rens.
+
+After that, Rens opens the page, the cluster and the window where you stopped.
 
 ### Limited access to a cluster
 

@@ -23,10 +23,12 @@ mod forms;
 mod forwards;
 mod helm;
 mod icons;
+mod import;
 mod list;
 mod logs;
 mod metrics;
 mod overview;
+mod place;
 mod preferences;
 mod repositories;
 mod shell;
@@ -115,7 +117,12 @@ fn options(cx: &App) -> WindowOptions {
 /// The options of a window with the top bar of Rens. On Linux it also has the buttons of the window,
 /// so the desktop must not add a title bar above it.
 fn options_with_bar(cx: &App) -> WindowOptions {
-    WindowOptions { window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client), ..options(cx) }
+    let mut options = WindowOptions { window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client), ..options(cx) };
+    if let Some(place) = &store::store(cx).read(cx).state.window {
+        let (display, bounds) = place::again(place, cx);
+        (options.display_id, options.window_bounds) = (display, Some(bounds));
+    }
+    options
 }
 
 /// Why the app could not start.

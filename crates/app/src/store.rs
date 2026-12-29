@@ -16,7 +16,7 @@ use rens_core::http::{self, Net};
 use rens_core::kubeconfig::{self, Entry};
 use rens_core::programs::{self, Loaded};
 use rens_core::shell_env::{self, Env};
-use rens_core::state::{self, ClusterSettings, ClusterView, State, Token};
+use rens_core::state::{self, ClusterSettings, ClusterView, State, Token, WindowPlace};
 use rens_core::theme::{self, Themes};
 use rens_core::{Error, Result, files, update};
 use tracing::warn;
@@ -48,6 +48,8 @@ pub struct Store {
     /// Keeps a second copy of the app away from the file.
     _lock: Option<File>,
     pub update: Update,
+    /// The clusters of all files are known, also those of `KUBECONFIG`.
+    pub is_read: bool,
     _sync: Task<()>,
 }
 
@@ -78,7 +80,8 @@ pub fn store(cx: &App) -> Entity<Store> {
 #[cfg(test)]
 pub fn init_test_profile(folder: &Path, cx: &mut App) {
     let path = folder.join("state.json");
-    let (mut state, _) = State::load(&path, &folder.join("empty")).unwrap();
+    let mut state = State::load(&path).unwrap();
+    state.first_start = false;
     state.preferences.sync_kubeconfig_entries.clear();
     let handle = cx.new(|_| Store {
         state,
@@ -95,6 +98,7 @@ pub fn init_test_profile(folder: &Path, cx: &mut App) {
         no_keychain: false,
         _lock: None,
         update: Update::Unknown,
+        is_read: true,
         _sync: Task::ready(()),
     });
     cx.set_global(Handle(handle));
@@ -136,14 +140,14 @@ fn own_state() -> PathBuf {
 pub fn init(cx: &mut App) -> Result<()> {
     let path = std::env::var_os("RENS_STATE").map_or_else(own_state, PathBuf::from);
     let lock = files::lock(&path.with_extension("lock"))?;
-    let (mut state, notes) = State::load(&path, &state::app_folder("Freelens"))?;
+    let mut state = State::load(&path)?;
     if cfg!(target_os = "linux") && path.starts_with(state::own_folder()) {
         state = state.moved(&state::app_folder("Rens"), &state::own_folder())?;
     }
     #[cfg(target_os = "linux")]
     rens_core::cli::clean();
     set_zone(&state.preferences.locale_timezone);
-    let store = cx.new(|cx| Store::new(state, path, lock, notes, cx));
+    let store = cx.new(|cx| Store::new(state, path, lock, cx));
     store.update(cx, |store, cx| store.read_tokens(cx));
     let asked = store.downgrade();
     cx.spawn(async move |cx| {
@@ -230,13 +234,20 @@ fn load_env(own: &str, cx: &mut Context<Store>) -> ShellEnv {
 }
 
 impl Store {
-    fn new(state: State, path: PathBuf, lock: Option<File>, notes: Vec<String>, cx: &mut Context<Self>) -> Self {
+    fn new(state: State, path: PathBuf, lock: Option<File>, cx: &mut Context<Self>) -> Self {
         let env = load_env(&state.preferences.shell, cx);
+        let themes = Rc::new(Themes::read(&themes_beside(&path)));
+        let _sync = Self::follow_files(cx);
+        Self { state, path, found: Vec::new(), entries: Vec::new(), notes: Vec::new(), shell_note: None, env, themes, save: None, token_note: None, kept_tokens: HashSet::new(), no_keychain: false, _lock: lock, update: Update::Unknown, is_read: false, _sync }
+    }
+
+    /// Reads the kubeconfigs and the themes again when they change.
+    fn follow_files(cx: &mut Context<Self>) -> Task<()> {
         // shortcut: the files are checked every 3 s, use FSEvents if this shows up in a power report.
-        let _sync = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let (mut last, mut last_themes, mut is_first) = (Vec::new(), Vec::new(), true);
             loop {
-                let Ok((sources, old, themes)) = this.read_with(cx, |this, _| (this.sources(), this.found.clone(), this.theme_folder())) else { return };
+                let Ok((sources, old, themes, has_env)) = this.read_with(cx, |this, _| (this.sources(), this.found.clone(), this.theme_folder(), this.env_now().is_some())) else { return };
                 let asked = sources.clone();
                 let (stamps, found, theme_stamps) = cx
                     .background_spawn(async move {
@@ -262,6 +273,9 @@ impl Store {
                         if this.sources() != asked {
                             return false;
                         }
+                        if has_env && !std::mem::replace(&mut this.is_read, true) {
+                            cx.notify();
+                        }
                         if this.found != entries || this.notes != problems {
                             this.notes = problems;
                             this.set_found(entries, cx);
@@ -281,12 +295,20 @@ impl Store {
                     _ => pause.await,
                 }
             }
-        });
-        for note in &notes {
-            warn!(note, "import");
+        })
+    }
+
+    /// Takes the choice of the page `ImportPage`.
+    pub fn import(&mut self, kubeconfig: bool, apps: Vec<State>, cx: &mut Context<Self>) {
+        let shell = self.state.preferences.shell.clone();
+        self.change(cx, |state| state.import(kubeconfig, apps));
+        let now = &self.state.preferences;
+        set_zone(&now.locale_timezone);
+        if now.shell != shell {
+            self.env = load_env(&now.shell.clone(), cx);
         }
-        let themes = Rc::new(Themes::read(&themes_beside(&path)));
-        Self { state, path, found: Vec::new(), entries: Vec::new(), notes, shell_note: None, env, themes, save: None, token_note: None, kept_tokens: HashSet::new(), no_keychain: false, _lock: lock, update: Update::Unknown, _sync }
+        // The next check of the files can take 3 s.
+        self._sync = Self::follow_files(cx);
     }
 
     fn set_found(&mut self, found: Vec<Entry>, cx: &mut Context<Self>) {
@@ -397,16 +419,10 @@ impl Store {
         .detach();
     }
 
-    /// The synced files and folders, then the files that were added by hand and those of `KUBECONFIG`.
     fn sources(&self) -> Vec<PathBuf> {
-        let synced = self.state.preferences.sync_kubeconfig_entries.iter().map(|e| files::expand(&e.file_path));
-        let folders = [self.kubeconfig_folder(), state::app_folder("Freelens").join("kubeconfigs")];
-        let own = self.state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| folders.iter().any(|folder| p.starts_with(folder)));
-        let mut seen = HashSet::new();
         // The login shell can still be on its way. Then the next check of the files finds it.
-        let env = self.env_now().and_then(|env| env.ok()?.get("KUBECONFIG").cloned());
-        let env = env.map(PathBuf::from).filter(|p| std::env::split_paths(p).all(|p| p.is_absolute() || p.as_os_str().is_empty()) && !p.as_os_str().is_empty());
-        synced.chain(own).chain(env).filter(|p| seen.insert(p.clone())).collect()
+        let env = self.env_now().and_then(std::result::Result::ok);
+        sources(&self.state, &self.kubeconfig_folder(), env.as_deref())
     }
 
     /// `None` while the shell runs. Without a reader the answer stays unseen, so this asks for it.
@@ -438,10 +454,23 @@ impl Store {
         self.state.views.get(id).cloned().unwrap_or_default()
     }
 
-    /// Changes the state and writes it soon. Several changes in a short time make one write.
+    /// Changes the state and writes it soon.
     pub fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut State)) {
         change(&mut self.state);
         cx.notify();
+        self.save_soon(cx);
+    }
+
+    /// The window moves many times in a second, and no view shows its place. So nobody has to draw for this change.
+    pub fn keep_window(&mut self, place: WindowPlace, cx: &mut Context<Self>) {
+        if self.state.window.as_ref() != Some(&place) {
+            self.state.window = Some(place);
+            self.save_soon(cx);
+        }
+    }
+
+    /// Several changes in a short time make one write.
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
             Self::keep_tokens(&this, cx).await;
@@ -554,8 +583,21 @@ fn themes_beside(state: &Path) -> PathBuf {
     state.with_file_name("themes")
 }
 
+/// The apps whose settings Rens can import.
+pub const APPS: [&str; 2] = ["Freelens", "OpenLens"];
+
+/// The synced files and folders, then the files that were added by hand in Rens or another app, and those of `KUBECONFIG`.
+pub fn sources(state: &State, own: &Path, env: Option<&Env>) -> Vec<PathBuf> {
+    let folders = APPS.map(|app| state::app_folder(app).join("kubeconfigs"));
+    let added = state.clusters.iter().map(|c| c.kube_config_path.clone()).filter(|p| p.starts_with(own) || folders.iter().any(|folder| p.starts_with(folder)));
+    let env = env.filter(|_| state.preferences.sync_kubeconfig_env).and_then(|env| env.get("KUBECONFIG")).map(PathBuf::from);
+    let env = env.filter(|p| std::env::split_paths(p).all(|p| p.is_absolute() || p.as_os_str().is_empty()) && !p.as_os_str().is_empty());
+    let mut seen = HashSet::new();
+    state.preferences.paths().into_iter().chain(added).chain(env).filter(|p| seen.insert(p.clone())).collect()
+}
+
 /// A file that cannot be read now, for example because another program writes it, keeps its `old` entries.
-fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
+pub fn scan(sources: &[PathBuf], old: &[Entry]) -> (Vec<Entry>, Vec<String>) {
     let (mut entries, mut problems, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
     for source in sources {
         match kubeconfig::scan(source) {
@@ -623,6 +665,8 @@ mod tests {
                 store.sources()
             }))
         };
+        assert!(!sources(&files).contains(&files.clone().into()));
+        cx.update(|cx| store(cx).update(cx, |store, _| store.state.preferences.sync_kubeconfig_env = true));
         assert!(sources(&files).contains(&files.clone().into()));
         // The folder of the app is not the one of the shell, so such a path has no meaning here.
         assert!(!sources("config").contains(&"config".into()));

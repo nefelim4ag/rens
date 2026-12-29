@@ -10,9 +10,9 @@ use crate::json::{Json, seconds, text};
 use crate::kinds::cells::{event_count, event_last_seen, event_object, has_issues, node_roles, pod_status, sidecars};
 use crate::kinds::{Column, col, pod_claims};
 use crate::model::{Cell, Meter, Row, Tone, shared};
-use crate::prometheus::Answer;
-use crate::usage::Usages;
-use crate::watch::{Item, Items};
+use crate::metrics::Answer;
+use crate::metrics::Usages;
+use crate::items::{Item, Items};
 
 pub struct Pod {
     uid: Arc<str>,
@@ -487,7 +487,7 @@ fn short_bytes(value: f64) -> String {
 pub fn fill_node(row: &mut Row, usages: &Usages, metrics: &Answer, requests: Option<&HashMap<Box<str>, Requests>>) {
     let name = row.name.clone();
     let metric = |query: &str| {
-        let is_own = |s: &&crate::prometheus::Series| ["node", "instance", "kubernetes_node"].iter().any(|l| s.labels.get(*l).is_some_and(|v| **v == *name));
+        let is_own = |s: &&crate::metrics::Series| ["node", "instance", "kubernetes_node"].iter().any(|l| s.labels.get(*l).is_some_and(|v| **v == *name));
         metrics.get(query)?.iter().find(is_own)?.points.last().map(|(_, v)| *v)
     };
     let own = requests.map(|all| all.get(&*name).copied().unwrap_or_default());
@@ -559,9 +559,9 @@ pub fn fill_pod(row: &mut Row, cpu: usize, memory: usize, usages: &Usages) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prometheus::Series;
-    use crate::usage::Usage;
-    use crate::watch::Update;
+    use crate::metrics::Series;
+    use crate::metrics::Usage;
+    use crate::items::Update;
     use serde_json::json;
 
     fn items<T: Item>(objects: &[Value], read: fn(&Value) -> T) -> Items<T> {

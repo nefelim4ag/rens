@@ -6,7 +6,7 @@ use super::Detail;
 use crate::format::quantity;
 use crate::json::{Json, text};
 use crate::kinds::group_of;
-use crate::prometheus::Scope;
+use crate::metrics::Scope;
 
 /// How numbers are printed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -84,7 +84,7 @@ pub(crate) fn state_name(state: &Value) -> &str {
     state.as_object().and_then(|s| s.keys().next()).map_or("", String::as_str)
 }
 
-pub(crate) fn brick(container: &Value, status: &Value, group: usize) -> Brick {
+pub fn brick(container: &Value, status: &Value, group: usize) -> Brick {
     let (state, last) = (state_name(status.at("/state")), state_name(status.at("/lastState")));
     let (ready, restarts) = (status.flag("/ready"), status.int("/restartCount"));
     let (tone, filled) = if state == "terminated" || group == 2 && last == "terminated" {

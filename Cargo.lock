@@ -6615,17 +6615,31 @@ dependencies = [
  "http-body",
  "jiff 0.2.46",
  "json-patch",
- "jsonpath-rust",
  "k8s-openapi",
  "kube",
  "md-5",
  "nix",
+ "rens-domain",
  "serde",
  "serde-saphyr 2.2.0",
  "serde_json",
  "sha2",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "rens-domain"
+version = "0.1.11"
+dependencies = [
+ "jiff 0.2.46",
+ "jsonpath-rust",
+ "k8s-openapi",
+ "kube-core",
+ "serde",
+ "serde-saphyr 2.2.0",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

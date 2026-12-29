@@ -32,6 +32,9 @@ impl ClusterPane {
             self.kept.put(table, namespaces, rows);
         }
         self.overview = None;
+        self.open = None;
+        self.place.clear();
+        self.waits = false;
         self.releases.clear();
         self.charts.clear();
         self._watch = Task::ready(());
@@ -90,7 +93,7 @@ impl ClusterPane {
                 }
             }
         });
-        let events = cluster.kind("", "Event").and_then(|events| Some((events.clone(), self.query(cluster, events, cx)?)));
+        let events = cluster.kind("", "Event").and_then(|events| Some((events.clone(), cluster.query(events, &query.namespaces)?)));
         let Some((events, query)) = events else { return vec![poll] };
         let query = Query { fields: "type=Warning,involvedObject.kind=Pod".into(), ..query };
         // Without the right to read events, the tip has only what the pod says.
@@ -253,9 +256,27 @@ impl ClusterPane {
             list.filters = filters;
             list
         });
-        self.show_list(list.clone(), table.clone(), Rows::Kind(kind.api.clone()), window, cx);
-        let Some(query) = self.query(cluster, &kind, cx) else {
-            let error = format!("Your role does not allow you to list {} in the chosen namespaces.", kind.title);
+        self.show_list(list.clone(), table, Rows::Kind(kind.api.clone()), window, cx);
+        self.open = Some(kind.clone());
+        self.follow_kind(cluster, kind, &list, cx);
+    }
+
+    /// Fills the open list from the namespaces where the role allows it now. Its rows from these namespaces stay.
+    pub(super) fn follow_kind(&mut self, cluster: &Cluster, kind: Arc<Kind>, list: &Entity<ListView>, cx: &mut Context<Self>) {
+        let table = kind.table.to_string();
+        self.place = self.place(cx);
+        self.show_names(cx);
+        let query = self.query(cluster, &kind, cx);
+        list.update(cx, |list, cx| list.restart(query.as_ref().map(|query| &*query.namespaces), cx));
+        let Some(query) = query else {
+            self._watch = Task::ready(());
+            self._extra.clear();
+            self.keeps = None;
+            let error = if cluster.checking().is_some() {
+                format!("Rens still checks where your role allows you to list {}.", kind.title)
+            } else {
+                format!("Your role does not allow you to list {} in the chosen namespaces.", kind.title)
+            };
             return list.update(cx, |list, cx| list.set_error(Some(error.into()), cx));
         };
         let namespaces = query.namespaces.clone();
@@ -265,14 +286,14 @@ impl ClusterPane {
         }
         self.keeps = Some((table.clone(), namespaces.clone()));
         self._extra = match &*table {
-            "storage_volume_claims" => self.follow_claims(cluster, &kind, &list, cx),
-            "workloads_pods" => self.follow_pods(cluster, &query, &kind, &list, cx),
-            "nodes" => self.follow_nodes(cluster, &list, cx),
-            "storage_volumes" => self.follow_volumes(cluster, &kind, &list, cx),
+            "storage_volume_claims" => self.follow_claims(cluster, &kind, list, cx),
+            "workloads_pods" => self.follow_pods(cluster, &query, &kind, list, cx),
+            "nodes" => self.follow_nodes(cluster, list, cx),
+            "storage_volumes" => self.follow_volumes(cluster, &kind, list, cx),
             _ => Vec::new(),
         };
         if create::is_known(&kind.api.kind) {
-            self._extra.push(self.offer_create(cluster, kind.clone(), &list, cx));
+            self._extra.push(self.offer_create(cluster, kind.clone(), list, cx));
         }
         // The list of namespaces hides those that the user cannot use.
         let hides = (kind.api.group.is_empty() && kind.api.kind == "Namespace").then(|| cluster.clone());

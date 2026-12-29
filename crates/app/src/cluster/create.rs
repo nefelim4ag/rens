@@ -436,7 +436,8 @@ impl ClusterPane {
     pub(super) fn create(&mut self, api: ApiResource, binding: Option<Rc<Value>>, window: &mut Window, cx: &mut Context<Self>) {
         let Status::Ready(cluster) = &self.status else { return };
         let target = Target { client: cluster.client.clone(), api: api.clone(), namespace: None, name: String::new(), uid: None };
-        let (all, is_new) = (self.namespaces.read(cx).all.clone(), binding.is_none());
+        let all = self.names.iter().filter(|name| cluster.shows(name)).cloned().collect();
+        let is_new = binding.is_none();
         let form = cx.new(|cx| Form::new(cluster, api.clone(), binding, all, window, cx));
         let pane = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |dialog, _, _| {

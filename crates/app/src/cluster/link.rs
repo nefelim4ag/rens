@@ -20,6 +20,9 @@ const CHECK: u64 = 10;
 /// The same for a cluster that is not on the screen.
 const HIDDEN: u64 = 60;
 
+/// A page goes on at least so long before it starts again with the namespaces that Rens found. Each time it is twice as long, because the new lists cost time.
+pub(super) const PACE: Duration = Duration::from_secs(1);
+
 /// What Rens knows about the connection.
 pub(super) struct Health {
     trouble: Option<Trouble>,
@@ -99,6 +102,7 @@ impl ClusterPane {
         self.health = Health::default();
         self._names = Task::ready(());
         self._preload = Task::ready(());
+        (self._check, self.checks) = (Task::ready(()), false);
         self.log.clear();
         self.close_list(cx);
         self.kept = Kept::default();
@@ -140,10 +144,10 @@ impl ClusterPane {
             _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(cluster) => {
-                        this.follow_names(&cluster, cx);
                         let cluster = Arc::new(cluster);
                         this.open_dock(Link { cluster: cluster.clone(), entry: this.entry.clone() }, window, cx);
-                        this.status = Status::Ready(cluster);
+                        this.status = Status::Ready(cluster.clone());
+                        this.follow_names(&cluster, cx);
                         this.refresh(false, window, cx);
                         this.reopen(window, cx);
                         this.preload(cx);
@@ -157,10 +161,8 @@ impl ClusterPane {
 
     /// Keeps the names in the namespace filter up to date.
     pub(super) fn follow_names(&mut self, cluster: &Cluster, cx: &mut Context<Self>) {
-        self.namespaces.update(cx, |filter, cx| {
-            filter.all.clone_from(&cluster.namespaces);
-            cx.notify();
-        });
+        self.names = cluster.all_namespaces();
+        self.show_names(cx);
         self._names = Task::ready(());
         let Some(kind) = cluster.kind("", "Namespace").filter(|_| !cluster.namespaces_are_fixed).cloned() else { return };
         let mut updates = cluster.list(kind, Query::default());
@@ -174,19 +176,128 @@ impl ClusterPane {
                 let mut names: Vec<_> = rows.iter().map(|row| row.name.to_string()).collect();
                 names.sort_unstable();
                 let shown = this.update(cx, |this, cx| {
-                    if let Status::Ready(cluster) = &this.status {
-                        names.retain(|name| cluster.shows(name));
-                    }
-                    this.namespaces.update(cx, |filter, cx| {
-                        filter.all = names;
-                        cx.notify();
-                    });
+                    this.names = names;
+                    this.show_names(cx);
                 });
                 if shown.is_err() {
                     return;
                 }
             }
         });
+    }
+
+    /// Puts the namespaces that the page can show into the filter.
+    pub(super) fn show_names(&self, cx: &mut Context<Self>) {
+        let Status::Ready(cluster) = &self.status else { return };
+        let kind = match &self.open {
+            None if self.page == RELEASES => [cluster.helm_storage(), "Secret", "ConfigMap"].iter().find_map(|name| cluster.kind("", name)),
+            open => open.as_ref().filter(|kind| kind.namespaced),
+        };
+        let all = self.names.iter().filter(|name| kind.map_or_else(|| cluster.shows(name), |kind| cluster.shows_in(&kind.api, name))).cloned().collect();
+        let checked = cluster.checking().filter(|(checked, all)| checked < all);
+        self.namespaces.update(cx, |filter, cx| {
+            if (&filter.all, filter.checked) != (&all, checked) {
+                (filter.all, filter.checked) = (all, checked);
+                cx.notify();
+            }
+        });
+    }
+
+    /// The cluster with other rights. The lists of the page go on.
+    fn set_cluster(&mut self, cluster: Arc<Cluster>, cx: &mut Context<Self>) {
+        if let Some(dock) = &self.dock {
+            dock.update(cx, |dock, cx| {
+                dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone());
+                // An open panel asks again what the user may do.
+                cx.notify();
+            });
+        }
+        self.status = Status::Ready(cluster);
+        cx.notify();
+    }
+
+    /// The kind whose rights the page needs first.
+    fn focus(&self, cluster: &Cluster) -> Option<ApiResource> {
+        let (group, name) = match &*self.page {
+            CLUSTER | WORKLOADS => ("", "Pod"),
+            RELEASES => ("", cluster.helm_storage()),
+            page => page.split_once('/')?,
+        };
+        cluster.served(group, name).cloned()
+    }
+
+    /// Where the open page looks for its objects with the rights of now.
+    pub(super) fn place(&self, cx: &App) -> Vec<Place> {
+        let Status::Ready(cluster) = &self.status else { return Vec::new() };
+        let selected = self.selected(cluster, cx);
+        let names = |query: Option<Query>| query.map(|query| query.namespaces);
+        if let Some(kind) = &self.open {
+            let query = names(cluster.query(kind, &selected));
+            // A page without a place says whether the check goes on.
+            let is_open = query.is_none() && cluster.checking().is_some();
+            // The page of the namespaces hides some of its rows, and the button for a new object needs a namespace.
+            return vec![query, is_open.then(Vec::new), Some(cluster.namespaces.clone())];
+        }
+        let own = |group: &str, name: &str, selected: &[String]| cluster.kind(group, name).and_then(|kind| names(cluster.own_query(kind, selected)));
+        match (&self.overview, &*self.page) {
+            (Some(Overview::Cluster(_)), _) => ["Node", "Pod", "Event"].map(|name| own("", name, &[])).into(),
+            (Some(Overview::Workloads(_)), _) => WORKLOAD_KINDS.iter().map(|(group, name, ..)| (*group, *name)).chain([("", "Pod"), ("", "Event")]).map(|(group, name)| own(group, name, &selected)).collect(),
+            (None, RELEASES) => ["Secret", "ConfigMap"].map(|name| cluster.kind("", name).and_then(|kind| names(cluster.query(kind, &selected)))).into(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Finds the rest of what the role allows, while the user already works. The page on the screen comes first.
+    pub(super) fn check_rights(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The check that runs sees the new page at its next step.
+        if std::mem::replace(&mut self.checks, true) {
+            return;
+        }
+        self._check = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let asked = this.update(cx, |this, _| match &this.status {
+                    Status::Ready(cluster) => Some((cluster.clone(), this.focus(cluster), this.page.clone())),
+                    _ => None,
+                });
+                let Ok(Some((cluster, focus, page))) = asked else { return };
+                let new = ask(async move { Ok(cluster.check(focus.as_ref()).await) }).await.ok().flatten();
+                let goes_on = this.update_in(cx, |this, window, cx| {
+                    let is_last = new.is_none();
+                    if let Some(new) = new {
+                        this.set_cluster(Arc::new(new), cx);
+                        this.show_names(cx);
+                    }
+                    if is_last || this.pace.0.elapsed() >= this.pace.1 {
+                        this.restart_page(window, cx);
+                    }
+                    // Another page can have questions of its own.
+                    this.checks = !is_last || this.page != page;
+                    this.checks
+                });
+                if !goes_on.unwrap_or_default() || !Self::pause(&this, 0, cx).await {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Starts the lists of the page again when its place is another one now. The search and the rows stay.
+    fn restart_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Status::Ready(cluster) = &self.status else { return };
+        let cluster = cluster.clone();
+        if self.waits {
+            return self.reopen(window, cx);
+        }
+        if self.place(cx) == self.place {
+            return;
+        }
+        let next = self.pace.1 * 2;
+        match (self.list.clone(), self.open.clone()) {
+            (Some(list), Some(kind)) => self.follow_kind(&cluster, kind, &list, cx),
+            (Some(list), None) => self.follow_releases(&cluster, &list, window, cx),
+            _ => self.reopen(window, cx),
+        }
+        self.pace = (Instant::now(), next);
     }
 
     pub(super) fn open_dock(&mut self, link: Link, window: &mut Window, cx: &mut Context<Self>) {
@@ -313,11 +424,11 @@ impl ClusterPane {
             while at_once || Self::pause(&this, REFRESH, cx).await {
                 let reopens = std::mem::take(&mut at_once);
                 let asked = this.update(cx, |this, cx| match &this.status {
-                    Status::Ready(cluster) => Some((cluster.clone(), store(cx).read(cx).settings(&this.entry.id))),
+                    Status::Ready(cluster) => Some((cluster.clone(), store(cx).read(cx).settings(&this.entry.id), this.focus(cluster))),
                     _ => None,
                 });
-                let Ok(Some((cluster, settings))) = asked else { return };
-                let cluster = match ask(async move { cluster.refresh(&settings).await }).await {
+                let Ok(Some((cluster, settings, focus))) = asked else { return };
+                let cluster = match ask(async move { cluster.refresh(&settings, focus.as_ref()).await }).await {
                     Ok(cluster) => Arc::new(cluster),
                     // The next try can be better. Until then the old list stays.
                     Err(error) => {
@@ -329,20 +440,15 @@ impl ClusterPane {
                     }
                 };
                 _ = this.update_in(cx, |this, window, cx| {
-                    if let Some(dock) = &this.dock {
-                        dock.update(cx, |dock, cx| {
-                            dock.link.iter_mut().for_each(|link| link.cluster = cluster.clone());
-                            // An open panel asks again what the user may do.
-                            cx.notify();
-                        });
-                    }
+                    this.set_cluster(cluster.clone(), cx);
                     this.follow_names(&cluster, cx);
-                    this.status = Status::Ready(cluster);
                     this.customs.clear();
+                    // The check that runs has the old answers.
+                    this.checks = false;
                     if reopens {
                         this.reopen(window, cx);
                     }
-                    cx.notify();
+                    this.check_rights(window, cx);
                 });
             }
         });
@@ -363,9 +469,180 @@ impl ClusterPane {
 
 #[cfg(test)]
 mod tests {
-    use rens_core::Error;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
-    use super::{Health, Step};
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle};
+    use rens_core::Error;
+    use rens_core::json::Json;
+    use rens_core::kubeconfig::Entry;
+    use serde_json::{Value, json};
+
+    use super::{ClusterPane, Health, Step};
+
+    /// An API server with five namespaces. The user has the services everywhere, the pods of `n1` by a role, those of `n3` by a webhook, which answers only after `told`, and a custom resource in `n2`.
+    fn api_server(told: Arc<AtomicBool>) -> String {
+        fn answer(stream: &TcpStream, told: &AtomicBool) -> std::io::Result<()> {
+            let mut reader = BufReader::new(stream);
+            let (mut line, mut length) = (String::new(), 0);
+            reader.read_line(&mut line)?;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header)?;
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(size) = header.to_lowercase().strip_prefix("content-length:") {
+                    length = size.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let address = line.split(' ').nth(1).unwrap_or_default();
+            let path = address.split('?').next().unwrap_or_default();
+            if address.contains("watch=true") {
+                // No change ever comes.
+                loop {
+                    std::thread::park();
+                }
+            }
+            let resource = |name: &str, kind: &str, namespaced: bool| json!({"name": name, "singularName": "", "namespaced": namespaced, "kind": kind, "verbs": ["get", "list", "watch"]});
+            let list = |kind: &str, items: Vec<Value>| json!({"apiVersion": "v1", "kind": format!("{kind}List"), "metadata": {"resourceVersion": "1"}, "items": items});
+            let object = |kind: &str, namespace: Option<&str>, name: &str| json!({"apiVersion": "v1", "kind": kind, "metadata": {"name": name, "namespace": namespace, "uid": name}});
+            let version = json!({"groupVersion": "example.com/v1", "version": "v1"});
+            let mut status = 200;
+            let out = match path {
+                "/version" => json!({"major": "1", "minor": "35", "gitVersion": "v1.35.0", "gitCommit": "", "gitTreeState": "", "buildDate": "", "goVersion": "", "compiler": "", "platform": ""}),
+                "/api" => json!({"kind": "APIVersions", "versions": ["v1"], "serverAddressByClientCIDRs": []}),
+                "/apis" => json!({"kind": "APIGroupList", "apiVersion": "v1", "groups": [{"name": "example.com", "versions": [version], "preferredVersion": version}]}),
+                "/apis/example.com/v1" => json!({"kind": "APIResourceList", "groupVersion": "example.com/v1", "resources": [resource("widgets", "Widget", true)]}),
+                "/apis/example.com/v1/namespaces/n2/widgets" => list("Widget", vec![object("Widget", Some("n2"), "gear")]),
+                "/api/v1" => json!({"kind": "APIResourceList", "groupVersion": "v1", "resources": [resource("namespaces", "Namespace", false), resource("pods", "Pod", true), resource("services", "Service", true)]}),
+                "/api/v1/namespaces" => list("Namespace", (0..5).map(|n| object("Namespace", None, &format!("n{n}"))).collect()),
+                "/api/v1/services" => list("Service", vec![object("Service", Some("n0"), "web")]),
+                "/api/v1/namespaces/n1/pods" => list("Pod", vec![object("Pod", Some("n1"), "one")]),
+                "/api/v1/namespaces/n3/pods" => list("Pod", vec![object("Pod", Some("n3"), "three")]),
+                _ if path.ends_with("selfsubjectrulesreviews") => {
+                    let rule = |resource: &str| json!({"apiGroups": ["*"], "resources": [resource], "verbs": ["list"]});
+                    let rules = match body.str("/spec/namespace") {
+                        "n1" => vec![rule("services"), rule("pods")],
+                        "n2" => vec![rule("services"), rule("widgets")],
+                        _ => vec![rule("services")],
+                    };
+                    json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview", "spec": {}, "status": {"resourceRules": rules, "nonResourceRules": [], "incomplete": true}})
+                }
+                _ if path.ends_with("selfsubjectaccessreviews") => {
+                    let of = |field| body.str(&format!("/spec/resourceAttributes/{field}"));
+                    let (resource, namespace) = (of("resource"), of("namespace"));
+                    while resource == "pods" && namespace == "n3" && !told.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let allowed = of("verb") == "list" && (["services", "namespaces"].contains(&resource) || (resource, namespace) == ("pods", "n3"));
+                    json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "spec": {}, "status": {"allowed": allowed}})
+                }
+                _ => {
+                    status = 403;
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": "no", "reason": "Forbidden", "code": 403})
+                }
+            };
+            let out = out.to_string();
+            let mut stream = stream;
+            write!(stream, "HTTP/1.1 {status} -\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{out}", out.len())
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let told = told.clone();
+                // A client that is gone needs no answer.
+                std::thread::spawn(move || _ = answer(&stream, &told));
+            }
+        });
+        address
+    }
+
+    /// Waits for the network threads and for the pane.
+    fn wait(pane: &Entity<ClusterPane>, cx: &mut TestAppContext, what: &str, is_done: impl Fn(&ClusterPane, &gpui_kit::App) -> bool) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            cx.run_until_parked();
+            if cx.update(|cx| is_done(pane.read(cx), cx)) {
+                return;
+            }
+            cx.update(|cx| pane.update(cx, |pane, _| pane.seen = Instant::now()));
+            cx.executor().advance_clock(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no {what}");
+    }
+
+    fn rows(pane: &ClusterPane, cx: &gpui_kit::App) -> Vec<String> {
+        let mut rows: Vec<_> = pane.list.iter().filter_map(|list| list.read(cx).loaded_rows()).flatten().map(|row| row.name.to_string()).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    #[gpui_kit::test]
+    fn each_page_offers_its_own_namespaces(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        // The answers come from the network threads.
+        cx.executor().allow_parking();
+        let told = Arc::new(AtomicBool::new(false));
+        let server = api_server(told.clone());
+        let path = profile.path().join("config");
+        let config = json!({"apiVersion": "v1", "kind": "Config", "current-context": "test",
+            "clusters": [{"name": "test", "cluster": {"server": server}}], "users": [{"name": "test", "user": {}}], "contexts": [{"name": "test", "context": {"cluster": "test", "user": "test"}}]});
+        std::fs::write(&path, config.to_string()).unwrap();
+        let entry = Entry { id: "test".into(), path, context: "test".into(), server };
+        let (pane, window): (Entity<ClusterPane>, WindowHandle<_>) = crate::store::test_window(profile.path(), cx, |window, cx| {
+            crate::store::store(cx).update(cx, |store, cx| store.change_view("test", cx, |view| view.last_page = "/Pod".into()));
+            ClusterPane::new(entry, window, cx)
+        });
+        let names = |pane: &ClusterPane, cx: &gpui_kit::App| pane.namespaces.read(cx).all.clone();
+
+        // The rules are enough for `n1`. Nobody told about `n3` yet, so it is hidden and the filter says that the check goes on.
+        wait(&pane, cx, "pod of n1", |pane, cx| rows(pane, cx) == ["one"]);
+        let list = cx.update(|cx| {
+            let pane = pane.read(cx);
+            assert_eq!(names(pane, cx), ["n1"]);
+            assert!(pane.namespaces.read(cx).checked.is_some_and(|(checked, all)| checked < all && all == 5));
+            pane.list.as_ref().unwrap().entity_id()
+        });
+
+        // The answer adds the namespace to the same list, so the search and the scroll stay.
+        told.store(true, Ordering::Relaxed);
+        wait(&pane, cx, "pod of n3", |pane, cx| rows(pane, cx) == ["one", "three"]);
+        wait(&pane, cx, "end of the check", |pane, _| !pane.checks);
+        cx.update(|cx| {
+            let pane = pane.read(cx);
+            assert_eq!((names(pane, cx), pane.namespaces.read(cx).checked), (vec!["n1".into(), "n3".into()], None));
+            assert_eq!(pane.list.as_ref().unwrap().entity_id(), list);
+        });
+
+        // The services are everywhere.
+        let open = |page: &'static str, cx: &mut TestAppContext| cx.update_window(window.into(), |_, window, cx| pane.update(cx, |pane, cx| pane.navigate(page.into(), window, cx))).unwrap();
+        open("/Service", cx);
+        wait(&pane, cx, "service", |pane, cx| rows(pane, cx) == ["web"]);
+        cx.update(|cx| {
+            assert_eq!(names(pane.read(cx), cx), ["n0", "n1", "n2", "n3", "n4"]);
+        });
+        // The columns of a custom resource come later than the page.
+        open("example.com/Widget", cx);
+        wait(&pane, cx, "widget", |pane, cx| rows(pane, cx) == ["gear"]);
+        cx.update(|cx| {
+            assert_eq!(names(pane.read(cx), cx), ["n2"]);
+            pane.read(cx).namespaces.clone().update(cx, |filter, cx| filter.select(vec!["n0".into()], cx));
+        });
+        cx.run_until_parked();
+        // The choice stays also on a page that does not allow it.
+        open("/Pod", cx);
+        wait(&pane, cx, "empty list", |pane, cx| rows(pane, cx).is_empty() && names(pane, cx) == ["n1", "n3"]);
+        cx.update(|cx| assert_eq!(pane.read(cx).namespaces.read(cx).selected, ["n0"]));
+    }
 
     #[test]
     fn tries_become_rare_and_the_start_of_the_loss_stays() {

@@ -84,8 +84,10 @@ After that, Rens opens the page, the cluster and the window where you stopped.
 Rens asks the cluster what your role allows and shows only that:
 
 - Namespaces, kinds and custom resources that you may not list are hidden. So are actions that your role refuses.
-- If you may list pods or deployments in the whole cluster, all namespaces show. A right to only other kinds there, such as
-  services, does not count: then you see the namespaces where your role allows more.
+- The namespace filter of each page has only the namespaces where you may list that kind. If you may list services in the
+  whole cluster and pods in three namespaces, the page of the services has all namespaces and the page of the pods has three.
+- The overviews and the page of the namespaces show all namespaces if you may list pods or deployments in the whole cluster.
+  If not, they show the namespaces where your role allows more than in the whole cluster.
 - The Helm releases show only when you may list secrets, because Helm keeps them there. If your login shell sets
   `HELM_DRIVER=configmap`, the right to list config maps is enough.
 - Custom resources also show when you may not read their definitions. Then the list has only the usual columns.
@@ -93,8 +95,9 @@ Rens asks the cluster what your role allows and shows only that:
 - If you may not list the namespaces, add their names to **Accessible Namespaces** in the settings of the cluster.
 
 Some clusters, mostly managed ones, cannot tell all rights at once. Then Rens asks one question for each kind
-and namespace, but not longer than 5 seconds. A kind without an answer by then stays visible in your namespaces.
-Rens checks the role again every 15 minutes.
+and namespace. After 3 seconds you can work, and the questions go on in the background. The page on the screen comes first.
+Until there is an answer, the namespace is hidden, and the filter shows how many namespaces are checked.
+A namespace shows if the cluster cannot answer. Rens checks the role again every 15 minutes.
 
 ## Download
 

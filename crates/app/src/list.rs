@@ -255,6 +255,19 @@ impl ListView {
         self.search.update(cx, |search, cx| search.set_placeholder(text, window, cx));
     }
 
+    /// The rows come from another place now. Those of `namespaces` stay. An empty list means the whole cluster.
+    pub fn restart(&mut self, namespaces: Option<&[String]>, cx: &mut Context<Self>) {
+        (self.loaded, self.polled, self.errors, self.error) = (false, false, Errors::default(), None);
+        let stays = |row: &Row| namespaces.is_some_and(|all| all.is_empty() || row.namespace.as_deref().is_some_and(|own| all.iter().any(|n| n == own)));
+        let before = self.rows.len();
+        self.rows.retain(|_, row| stays(row));
+        if self.rows.len() != before {
+            self.selected.retain(|uid| self.rows.contains_key(uid));
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
     pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         (self.loaded, self.error) = (true, error);
         cx.notify();

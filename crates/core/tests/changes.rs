@@ -127,7 +127,7 @@ fn the_menu_knows_the_role() {
         // The same cluster for a user with this role.
         let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
         config.auth_info.impersonate = Some(name.clone());
-        let mut limited = cluster.refresh(&ClusterSettings::default()).await.unwrap();
+        let mut limited = cluster.refresh(&ClusterSettings::default(), None).await.unwrap();
         limited.client = kube::Client::try_from(config).unwrap();
         let object = map.get().await.unwrap();
         let mut ready = false;
@@ -165,11 +165,11 @@ fn a_role_for_one_kind_needs_no_namespaces() {
         let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
         config.auth_info.impersonate = Some(name.clone());
         let settings = ClusterSettings::default();
-        let mut limited = cluster.refresh(&settings).await.unwrap();
+        let mut limited = cluster.refresh(&settings, None).await.unwrap();
         limited.client = kube::Client::try_from(config).unwrap();
         for _ in 0..50 {
             // The server needs a moment to see the new role.
-            if let Ok(new) = limited.refresh(&settings).await {
+            if let Ok(new) = limited.refresh(&settings, None).await {
                 limited = new;
             }
             if limited.kinds.len() == 1 {
@@ -218,11 +218,11 @@ fn a_limited_role_sees_only_its_own() {
         let mut config = kube::Config::from_custom_kubeconfig((*cluster.connection.kubeconfig()).clone(), &Default::default()).await.unwrap();
         config.auth_info.impersonate = Some(name.clone());
         let settings = ClusterSettings::default();
-        let mut limited = cluster.refresh(&settings).await.unwrap();
+        let mut limited = cluster.refresh(&settings, None).await.unwrap();
         limited.client = kube::Client::try_from(config).unwrap();
         for _ in 0..50 {
             // The server needs a moment to see the new roles.
-            if let Ok(new) = limited.refresh(&settings).await {
+            if let Ok(new) = limited.refresh(&settings, None).await {
                 limited = new;
             }
             if limited.namespaces.len() == 2 && limited.custom.len() == 1 {
@@ -233,9 +233,11 @@ fn a_limited_role_sees_only_its_own() {
         assert_eq!(limited.namespaces, ["demo", &name]);
         assert!(!limited.namespaces_are_fixed && !limited.shows("kube-system") && cluster.shows("kube-system"));
         assert_eq!(limited.kinds.iter().map(|k| &*k.api.kind).collect::<Vec<_>>(), ["Job", "CronJob", "ConfigMap", "Namespace", "Event"]);
-        // The role allows these kinds in the whole cluster, but that opens no other namespace.
+        // The role allows these kinds in the whole cluster, but only their own pages show the other namespaces.
         for (group, kind) in [("", "Event"), ("batch", "Job"), ("batch", "CronJob")] {
-            assert_eq!(limited.query(limited.kind(group, kind).unwrap(), &[]).unwrap().namespaces, ["demo", &name]);
+            let kind = limited.kind(group, kind).unwrap();
+            assert_eq!(limited.own_query(kind, &[]).unwrap().namespaces, ["demo", &name]);
+            assert!(limited.query(kind, &[]).unwrap().namespaces.is_empty() && limited.shows_in(&kind.api, "kube-system"));
         }
 
         // The custom resource shows without the right to read its CRD.

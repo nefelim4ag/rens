@@ -84,7 +84,7 @@ impl ClusterOverview {
             // The user chose another resource or style. The next `tick` sees another range or role.
             cx.observe(&store(cx), |this, _, cx| this.show_chart(cx)),
         ];
-        let reader = |name: &str| cluster.kind("", name).and_then(|kind| Some((kind.clone(), cluster.query(kind, &[])?)));
+        let reader = |name: &str| cluster.kind("", name).and_then(|kind| Some((kind.clone(), cluster.own_query(kind, &[])?)));
         let warnings = |all: Query| Query { fields: "type=Warning".into(), ..all };
         let version = cluster.version.clone();
         let mut facts = Gather::<ClusterLists>::default()
@@ -499,13 +499,13 @@ impl WorkloadsOverview {
             _ => {}
         });
         // The user can have the right to list some kinds in only some of the namespaces.
-        let reader = |group: &str, name: &str| cluster.kind(group, name).and_then(|kind| Some((kind.clone(), cluster.query(kind, namespaces)?)));
+        let reader = |group: &str, name: &str| cluster.kind(group, name).and_then(|kind| Some((kind.clone(), cluster.own_query(kind, namespaces)?)));
         let mut lists = Gather::<WorkloadLists>::default().with(reader("", "Pod").map(|(kind, query)| cluster.follow(kind, query, Pod::read)), |s| Some(&mut s.pods));
         for (n, (group, name, ..)) in WORKLOADS.into_iter().enumerate() {
             let read = if name == "Deployment" { Workload::read_deployment } else { Workload::read };
             lists = lists.with(reader(group, name).map(|(kind, query)| cluster.follow(kind, query, read)), move |s| s.workloads.get_mut(n));
         }
-        let known: Vec<_> = cluster.kinds.iter().filter(|kind| cluster.query(kind, namespaces).is_some()).map(|k| k.api.kind.clone()).collect();
+        let known: Vec<_> = cluster.kinds.iter().filter(|kind| cluster.own_query(kind, namespaces).is_some()).map(|k| k.api.kind.clone()).collect();
         let mut results = lists.count(counts);
         let mut _watches = vec![cx.spawn(async move |this, cx| {
             while let Some((mut counts, errors)) = results.updates.next().await {
